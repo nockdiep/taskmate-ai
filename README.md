@@ -1,0 +1,24 @@
+# TaskMate AI | Leader D0/D2 handoff pack
+**Mục đích:** nền tảng để 5 người bắt đầu code song song; KHÔNG phải ứng dụng TaskMate AI hoàn chỉnh.
+
+## Cài đặt
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+pytest            # 48 test; pyproject.toml đã cấu hình pythonpath
+```
+
+## Nội dung
+- `shared/models.py`: Pydantic models nền từ bộ v1.4 trước đó.
+- `shared/contracts.py`: bổ sung tối thiểu `WorkCandidate`, `ToolResult[T]` để bàn giao D0 (đề xuất cần review).
+- `shared/hashing.py`: canonical JSON (JCS) + SHA-256 cho `payload_hash` và `source_hash`. **Mọi nhánh gọi hàm ở đây, không tự viết.**
+- `shared/errors.py`: mã lỗi, mã rule F07 (`F07-*`), retryable mặc định.
+- `shared/config.py`, `.env.example`: `load_settings()` / `load_dotenv()`; không chứa token ghi Plane.
+- `executor/credentials.py`: nơi duy nhất đọc `PLANE_WRITE_TOKEN`, chỉ chạy được trong process F08.
+- `docs/01`–`07`: phạm vi, kiến trúc, rủi ro, nghiệm thu, GitHub, quyết định, tin nhắn nhóm.
+- `tests/`: unit + contract tests cho shared (gồm test vector hash); chưa thay thế integration tests của các nhánh.
+- `docs/09_REVIEW_FIXES.md`: các lỗi đã vá sau review và thay đổi các nhánh cần biết.
+
+**Trạng thái:** D02 chưa khóa; Plane Gate chưa chạy; không có live Plane credentials; LLM ID chưa được gọi thử. Không commit `.env`. Mọi Plane WRITE phải qua F08 riêng biệt.

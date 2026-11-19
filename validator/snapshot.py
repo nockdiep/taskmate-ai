@@ -48,12 +48,18 @@ class PlaneReadSnapshot(Protocol):
     def get_work_item(self, work_item_id: str) -> WorkItemLookup: ...
 
 
-def _empty(complete: bool = True) -> PaginatedResult:
-    return PaginatedResult(items=[], complete=complete, fetched_at=datetime.now(timezone.utc))
+def _not_read() -> PaginatedResult:
+    """Dữ liệu không được cung cấp = CHƯA ĐỌC (complete=False), không phải "đã đọc và rỗng" —
+    để F07 trả READ-001 thay vì kết luận nhầm "không thuộc project"."""
+    return PaginatedResult(items=[], complete=False, fetched_at=datetime.now(timezone.utc),
+                           provenance='not_provided')
 
 
 class InMemoryPlaneSnapshot:
-    """Snapshot từ các PaginatedResult có sẵn (mock, seed, hoặc dữ liệu adapter đã đọc)."""
+    """Snapshot từ các PaginatedResult có sẵn (mock, seed, hoặc dữ liệu adapter đã đọc).
+
+    Danh sách nào không truyền vào được coi là CHƯA ĐỌC (complete=False). Muốn khẳng định
+    "project không có label nào" phải truyền rõ PaginatedResult(items=[], complete=True)."""
 
     def __init__(self, project_id: str, *,
                  members: PaginatedResult[MemberSummary] | None = None,
@@ -62,10 +68,12 @@ class InMemoryPlaneSnapshot:
                  states: PaginatedResult[PlaneRef] | None = None,
                  work_items: PaginatedResult[WorkItemSummary] | None = None):
         self._project_id = project_id
-        self._members = members or _empty()
+        self._members = members if members is not None else _not_read()
         self._refs: dict[str, PaginatedResult[PlaneRef]] = {
-            'CYCLE': cycles or _empty(), 'LABEL': labels or _empty(), 'STATE': states or _empty()}
-        self._work_items = work_items or _empty()
+            'CYCLE': cycles if cycles is not None else _not_read(),
+            'LABEL': labels if labels is not None else _not_read(),
+            'STATE': states if states is not None else _not_read()}
+        self._work_items = work_items if work_items is not None else _not_read()
 
     @property
     def project_id(self) -> str:

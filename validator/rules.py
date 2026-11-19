@@ -21,7 +21,8 @@ RULES: dict[PolicyRuleId, dict[str, Any]] = {
     PolicyRuleId.UPDATE_001: {'implemented': True,
                               'condition': 'UPDATE_WORK_ITEM chứa assignee_ids hoặc cycle_id (kể cả dict thô)'},
     PolicyRuleId.SCOPE_001: {'implemented': True,
-                             'condition': 'Project khác project của actor; member/cycle/label/state/work item/'
+                             'condition': 'Actor không phải member active của project; project khác project của '
+                                          'actor; member/cycle/label/state/work item/'
                                           'evidence không thuộc project; member không eligible/active'},
     PolicyRuleId.READ_001: {'implemented': True,
                             'condition': 'Snapshot cần dùng chưa đọc đủ (complete=False / UNKNOWN), hoặc CREATE '
@@ -43,6 +44,7 @@ MESSAGES: dict[str, str] = {
     'update_forbidden_field': 'Thao tác cập nhật không được đổi người phụ trách hoặc Cycle; hãy dùng thao tác '
                               'giao việc hoặc gắn Cycle riêng.',
     'project_mismatch': 'Đề xuất thuộc dự án khác với dự án bạn đang làm việc.',
+    'actor_no_access': 'Bạn không có quyền truy cập dự án này.',
     'member_not_in_project': 'Người được giao không thuộc dự án.',
     'member_not_eligible': 'Người được giao hiện không đủ điều kiện nhận việc trong dự án.',
     'ref_not_in_project': 'Cycle, nhãn hoặc trạng thái được chọn không thuộc dự án.',

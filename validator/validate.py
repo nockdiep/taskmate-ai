@@ -4,7 +4,8 @@ Thứ tự:
   1. Dict thô: kiểm tra UPDATE-001 trên dữ liệu thô (trước khi pydantic gộp thành lỗi "field lạ"),
      bỏ assignee_ids/cycle_id rồi parse. Parse hỏng → SCHEMA-001 và DỪNG.
   2. payload_hash ≠ expected_payload_hash() → SCHEMA-001 (vẫn kiểm tra tiếp).
-  3. Scope: project của action vs project của actor (server) → SCOPE-001.
+  3. Scope: actor phải là member ACTIVE của project trong snapshot (không có → SCOPE-001; danh sách
+     member chưa đọc đủ → READ-001); project của action vs project của actor (server) → SCOPE-001.
   4. ID: member / cycle / label / work item / evidence trong snapshot của project actor.
      Không tìm thấy mà danh sách chưa đầy đủ → READ-001 thay vì SCOPE-001.
   5. CREATE với read_complete=False → READ-001 (CREATE ngầm kết luận "không trùng").
@@ -46,7 +47,11 @@ UNKNOWN_ACTION_ID = 'unknown'
 
 @dataclass(frozen=True)
 class ActorContext:
-    """Danh tính từ SERVER SESSION. Không bao giờ lấy actor_id/project_id từ payload hay client."""
+    """Danh tính từ SERVER SESSION. Không bao giờ lấy actor_id/project_id từ payload hay client.
+
+    actor_id là Plane member ID của người dùng (server ánh xạ từ tài khoản đăng nhập), để F07 đối
+    chiếu được với snapshot.members(). project_id là project người dùng đang làm việc — CHƯA được tin
+    là có quyền: validate_proposal tự kiểm tra actor có trong danh sách member của project."""
     actor_id: str
     project_id: str
 
@@ -101,6 +106,23 @@ def _parse(raw: ProposedAction | Mapping[str, Any], col: _Collector) -> Proposed
 
 
 # ---------------------------------------------------------------------- bước 3–5: scope / ID
+
+def _check_actor_access(actor: ActorContext, snap: PlaneReadSnapshot, col: _Collector) -> str:
+    """Actor phải là member ACTIVE của project (File 02 §13: "actor không có access" → SCOPE-001).
+    eligible (được nhận việc) KHÔNG phải điều kiện truy cập. Trả trạng thái cho permission_result."""
+    page = snap.members()
+    m = next((x for x in page.items if x.member_id == actor.actor_id), None)
+    if m is None:
+        if page.complete:
+            col.add(PolicyRuleId.SCOPE_001, 'actor_no_access', field='actor')
+            return 'ACTOR_NO_ACCESS'
+        col.add(PolicyRuleId.READ_001, 'read_incomplete', field='actor', source='members')
+        return 'ACTOR_ACCESS_UNKNOWN'
+    if m.project_id != snap.project_id or m.status.strip().lower() not in ACTIVE_MEMBER_STATUSES:
+        col.add(PolicyRuleId.SCOPE_001, 'actor_no_access', field='actor')
+        return 'ACTOR_NO_ACCESS'
+    return 'ACTOR_OK'
+
 
 def _check_members(ids: list[str], field: str, snap: PlaneReadSnapshot, col: _Collector) -> None:
     if not ids:
@@ -187,14 +209,22 @@ def validate_proposal(action: ProposedAction | Mapping[str, Any], actor: ActorCo
     parsed = _parse(action, col)
     if parsed is None:
         action_id, revision = _raw_identity(action if isinstance(action, Mapping) else {})
-        project_scope_ok = None
+        permission = 'NOT_EVALUATED'
     else:
         action_id, revision = parsed.action_id, parsed.revision
         if not parsed.hash_is_valid():
             col.add(PolicyRuleId.SCHEMA_001, 'hash_mismatch', field='payload_hash')
-        project_scope_ok = parsed.project_id == actor.project_id
-        if not project_scope_ok:
+        access = _check_actor_access(actor, snapshot, col)
+        project_ok = parsed.project_id == actor.project_id
+        if not project_ok:
             col.add(PolicyRuleId.SCOPE_001, 'project_mismatch', field='project_id')
+        # permission_result: ROLE-001 chưa cài → chỉ báo kết quả truy cập/scope.
+        if access != 'ACTOR_OK':
+            permission = access
+        elif not project_ok:
+            permission = 'SCOPE_DENIED'
+        else:
+            permission = 'SCOPE_OK_ROLE_NOT_EVALUATED'
         _check_ids(parsed, snapshot, col)
         if parsed.operation == Operation.CREATE_WORK_ITEM and not parsed.read_complete:
             col.add(PolicyRuleId.READ_001, 'create_read_incomplete', field='read_complete')
@@ -202,19 +232,12 @@ def validate_proposal(action: ProposedAction | Mapping[str, Any], actor: ActorCo
     rule_ids = list(dict.fromkeys(e.policy_rule_id for e in col.errors if e.policy_rule_id))
     result = ValidationResult(action_id=action_id, revision=revision, passed=not col.errors,
                               policy_rule_ids=rule_ids, errors=col.errors, checked_at=checked_at)
-    _emit_trace(result, actor, project_scope_ok, trace_ctx, store)
+    _emit_trace(result, actor, permission, trace_ctx, store)
     return result
 
 
-def _emit_trace(result: ValidationResult, actor: ActorContext, project_scope_ok: bool | None,
+def _emit_trace(result: ValidationResult, actor: ActorContext, permission: str,
                 trace_ctx: TraceContext | None, store: TraceStore | None) -> None:
-    # permission_result: ROLE-001 chưa cài → chỉ báo kết quả scope project.
-    if project_scope_ok is None:
-        permission = 'NOT_EVALUATED'
-    elif not project_scope_ok:
-        permission = 'SCOPE_DENIED'
-    else:
-        permission = 'SCOPE_OK_ROLE_NOT_EVALUATED'
     ctx = trace_ctx or current_context() or TraceContext.new(project_id=actor.project_id, actor_ref=actor.actor_id)
     emit(EventType.F07_VALIDATION, {
         'action_id': result.action_id,

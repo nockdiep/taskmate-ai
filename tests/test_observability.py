@@ -196,7 +196,7 @@ def test_long_text_and_meeting_text_are_not_logged_in_full(store, ctx):
     a = get_trace(ctx.trace_id)[0].payload['arguments']
     assert a['meeting_text'] == text_fingerprint(meeting)
     assert a['meeting_text']['source_hash'] == compute_source_hash(meeting)
-    assert len(a['note']) < 1200 and 'cắt 4000 ký tự' in a['note']
+    assert len(a['note']) < 400 and 'cắt 4700 ký tự' in a['note']
 
 
 def test_reviewer_and_actor_are_pseudonymized_and_stable(store, ctx):
@@ -325,3 +325,95 @@ def test_default_store_uses_settings_path(tmp_path, monkeypatch):
         s.close()
     finally:
         set_default_store(old)
+
+
+# ---------------------------------------------------------------------- R3: audit không bị bỏ im lặng
+
+def test_many_audits_can_link_to_the_same_trace_event(store):
+    from observability import AuditConflictError
+    a1 = make_audit_event(actor_ref='u', event_type='f06.review.decision', result='APPROVED', event_id='evt_X',
+                          occurred_at=T0)
+    a2 = make_audit_event(actor_ref='u', event_type='f08.execution', result='SUCCESS', event_id='evt_X',
+                          occurred_at=T0)
+    record_audit(a1)
+    record_audit(a2)
+    record_audit(a1)  # retry cùng object → không nhân đôi
+    assert [a.event_type for a in get_audit(event_id='evt_X')] == ['f06.review.decision', 'f08.execution']
+    assert store.count('audit_events') == 2
+    with pytest.raises(AuditConflictError):
+        record_audit(a1.model_copy(update={'result': 'REJECTED'}))  # cùng audit_id, nội dung khác
+    assert store.count('audit_events') == 2
+
+
+def test_old_schema_with_unique_audit_event_id_is_refused(tmp_path):
+    import sqlite3
+    db = tmp_path / 'old.sqlite3'
+    con = sqlite3.connect(db)
+    con.execute('CREATE TABLE audit_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, audit_id TEXT NOT NULL UNIQUE, '
+                'event_id TEXT NOT NULL UNIQUE, action_id TEXT, revision INTEGER, actor_ref TEXT NOT NULL, '
+                'event_type TEXT NOT NULL, before_fingerprint TEXT, after_fingerprint TEXT, result TEXT NOT NULL, '
+                'occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL)')
+    con.commit()
+    con.close()
+    with pytest.raises(RuntimeError, match='phiên bản cũ'):
+        TraceStore(db)
+
+
+# ---------------------------------------------------------------------- R4: salt ngoài development/test
+
+@pytest.mark.parametrize('env', ['staging', 'demo', 'production'])
+def test_non_dev_env_requires_strong_secret_salt(monkeypatch, env):
+    from observability import PseudonymizationError
+    from observability.privacy import DEV_PSEUDONYM_SALT
+    monkeypatch.setenv('APP_ENV', env)
+    for bad in ('', 'short', DEV_PSEUDONYM_SALT):
+        if bad:
+            monkeypatch.setenv('TASKMATE_PSEUDONYM_SALT', bad)
+        else:
+            monkeypatch.delenv('TASKMATE_PSEUDONYM_SALT', raising=False)
+        with pytest.raises(PseudonymizationError):
+            pseudonymize('u1')
+    monkeypatch.setenv('TASKMATE_PSEUDONYM_SALT', 'a-real-secret-salt-123456')
+    assert pseudonymize('u1').startswith('psn_')
+
+
+@pytest.mark.parametrize('env', [None, 'development', 'test'])
+def test_dev_envs_may_use_dev_salt(monkeypatch, env):
+    monkeypatch.delenv('TASKMATE_PSEUDONYM_SALT', raising=False)
+    if env is None:
+        monkeypatch.delenv('APP_ENV', raising=False)
+    else:
+        monkeypatch.setenv('APP_ENV', env)
+    assert pseudonymize('u1').startswith('psn_')
+
+
+# ---------------------------------------------------------------------- redact: các chỗ lọt khi review
+
+def test_redact_header_style_and_segment_keys():
+    out = redact({'X-API-Key': 'sk-1', 'x-auth-token': 't1', 'pwd': 'p1', 'auth': 'a1', 'Access-Key': 'k1',
+                  'author': 'Hưng', 'input_tokens': 7, 'pin_code': '1234'})
+    assert out == {'X-API-Key': '***', 'x-auth-token': '***', 'pwd': '***', 'auth': '***', 'Access-Key': '***',
+                   'author': 'Hưng', 'input_tokens': 7, 'pin_code': '***'}
+
+
+@pytest.mark.parametrize('text,leak', [
+    ('resp {"api_key": "sk-live-2"}', 'sk-live-2'),
+    ("cfg {'client_secret': 'cs-9'}", 'cs-9'),
+    ('GET /x?access_token=abc999&page=2', 'abc999'),
+    ('Authorization: Token abc123def', 'abc123def'),
+    ('Authorization: Basic dXNlcjpwYXNz', 'dXNlcjpwYXNz'),
+    ('PLANE_API_TOKEN: "quoted value"', 'quoted value'),
+    ('x-api-key=k-77', 'k-77'),
+])
+def test_redact_text_catches_embedded_secrets(text, leak):
+    out = redact_text(text)
+    assert leak not in out and '***' in out
+
+
+def test_user_text_keys_are_fingerprinted_and_long_text_capped():
+    chat = 'Tạo giúp anh task mã giảm giá, gấp lắm. ' * 30
+    out = redact({'natural_language_request': chat, 'User-Request': chat, 'input': chat, 'content': chat,
+                  'decision_summary': 'y' * 1000})
+    for k in ('natural_language_request', 'User-Request', 'input', 'content'):
+        assert out[k] == text_fingerprint(chat)
+    assert len(out['decision_summary']) < 400 and 'cắt 700 ký tự' in out['decision_summary']

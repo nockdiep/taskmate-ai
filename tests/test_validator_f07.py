@@ -25,7 +25,7 @@ from validator import RULES, ActorContext, InMemoryPlaneSnapshot, WorkItemLookup
 P = 'proj-minishop'
 OTHER = 'proj-other'
 T = datetime(2026, 11, 18, 2, 0, tzinfo=timezone.utc)
-ACTOR = ActorContext(actor_id='user-hung', project_id=P)
+ACTOR = ActorContext(actor_id='m-hung', project_id=P)  # Plane member ID của người dùng (từ server session)
 
 SCHEMA, UPDATE, SCOPE, READ = (PolicyRuleId.SCHEMA_001.value, PolicyRuleId.UPDATE_001.value,
                                PolicyRuleId.SCOPE_001.value, PolicyRuleId.READ_001.value)
@@ -53,7 +53,8 @@ def _page(items, complete=True):
 def snapshot(*, members_complete=True, cycles_complete=True, labels_complete=True, wi_complete=True):
     return InMemoryPlaneSnapshot(
         P,
-        members=_page([_member('m-ha'), _member('m-khoa'), _member('m-off', eligible=False),
+        members=_page([_member('m-hung', eligible=False), _member('m-ha'), _member('m-khoa'),
+                       _member('m-off', eligible=False),
                        _member('m-left', status='removed'), _member('m-foreign', project=OTHER)], members_complete),
         cycles=_page([_ref('c-s12', 'CYCLE'), _ref('c-foreign', 'CYCLE', OTHER)], cycles_complete),
         labels=_page([_ref('l-backend', 'LABEL'), _ref('l-mobile', 'LABEL'), _ref('l-foreign', 'LABEL', OTHER),
@@ -242,7 +243,7 @@ def test_schema_error_keeps_raw_identity_and_reports_field_paths_only(store):
 
 
 def test_safe_messages_do_not_leak_internal_ids(store):
-    secrets = ['m-ghost', 'm-off', 'c-foreign', 'l-ghost', OTHER, P, 'wi-', 'user-hung', 'act-1']
+    secrets = ['m-ghost', 'm-off', 'c-foreign', 'l-ghost', OTHER, P, 'wi-', 'm-hung', 'act-1']
     for _, build, kw, _, _ in CASES:
         for err in validate_proposal(build(), ACTOR, snapshot(**kw), now=T).errors:
             assert not any(s in err.safe_message for s in secrets), err.safe_message
@@ -295,3 +296,44 @@ def test_validator_does_not_import_llm_or_executor():
         mods = [n.module or '' for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
         mods += [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
         assert not any(m.split('.')[0] in {'anthropic', 'openai', 'langchain', 'langgraph', 'executor'} for m in mods)
+
+
+# ---------------------------------------------------------------------- R1: actor phải có quyền truy cập project
+
+@pytest.mark.parametrize('actor_id,members_complete,rule,permission', [
+    ('m-stranger', True, SCOPE, 'ACTOR_NO_ACCESS'),        # không có trong member list
+    ('m-left', True, SCOPE, 'ACTOR_NO_ACCESS'),            # có nhưng status không active
+    ('m-foreign', True, SCOPE, 'ACTOR_NO_ACCESS'),         # member của project khác
+    ('m-stranger', False, READ, 'ACTOR_ACCESS_UNKNOWN'),   # member list đọc thiếu → không kết luận
+])
+def test_actor_without_access_is_rejected(store, actor_id, members_complete, rule, permission):
+    ctx = TraceContext.new(project_id=P)
+    with use_trace(ctx):
+        res = validate_proposal(action(create()), ActorContext(actor_id=actor_id, project_id=P),
+                                snapshot(members_complete=members_complete), now=T)
+    assert res.policy_rule_ids == [rule]
+    assert (res.errors[0].details or {}).get('field') == 'actor'
+    assert get_trace(ctx.trace_id)[0].payload['permission_result'] == permission
+
+
+def test_actor_access_does_not_require_eligible(store):
+    # m-hung có eligible=False (không nhận việc) nhưng vẫn là member active → được đề xuất
+    assert validate_proposal(action(create()), ACTOR, snapshot(), now=T).passed
+
+
+# ---------------------------------------------------------------------- R2: dữ liệu không cung cấp = chưa đọc
+
+def test_snapshot_data_not_provided_is_treated_as_incomplete(store):
+    members = _page([_member('m-hung')])
+    a = action(create(label_ids=['l-x'], cycle_id='c-x', assignee_ids=['m-x']))
+    res = validate_proposal(a, ACTOR, InMemoryPlaneSnapshot(P, members=members), now=T)
+    # members ĐÃ cung cấp đầy đủ → assignee lạ là SCOPE; cycles/labels KHÔNG cung cấp → READ (không kết luận)
+    assert [(e.policy_rule_id, e.details['field']) for e in res.errors] == [
+        (SCOPE, 'payload.assignee_ids[0]'), (READ, 'payload.cycle_id'), (READ, 'payload.label_ids[0]')]
+    upd = action(UpdateWorkItemPayload(work_item_id='wi-1', title='x'))
+    assert validate_proposal(upd, ACTOR, InMemoryPlaneSnapshot(P, members=members), now=T).policy_rule_ids == [READ]
+    # Muốn khẳng định "không có label nào" phải truyền rõ danh sách rỗng complete=True
+    explicit = InMemoryPlaneSnapshot(P, members=members, labels=_page([]))
+    assert validate_proposal(action(create(label_ids=['l-x'])), ACTOR, explicit, now=T).policy_rule_ids == [SCOPE]
+    # Không truyền members → chính actor cũng chưa xác minh được → READ-001
+    assert validate_proposal(action(create()), ACTOR, InMemoryPlaneSnapshot(P), now=T).policy_rule_ids == [READ]

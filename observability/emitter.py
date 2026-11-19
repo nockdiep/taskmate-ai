@@ -106,7 +106,11 @@ def make_audit_event(*, actor_ref: str, event_type: str, result: str, action_id:
                      after_fingerprint: str | None = None, event_id: str | None = None,
                      audit_id: str | None = None, occurred_at: datetime | None = None) -> AuditEvent:
     """Tạo shared.models.AuditEvent với audit_id/event_id/occurred_at sinh sẵn nếu bỏ trống.
-    Muốn nối với một trace event: truyền event_id của envelope do emit() trả về."""
+
+    - Muốn nối với một trace event: truyền event_id của envelope do emit() trả về (nhiều audit được
+      nối cùng một event_id).
+    - Retry: giữ lại ĐÚNG object AuditEvent này (cùng audit_id) rồi gọi lại record_audit — không gọi
+      make_audit_event lần nữa (audit_id mới = bản ghi mới)."""
     return AuditEvent(audit_id=audit_id or new_id('aud'), event_id=event_id or new_id('evt'),
                       action_id=action_id, revision=revision, actor_ref=actor_ref, event_type=event_type,
                       before_fingerprint=before_fingerprint, after_fingerprint=after_fingerprint,
@@ -114,8 +118,10 @@ def make_audit_event(*, actor_ref: str, event_type: str, result: str, action_id:
 
 
 def record_audit(event: AuditEvent, *, store: TraceStore | None = None) -> AuditEvent:
-    """Ghi bất biến một AuditEvent (actor_ref được pseudonymize, result được xóa secret).
-    audit_id/event_id đã có → bỏ qua. Trả về bản đã lưu."""
+    """Ghi bất biến một AuditEvent (actor_ref được pseudonymize, result được xóa secret). Trả về bản đã lưu.
+
+    Cùng audit_id + cùng nội dung → coi là retry, không ghi thêm. Cùng audit_id nhưng nội dung khác →
+    observability.store.AuditConflictError (audit không bao giờ bị bỏ qua im lặng)."""
     safe = event.model_copy(update={'actor_ref': pseudonymize(event.actor_ref),
                                     'result': redact_text(event.result)})
     if (store or get_store()).insert_audit(safe):
@@ -138,8 +144,10 @@ def get_action_events(action_id: str, *, store: TraceStore | None = None) -> lis
     return (store or get_store()).events_by_action(action_id)
 
 
-def get_audit(*, action_id: str | None = None, store: TraceStore | None = None) -> list[AuditEvent]:
-    return (store or get_store()).audits(action_id=action_id)
+def get_audit(*, action_id: str | None = None, event_id: str | None = None,
+              store: TraceStore | None = None) -> list[AuditEvent]:
+    """Audit theo action_id và/hoặc event_id (mọi audit nối với một trace event)."""
+    return (store or get_store()).audits(action_id=action_id, event_id=event_id)
 
 
 def purge_expired_traces(now: datetime, *, store: TraceStore | None = None) -> int:

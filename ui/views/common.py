@@ -98,15 +98,34 @@ def render_sidebar(actor: ActorContext) -> None:
                 if k.startswith('tm_'):
                     del st.session_state[k]
             st.rerun()
-        if st.button('♻️ Reset dữ liệu demo',
-                     help='Đưa proposal của project này về PENDING_REVIEW như mock ban đầu.'):
-            try:
-                get_backend().reset_project(token())
-                st.session_state.pop('tm_last_review_response', None)
-                st.toast('Đã reset sandbox của project.')
-                st.rerun()
-            except BackendError as e:
-                handle_error(e)
+        _render_reset(actor)
+
+
+def _render_reset(actor: ActorContext) -> None:
+    """Reset dùng chung cho cả project: chỉ OWNER/AUTHORIZED_ROLE, phải xác nhận, báo rõ phạm vi."""
+    st.divider()
+    st.markdown('**♻️ Reset sandbox**')
+    try:
+        scope = get_backend().describe_reset(token())
+    except BackendError as e:
+        handle_error(e)
+        return
+    st.caption(f'Áp dụng cho **cả project** {actor.project_id}: đưa proposal về PENDING_REVIEW, xóa approval, '
+               f'phát hành review mới. Đang có **{scope.other_active_sessions}** phiên khác mở project này. '
+               'Không ảnh hưởng: phiên đăng nhập, chat, project khác, audit log.')
+    if not scope.allowed:
+        st.caption(f'🔒 {scope.reason}')
+        return
+    confirmed = st.checkbox('Tôi hiểu reset ảnh hưởng mọi phiên của project', key='tm_reset_confirm')
+    if st.button('Reset dữ liệu demo', disabled=not confirmed):
+        try:
+            res = get_backend().reset_project(token())
+            st.session_state.pop('tm_last_review_response', None)
+            st.session_state.pop('tm_reset_confirm', None)
+            st.toast(f'Đã reset sandbox (lần {res.epoch}); {res.other_active_sessions} phiên khác bị ảnh hưởng.')
+            st.rerun()
+        except BackendError as e:
+            handle_error(e)
 
 
 def render_action_card(av: ActionView) -> None:

@@ -77,6 +77,15 @@ class SandboxSessionStore:
                 return None
             return rec
 
+    def count_active(self, project_id: str, *, exclude_session_id: str | None = None,
+                     now: datetime | None = None) -> int:
+        """Số phiên còn hiệu lực đang làm việc trên project (để báo phạm vi ảnh hưởng của reset)."""
+        now = now or datetime.now(timezone.utc)
+        with self._lock:
+            return sum(1 for r in self._by_digest.values()
+                       if r.actor.project_id == project_id and not r.revoked and now < r.expires_at
+                       and r.session_id != exclude_session_id)
+
     def revoke(self, token: str | None) -> None:
         if not token:
             return

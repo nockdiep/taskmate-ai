@@ -55,10 +55,26 @@ ui/
 | actor_id lấy từ server session, không đọc từ client | UI chỉ giữ `tm_session_token`; mọi hàm backend nhận token và tự tra `ActorContext` |
 | Body quyết định không có actor_id | Dùng `ReviewDecisionInput` (`extra=forbid`); backend validate lại cả khi UI đưa model; có test |
 | Quyết định gắn revision + payload_hash đã xem | Form gửi đúng `revision`/`reviewed_payload_hash`; lệch → `APPROVAL_INVALID` |
-| Idempotency theo `submission_id` (D25) | Gửi lại cùng ID → `ALREADY_PROCESSED`, không tạo Approval mới |
+| Idempotency theo `submission_id` (D25) | Lưu fingerprint nội dung (`request_fingerprint`: review_request_id + decisions, bỏ `submitted_at`). Cùng ID + cùng actor/project + cùng nội dung → `ALREADY_PROCESSED`; cùng ID nhưng khác nội dung/actor/project → `CONFLICT`, không áp dụng |
 | ReviewRequest hết hạn sau 24h (D20) | Sandbox phát hành lại review lúc khởi tạo; quá hạn → `EXPIRED` |
 | Phạm vi project | Session gắn 1 project; review của project khác → `NOT_FOUND` |
 | UTC ở backend, giờ địa phương ở UI (D08) | `fmt_dt` hiển thị Asia/Ho_Chi_Minh |
+
+## Trạng thái sandbox dùng chung & phạm vi reset
+
+Trạng thái proposal/review/approval được **dùng chung theo `project_id`** — đây là thiết kế chủ đích cho demo
+nhiều vai trò: Member và Owner (hai phiên/tab) cùng thấy một proposal, giống server thật nơi proposal thuộc
+project chứ không thuộc phiên. Chat là dữ liệu theo phiên.
+
+`reset_project()`:
+
+| | Phạm vi |
+|---|---|
+| Quyền | Chỉ OWNER/AUTHORIZED_ROLE; MEMBER → `FORBIDDEN`. UI bắt tick xác nhận và hiện số phiên khác bị ảnh hưởng |
+| Có reset (mọi phiên của project) | actions, batches, reviews, approvals; review phát hành lại với ID mới (`…-e{n}`) |
+| Không reset | phiên đăng nhập + chat từng phiên, project khác, audit log (append-only, thêm `demo.reset`), sổ `submission_id` |
+| Form cũ ở phiên khác | Gửi vào review cũ (đã retired) → `STALE_STATE` (`F07-STALE-001`) |
+| Gửi lại request trước reset | `ALREADY_PROCESSED` với kết quả cũ, không áp dụng vào review mới |
 
 ## Chưa làm (nhiệm vụ sau)
 

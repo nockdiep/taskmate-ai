@@ -3,9 +3,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from shared.models import (ActionStatus, ApproverRole, ErrorCode, Priority, ReviewDecisionInput, ReviewDecisionItem,
+from shared.models import (ActionStatus, ApproverRole, ErrorCode, Priority, ReviewDecision, ReviewDecisionInput, ReviewDecisionItem,
                            REVIEW_TTL)
-from ui.demo_backend import BackendError, DemoBackend, SandboxSessionStore, load_fixture
+from ui.demo_backend import BackendError, DemoBackend, SandboxSessionStore, load_fixture, request_fingerprint
 from ui.demo_backend.fixtures import check_fixture
 from ui.demo_backend.session import ActorContext
 
@@ -196,13 +196,6 @@ def test_expired_review_blocks_decision(backend):
     assert e.value.error.code == ErrorCode.APPROVAL_INVALID
 
 
-def test_reset_restores_pending(backend):
-    t = backend.login_sandbox(OWNER, P)
-    decide(backend, t)
-    backend.reset_project(t)
-    assert backend.get_review_view(t).actions[0].action.status == ActionStatus.PENDING_REVIEW
-
-
 def test_views_are_copies(backend):
     t = backend.login_sandbox(OWNER, P)
     backend.get_review_view(t).actions[0].action.status = ActionStatus.APPROVED
@@ -216,3 +209,109 @@ def test_chat_mock_reports_pending(backend):
     assert 'PENDING_REVIEW' in reply
     with pytest.raises(BackendError):
         backend.send_chat(t, '   ')
+
+
+# ------------------------------------------------------------------ idempotency theo fingerprint (D25)
+
+def test_same_submission_id_different_decision_is_conflict(backend):
+    t = backend.login_sandbox(OWNER, P)
+    first = decide(backend, t, 'APPROVE', submission_id='sub-fp')
+    again = decide(backend, t, 'REJECT', submission_id='sub-fp')   # cùng ID, khác nội dung
+    assert first.status == 'ACCEPTED'
+    assert again.status == 'CONFLICT' and again.action_results == []
+    res = backend.get_result_view(t)
+    assert res.actions[0].action.status == ActionStatus.APPROVED     # quyết định đầu giữ nguyên
+    assert len(res.actions[0].approvals) == 1
+    assert any(e.event_type == 'f06.review.conflict' for e in res.audit_events)
+
+
+def test_same_submission_id_from_other_actor_is_conflict(backend):
+    owner = backend.login_sandbox(OWNER, P)
+    member = backend.login_sandbox(MEMBER, P)
+    decide(backend, member, submission_id='sub-shared')            # member bị FORBIDDEN nhưng vẫn ghi sổ
+    assert decide(backend, owner, submission_id='sub-shared').status == 'CONFLICT'
+    assert backend.get_review_view(owner).actions[0].action.status == ActionStatus.PENDING_REVIEW
+
+
+def test_submitted_at_does_not_change_fingerprint(backend):
+    t = backend.login_sandbox(OWNER, P)
+    a = backend.get_review_view(t).actions[0].action
+    item = ReviewDecisionItem(action_id=ACTION, decision='APPROVE', revision=1, reviewed_payload_hash=a.payload_hash)
+    b1 = ReviewDecisionInput(review_request_id=REVIEW, submission_id='s', decisions=[item],
+                             submitted_at=datetime(2026, 11, 19, 1, tzinfo=timezone.utc))
+    b2 = b1.model_copy(update={'submitted_at': datetime(2026, 11, 19, 2, tzinfo=timezone.utc), 'submission_id': 'x'})
+    b3 = b1.model_copy(update={'decisions': [item.model_copy(update={'decision': ReviewDecision.REJECT})]})
+    assert request_fingerprint(b1) == request_fingerprint(b2) != request_fingerprint(b3)
+    assert backend.submit_review_decisions(t, b1).status == 'ACCEPTED'
+    assert backend.submit_review_decisions(t, b1.model_copy(update={'submitted_at': None})).status == 'ALREADY_PROCESSED'
+
+
+def test_fingerprint_ignores_decision_order():
+    mk = lambda aid: ReviewDecisionItem(action_id=aid, decision='REJECT', revision=1, reviewed_payload_hash='a' * 64)
+    x = ReviewDecisionInput(review_request_id=REVIEW, submission_id='s', decisions=[mk('a1'), mk('a2')])
+    y = ReviewDecisionInput(review_request_id=REVIEW, submission_id='s', decisions=[mk('a2'), mk('a1')])
+    assert request_fingerprint(x) == request_fingerprint(y)
+
+
+# ------------------------------------------------------------------ reset: quyền + phạm vi
+
+def test_member_cannot_reset(backend):
+    owner = backend.login_sandbox(OWNER, P)
+    decide(backend, owner)
+    member = backend.login_sandbox(MEMBER, P)
+    assert backend.describe_reset(member).allowed is False
+    with pytest.raises(BackendError) as e:
+        backend.reset_project(member)
+    assert e.value.error.code == ErrorCode.FORBIDDEN
+    assert backend.get_result_view(owner).actions[0].action.status == ActionStatus.APPROVED
+
+
+def test_reset_scope_and_isolation(backend):
+    owner = backend.login_sandbox(OWNER, P)
+    member = backend.login_sandbox(MEMBER, P)
+    other_project = backend.login_sandbox(OTHER_OWNER, 'proj-marketing-demo')
+    backend.send_chat(member, 'xin chào')
+    old_rr = backend.get_review_view(member).review.review_request_id
+    first = decide(backend, owner, submission_id='sub-before-reset')
+
+    scope = backend.describe_reset(owner)
+    assert scope.other_active_sessions == 1                       # chỉ đếm phiên khác CÙNG project
+    res = backend.reset_project(owner)
+    assert res.epoch == 1 and res.other_active_sessions == 1
+
+    # Có reset: proposal về PENDING, approval cũ biến mất, review mới có ID mới.
+    view = backend.get_review_view(member)
+    assert view.actions[0].action.status == ActionStatus.PENDING_REVIEW and view.actions[0].approvals == []
+    assert view.review.review_request_id != old_rr and view.review.status == 'PENDING'
+    # Không reset: phiên + chat của phiên khác, project khác, audit log.
+    assert backend.whoami(member).actor_id == MEMBER
+    assert any(m['content'] == 'xin chào' for m in backend.get_chat(member))
+    assert backend.whoami(other_project).project_id == 'proj-marketing-demo'
+    audit = backend.get_result_view(owner).audit_events
+    assert any(e.event_type == 'f06.review.decision' for e in audit)       # sự kiện trước reset vẫn còn
+    assert any(e.event_type == 'demo.reset' and e.result.startswith('OK') for e in audit)
+
+    # Form cũ (review_request_id cũ) ở phiên khác không thể gửi vào review mới.
+    a = view.actions[0].action
+    stale = ReviewDecisionInput(review_request_id=old_rr, submission_id='sub-stale-tab', decisions=[
+        ReviewDecisionItem(action_id=ACTION, decision='APPROVE', revision=1, reviewed_payload_hash=a.payload_hash)])
+    with pytest.raises(BackendError) as e:
+        backend.submit_review_decisions(owner, stale)
+    assert e.value.error.code == ErrorCode.STALE_STATE
+
+    # Replay request trước reset: trả kết quả cũ, KHÔNG áp dụng lại vào review mới.
+    replay = backend.submit_review_decisions(owner, ReviewDecisionInput(
+        review_request_id=old_rr, submission_id='sub-before-reset', decisions=stale.decisions))
+    assert replay.status == 'ALREADY_PROCESSED' and replay.action_results == first.action_results
+    assert backend.get_review_view(owner).actions[0].action.status == ActionStatus.PENDING_REVIEW
+
+    # Review mới vẫn duyệt bình thường.
+    assert decide(backend, owner, submission_id='sub-after-reset').status == 'ACCEPTED'
+
+
+def test_reset_does_not_touch_other_project(backend):
+    owner = backend.login_sandbox(OWNER, P)
+    other = backend.login_sandbox(OTHER_OWNER, 'proj-marketing-demo')
+    backend.reset_project(other)
+    assert backend.describe_reset(owner).epoch == 0
+    assert backend.get_review_view(owner).review.review_request_id == REVIEW

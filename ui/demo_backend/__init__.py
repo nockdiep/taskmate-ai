@@ -8,14 +8,17 @@ from .service import (
     BackendError,
     DemoBackend,
     LoginOption,
+    ResetScope,
     ResultView,
     ReviewView,
+    can_reset_sandbox,
+    request_fingerprint,
     role_satisfies,
 )
 from .session import ActorContext, SandboxSessionStore
 
 __all__ = [
     'DEFAULT_FIXTURE_PATH', 'DemoFixture', 'load_fixture',
-    'ActionView', 'BackendError', 'DemoBackend', 'LoginOption', 'ResultView', 'ReviewView', 'role_satisfies',
+    'ActionView', 'BackendError', 'DemoBackend', 'LoginOption', 'ResetScope', 'ResultView', 'ReviewView', 'can_reset_sandbox', 'request_fingerprint', 'role_satisfies',
     'ActorContext', 'SandboxSessionStore',
 ]

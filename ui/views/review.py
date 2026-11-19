@@ -108,6 +108,13 @@ def render() -> None:
         for r in last['action_results']:
             err = f' · lỗi `{r["safe_error_code"]}`' if r.get('safe_error_code') else ''
             st.markdown(f'- `{r["action_id"]}` → **{r["decision_status"]}**{err}')
+        if last['status'] == 'CONFLICT':
+            st.caption('submission_id này đã được dùng cho một quyết định KHÁC (khác nội dung, người gửi hoặc '
+                       'project). Backend không áp dụng request này. Form đã được cấp submission_id mới — '
+                       'kiểm tra lại trạng thái rồi gửi lại nếu cần.')
+        elif last['status'] == 'ALREADY_PROCESSED':
+            st.caption('Request trùng với một lần gửi trước (cùng submission_id, cùng nội dung): trả lại kết quả cũ, '
+                       'không tạo approval mới (D25).')
         if ok:
             st.caption('resume_status=WAITING vì skeleton chưa nối LangGraph Command(resume) và F08.')
 

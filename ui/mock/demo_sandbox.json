@@ -1,0 +1,176 @@
+{
+  "fixture_version": "ui-demo-v1",
+  "schema_version": "1.2.0",
+  "note": "Mock cho demo Streamlit (Nhánh 4). Dữ liệu giả, KHÔNG phải dữ liệu Plane thật. Mọi object phải parse được bằng shared.models; payload_hash tính bằng shared.hashing.compute_payload_hash. Đổi payload => chạy pytest ui/tests để lấy hash mới.",
+  "projects": [
+    {
+      "project_id": "proj-taskmate-demo",
+      "name": "TaskMate Demo Sandbox",
+      "provenance": "mock:ui-demo-v1",
+      "fetched_at": "2026-11-19T08:00:00Z"
+    },
+    {
+      "project_id": "proj-marketing-demo",
+      "name": "Marketing Demo Sandbox",
+      "provenance": "mock:ui-demo-v1",
+      "fetched_at": "2026-11-19T08:00:00Z"
+    }
+  ],
+  "members": [
+    {
+      "member_id": "plane-mem-an",
+      "project_id": "proj-taskmate-demo",
+      "display_name": "Nguyễn Văn An",
+      "status": "active",
+      "role": "admin",
+      "eligible": true,
+      "fetched_at": "2026-11-19T08:00:00Z"
+    },
+    {
+      "member_id": "plane-mem-binh",
+      "project_id": "proj-taskmate-demo",
+      "display_name": "Trần Thị Bình",
+      "status": "active",
+      "role": "member",
+      "eligible": true,
+      "fetched_at": "2026-11-19T08:00:00Z"
+    },
+    {
+      "member_id": "plane-mem-chi",
+      "project_id": "proj-taskmate-demo",
+      "display_name": "Lê Minh Chi",
+      "status": "active",
+      "role": "member",
+      "eligible": true,
+      "fetched_at": "2026-11-19T08:00:00Z"
+    },
+    {
+      "member_id": "plane-mem-dung",
+      "project_id": "proj-marketing-demo",
+      "display_name": "Phạm Quốc Dũng",
+      "status": "active",
+      "role": "admin",
+      "eligible": true,
+      "fetched_at": "2026-11-19T08:00:00Z"
+    },
+    {
+      "member_id": "plane-mem-binh",
+      "project_id": "proj-marketing-demo",
+      "display_name": "Trần Thị Bình",
+      "status": "active",
+      "role": "member",
+      "eligible": true,
+      "fetched_at": "2026-11-19T08:00:00Z"
+    }
+  ],
+  "demo_actors": [
+    {
+      "actor_id": "demo-user-an",
+      "display_name": "Nguyễn Văn An",
+      "memberships": [
+        {"project_id": "proj-taskmate-demo", "member_id": "plane-mem-an", "taskmate_role": "OWNER"}
+      ]
+    },
+    {
+      "actor_id": "demo-user-binh",
+      "display_name": "Trần Thị Bình",
+      "memberships": [
+        {"project_id": "proj-taskmate-demo", "member_id": "plane-mem-binh", "taskmate_role": "MEMBER"},
+        {"project_id": "proj-marketing-demo", "member_id": "plane-mem-binh", "taskmate_role": "MEMBER"}
+      ]
+    },
+    {
+      "actor_id": "demo-user-chi",
+      "display_name": "Lê Minh Chi",
+      "memberships": [
+        {"project_id": "proj-taskmate-demo", "member_id": "plane-mem-chi", "taskmate_role": "MEMBER"}
+      ]
+    },
+    {
+      "actor_id": "demo-user-dung",
+      "display_name": "Phạm Quốc Dũng",
+      "memberships": [
+        {"project_id": "proj-marketing-demo", "member_id": "plane-mem-dung", "taskmate_role": "OWNER"}
+      ]
+    }
+  ],
+  "proposal_batches": [
+    {
+      "batch_id": "batch-demo-0001",
+      "project_id": "proj-taskmate-demo",
+      "source_feature": "F05",
+      "source_ref": "chat:thread-demo-0001",
+      "action_ids": ["act-demo-0001"],
+      "created_at": "2026-11-19T08:05:00Z"
+    }
+  ],
+  "proposed_actions": [
+    {
+      "schema_version": "1.2.0",
+      "action_id": "act-demo-0001",
+      "project_id": "proj-taskmate-demo",
+      "batch_id": "batch-demo-0001",
+      "source_feature": "F05",
+      "operation": "CREATE_WORK_ITEM",
+      "payload": {
+        "operation": "CREATE_WORK_ITEM",
+        "title": "Xây dựng màn hình Review theo lô cho F06",
+        "description": "Màn hình Review hiển thị cả lô đề xuất; người duyệt quyết định cho từng action (duyệt/từ chối/sửa).",
+        "acceptance_criteria": [
+          "Hiển thị payload, revision và payload_hash của từng action",
+          "Không gửi actor_id từ UI; backend lấy actor từ server session",
+          "Hiển thị trạng thái PENDING_REVIEW và thời hạn 24h"
+        ],
+        "priority": "high",
+        "due_date": "2026-11-28",
+        "assignee_ids": ["plane-mem-chi"],
+        "cycle_id": null,
+        "label_ids": null
+      },
+      "evidence_refs": [
+        {
+          "kind": "OTHER",
+          "source_id": "chat:thread-demo-0001:msg-0001",
+          "project_id": "proj-taskmate-demo",
+          "excerpt": "Tạo task làm màn hình Review theo lô cho F06, giao cho Chi, ưu tiên cao, hạn 28/11.",
+          "provenance": "mock:ui-demo-v1",
+          "captured_at": "2026-11-19T08:04:30Z"
+        }
+      ],
+      "read_complete": true,
+      "duplicate_candidates": [],
+      "assignment_resolution": "EXPLICIT_RESOLVED",
+      "revision": 1,
+      "payload_hash": "a5b4ed26e2e8068e5f6ae39bd6bcdd90bcc6b0c02f73e6e356d829cf627f68b4",
+      "status": "PENDING_REVIEW",
+      "created_at": "2026-11-19T08:05:00Z"
+    }
+  ],
+  "review_requests": [
+    {
+      "review_request_id": "rr-demo-0001",
+      "thread_id": "thread-demo-0001",
+      "batch_id": "batch-demo-0001",
+      "action_ids": ["act-demo-0001"],
+      "payload_hashes": {
+        "act-demo-0001": "a5b4ed26e2e8068e5f6ae39bd6bcdd90bcc6b0c02f73e6e356d829cf627f68b4"
+      },
+      "required_roles_by_action": {
+        "act-demo-0001": "OWNER"
+      },
+      "review_summary": "1 đề xuất tạo Work Item (priority high, giao cho người khác) — cần Owner duyệt theo §6.2.",
+      "status": "PENDING",
+      "issued_at": "2026-11-19T08:05:00Z",
+      "expires_at": "2026-11-20T08:05:00Z"
+    }
+  ],
+  "chat_seed": {
+    "proj-taskmate-demo": [
+      {"role": "USER", "content": "Tạo task làm màn hình Review theo lô cho F06, giao cho Chi, ưu tiên cao, hạn 28/11."},
+      {"role": "ASSISTANT", "content": "Tôi đã lập 1 đề xuất CREATE_WORK_ITEM (act-demo-0001). Đề xuất đang ở trạng thái PENDING_REVIEW — hãy mở trang Review để duyệt. Tôi chưa ghi gì lên Plane."}
+    ],
+    "proj-marketing-demo": [
+      {"role": "ASSISTANT", "content": "Project này hiện không có đề xuất nào đang chờ duyệt."}
+    ]
+  }
+}

@@ -1,0 +1,37 @@
+"""TaskMate AI — Streamlit skeleton (Nhánh 4).
+
+Chạy từ thư mục gốc repo:
+    streamlit run ui/app.py
+
+Mô phỏng cho demo: phiên đăng nhập giả lập + mock JSON. KHÔNG phải xác thực/RBAC production.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+# `streamlit run ui/app.py` chỉ thêm thư mục ui/ vào sys.path; thêm gốc repo để import shared/ và ui/.
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import streamlit as st  # noqa: E402
+
+from ui.views import chat, common, login, result, review  # noqa: E402
+
+st.set_page_config(page_title='TaskMate AI — Demo', page_icon='✅', layout='wide')
+
+common.PAGES.clear()
+actor = common.current_actor()
+if actor is None:
+    nav = st.navigation([st.Page(login.render, title='Chọn actor (sandbox)', icon='🔑', url_path='login')])
+else:
+    common.PAGES.update({
+        'chat': st.Page(chat.render, title='Chat', icon='💬', url_path='chat', default=True),
+        'review': st.Page(review.render, title='Review', icon='📝', url_path='review'),
+        'result': st.Page(result.render, title='Result', icon='📊', url_path='result'),
+    })
+    common.render_sidebar(actor)
+    nav = st.navigation({'TaskMate': list(common.PAGES.values())})
+
+nav.run()

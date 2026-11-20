@@ -338,9 +338,9 @@ def reconcile_unknown(action: ProposedAction, *, read_adapter: ReadAdapterSource
 
     Trả ReadbackResult với reconciliation_status ∈ {'SUCCESS','RETRY_ALLOWED','NEEDS_MANUAL_CHECK'}:
     - SUCCESS            trạng thái trên Plane khớp payload.
-    - RETRY_ALLOWED      chứng minh được CHƯA ghi gì (CREATE: không có item khớp tiêu đề tạo sau started_at trong danh
-                         sách đọc đủ; UPDATE/ASSIGN/ATTACH: item vẫn y hệt before_state_fingerprint) VÀ không step ghi
-                         nào báo SUCCESS. Retry vẫn phải qua revision + approval mới.
+    - RETRY_ALLOWED      chứng minh được CHƯA ghi gì: UPDATE/ASSIGN/ATTACH item vẫn y hệt before_state_fingerprint VÀ
+                         không step ghi nào báo SUCCESS. CREATE KHÔNG BAO GIỜ RETRY_ALLOWED: không thấy item theo
+                         title không phải bằng chứng (PR-1). Retry vẫn phải qua revision + approval mới.
     - NEEDS_MANUAL_CHECK mọi trường hợp còn lại (đọc lỗi/thiếu, nhiều ứng viên, item tồn tại nhưng lệch, ...).
     """
     payload = action.payload
@@ -361,7 +361,10 @@ def reconcile_unknown(action: ProposedAction, *, read_adapter: ReadAdapterSource
             want = payload.title.strip()
             cands = [i for i in res.data.items if i.title.strip() == want and i.created_at >= floor]
             if not cands:
-                return result('NEEDS_MANUAL_CHECK' if any_write_ok else 'RETRY_ALLOWED', False)
+                # PR-1: KHÔNG thấy item theo title KHÔNG chứng minh CREATE chưa xảy ra (item có thể đã tạo rồi bị đổi
+                # title). Read port chưa tra được theo external_id (DTO dùng chung không có trường này) → không có
+                # bằng chứng "chưa ghi" → NEEDS_MANUAL_CHECK, không bao giờ RETRY_ALLOWED cho CREATE ở đây.
+                return result('NEEDS_MANUAL_CHECK', None)
             if len(cands) > 1:
                 return result('NEEDS_MANUAL_CHECK', None)
             item = cands[0]

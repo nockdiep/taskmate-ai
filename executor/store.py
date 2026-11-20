@@ -472,10 +472,12 @@ class ExecutorStore:
         (APPROVAL_CONSUMED, EXECUTION_STARTED) đã commit cùng nhau. Lỗi bất kỳ → rollback toàn bộ, không ghi gì.
         """
         attempt_id = attempt_id or f'att-{uuid.uuid4()}'
-        now = self._now()
-        now_s = _ts(now)
         try:
             with self.transaction() as db:
+                # PR-3: thời điểm hiệu lực lấy SAU khi BEGIN IMMEDIATE giành được write lock — chờ lock lâu không được
+                # làm approval đã hết hạn vẫn qua kiểm tra expiry; dùng chung cho claimed_at/consumed_at/started_at.
+                now = self._now()
+                now_s = _ts(now)
                 if db.execute('SELECT 1 FROM execution_claims WHERE action_id=? AND revision=?',
                               (action_id, revision)).fetchone():
                     raise _duplicate('(action_id, revision) đã được thực thi — chặn ghi đúp')

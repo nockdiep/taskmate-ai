@@ -323,14 +323,21 @@ def readback_mismatches(detail: WorkItemDetail, payload: WritePayload) -> list[s
         if not same:
             bad.append(name)
     if isinstance(payload, UpdateWorkItemPayload) and needs_current_description(payload):
+        # build_update_body ghép: [description mới | cũ] + [khối AC mới | cũ]. Phần KHÔNG sửa chưa biết trước, nhưng
+        # phần đã sửa phải khớp CHÍNH XÁC và đúng ranh giới khối AC — không chấp nhận chỉ trùng tiền tố/hậu tố (PR-2).
         got = _squash(detail.description)
         heading = _squash(AC_HEADING)
         if 'description' in payload.model_fields_set:
             want = _squash(render_description(payload.description, None)[1])
-            ok = got.startswith(want) if want else (not got or got.startswith(heading))
+            rest = got[len(want):] if got.startswith(want) else None
+            ok = rest is not None and (rest == '' or (rest.startswith(heading) and rest.count(heading) == 1))
         else:
             want = _squash(render_description(None, payload.acceptance_criteria)[1])
-            ok = got.endswith(want) if want else heading not in got
+            if want:
+                head = got[:-len(want)] if got.endswith(want) else None
+                ok = head is not None and heading not in head
+            else:
+                ok = heading not in got
         if not ok:
             bad.append('description')
     return bad

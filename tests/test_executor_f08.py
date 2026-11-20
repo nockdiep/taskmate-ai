@@ -28,6 +28,7 @@ from executor import (
     reconcile_attempt,
     reconcile_unknown,
 )
+from executor.write_adapter import readback_mismatches
 from executor.store import ClaimRejectedError, ReconcileRound, StoreError
 from plane import READ_TOOL_ALLOWLIST, AllowlistedSession, PlaneMCPReadAdapter, ToolNotAllowedError
 from plane.mock_adapter import load_fixture
@@ -824,15 +825,17 @@ def test_a16_create_timeout_item_was_created_reconciles_success(store):
     assert len(create_requests(w)) == 1
 
 
-def test_a16_create_timeout_not_created_retry_allowed_but_never_blind_retry(store):
+def test_a16_create_timeout_not_found_needs_manual_check_never_blind_retry(store):
+    """PR-1: không thấy item theo title KHÔNG chứng minh CREATE chưa xảy ra → NEEDS_MANUAL_CHECK (trước đây
+    RETRY_ALLOWED)."""
     w = MockPlaneWriteAdapter('unknown', unknown_applied=False)
     action = make_action(CreateWorkItemPayload(title='A16 not applied'))
     approval = approve(action)
     out = run(store, w, action, approval)
-    _assert_reconciled(store, out, 'RETRY_ALLOWED')
-    assert out.execution.readback.confirmed is False
+    _assert_reconciled(store, out, 'NEEDS_MANUAL_CHECK')
+    assert out.execution.readback.confirmed is None
     assert items_titled(w, 'A16 not applied') == []
-    # RETRY_ALLOWED không mở lại revision cũ: chạy lại cùng approval → DUPLICATE, không gửi CREATE lần 2
+    # không mở lại revision cũ: chạy lại cùng approval → DUPLICATE, không gửi CREATE lần 2
     again = run(store, w, action, approval)
     assert again.kind == 'DUPLICATE'
     assert len(create_requests(w)) == 1
@@ -880,7 +883,7 @@ def test_a16_real_rest_adapter_timeout_after_send_is_unknown_and_sent_once(store
     plane_state = MockPlaneWriteAdapter('success')  # chỉ dùng làm "Plane" để đọc lại (item chưa được tạo)
     action = make_action(CreateWorkItemPayload(title='A16 rest'))
     out = run(store, writer, action, approve(action), read_adapter=plane_state.read_adapter)
-    _assert_reconciled(store, out, 'RETRY_ALLOWED')
+    _assert_reconciled(store, out, 'NEEDS_MANUAL_CHECK')  # PR-1: CREATE không bao giờ RETRY_ALLOWED theo title
     assert len(transport.calls) == 1 and transport.calls[0][0] == 'POST'
     assert out.write_result.retryable is False
 
@@ -890,7 +893,7 @@ def test_a16_adapter_exception_after_claim_is_treated_as_unknown(store):
     writer = RaisingWriteAdapter()
     action = make_action(CreateWorkItemPayload(title='A16 raise'))
     out = run(store, writer, action, approve(action), read_adapter=w.read_adapter)
-    _assert_reconciled(store, out, 'RETRY_ALLOWED')
+    _assert_reconciled(store, out, 'NEEDS_MANUAL_CHECK')  # PR-1
     assert writer.calls == 1
 
 
@@ -1075,15 +1078,18 @@ def test_r4_other_revision_of_executed_action_is_blocked(store, mode, first_stat
 
 
 def test_r4_new_revision_allowed_after_retry_allowed(store):
-    """R4: RETRY_ALLOWED (đối soát chứng minh chưa ghi) → revision mới + approval mới được thực thi."""
+    """R4: RETRY_ALLOWED (đối soát chứng minh chưa ghi — UPDATE: fingerprint không đổi) → revision mới + approval
+    mới được thực thi. (CREATE không còn đạt RETRY_ALLOWED theo title — PR-1.)"""
     w = MockPlaneWriteAdapter('unknown', unknown_applied=False)
-    rev1 = make_action(CreateWorkItemPayload(title='R4 retry'), action_id='act-r4-retry')
+    fp = item_fp(w)
+    rev1 = make_action(UpdateWorkItemPayload(work_item_id=ITEM, title='R4 retry'), action_id='act-r4-retry', fp=fp)
     assert run(store, w, rev1, approve(rev1)).action_status == ActionStatus.RETRY_ALLOWED
     w2 = MockPlaneWriteAdapter('success', snapshot=w.snapshot)
-    rev2 = make_action(CreateWorkItemPayload(title='R4 retry'), action_id=rev1.action_id, revision=2)
+    rev2 = make_action(UpdateWorkItemPayload(work_item_id=ITEM, title='R4 retry'), action_id=rev1.action_id,
+                       revision=2, fp=fp)
     out = run(store, w2, rev2, approve(rev2))
     assert out.kind == 'EXECUTED' and out.action_status == ActionStatus.SUCCESS
-    assert len(items_titled(w2, 'R4 retry')) == 1
+    assert w2.snapshot['issue_details'][ITEM]['name'] == 'R4 retry'
 
 
 def test_r4_concurrent_revisions_of_same_action_write_once(tmp_path):
@@ -1727,3 +1733,150 @@ def test_r9_trusted_backend_assumption_internal_primitive_cannot_prove_provenanc
     got = store._record_reconciliation(att, readback=stale, ctx=ctx, expect_action_status=ActionStatus.RECONCILING,
                                        round=new)
     assert got.readback.reconciliation_status == 'SUCCESS'  # được chấp nhận: trách nhiệm của caller nội bộ tin cậy
+
+
+# ============================================================================ PR review findings
+
+# ---------------------------------------------------------------- PR-1 (P1): CREATE timeout + đổi title → không retry
+
+class RenameAfterCreateAdapter(MockPlaneWriteAdapter):
+    """CREATE đã áp dụng trên Plane nhưng client timeout; rồi có người đổi title trước khi đối soát."""
+
+    def execute(self, **kw):
+        result = super().execute(**kw)
+        for d in self.snapshot['issue_details'].values():
+            if d.get('external_id') == kw.get('external_ref'):
+                d['name'] = d['name'] + ' (renamed)'
+        for rows in self.snapshot['project_issues'].values():
+            for r in _rows(rows):
+                if r['id'] in {i for i, d in self.snapshot['issue_details'].items()
+                               if d.get('external_id') == kw.get('external_ref')}:
+                    r['name'] = r['name'] + ' (renamed)'
+        return result
+
+
+def _items_with_ref(w, ref):
+    return [d for d in w.snapshot['issue_details'].values() if d.get('external_id') == ref]
+
+
+def test_pr1_create_timeout_created_then_renamed_never_retry_allowed(store):
+    w = RenameAfterCreateAdapter('unknown', unknown_applied=True)
+    rev1 = make_action(CreateWorkItemPayload(title='PR1 create'), action_id='act-pr1')
+    out = run(store, w, rev1, approve(rev1))
+    assert len(_items_with_ref(w, 'act-pr1:1')) == 1          # Plane ĐÃ tạo item
+    assert out.execution.status == ExecutionAttemptStatus.UNKNOWN_RESULT
+    assert out.reconciliation_status == 'NEEDS_MANUAL_CHECK'  # không thấy title ≠ chưa tạo
+    assert out.action_status == ActionStatus.NEEDS_MANUAL_CHECK
+    # retry bằng revision mới bị chặn (rev1 không RETRY_ALLOWED) → không có CREATE thứ hai
+    rev2 = make_action(CreateWorkItemPayload(title='PR1 create'), action_id='act-pr1', revision=2)
+    again = run(store, w, rev2, approve(rev2))
+    assert again.kind == 'DUPLICATE'
+    assert len(create_requests(w)) == 1 and len(_items_with_ref(w, 'act-pr1:1')) == 1
+    # đối soát lại (chỉ đọc) vẫn không đổi kết luận, không ghi
+    ex = reconcile_attempt(store, out.execution.attempt_id, read_adapter=w.read_adapter)
+    assert ex.readback.reconciliation_status == 'NEEDS_MANUAL_CHECK' and len(create_requests(w)) == 1
+
+
+def test_pr1_create_absence_by_title_is_never_proof_of_no_write():
+    w = MockPlaneWriteAdapter('success')
+    rb = reconcile_unknown(make_action(CreateWorkItemPayload(title='PR1 never created')), read_adapter=w.read_adapter,
+                           started_at=NOW - timedelta(minutes=1))
+    assert rb.reconciliation_status == 'NEEDS_MANUAL_CHECK' and rb.confirmed is None
+
+
+# ---------------------------------------------------------------- PR-2 (P2): UPDATE description khớp chính xác
+
+def _detail(description):
+    with MockPlaneWriteAdapter('success').read_adapter() as r:
+        d = r.get_work_item(project_id=P, work_item_id=ITEM, timeout_s=5).data
+    return d.model_copy(update={'description': description})
+
+
+AC_TEXT = 'Acceptance criteria\nđiều kiện cũ'
+
+
+@pytest.mark.parametrize('observed, ok', [
+    ('new', True),                                   # khớp chính xác, không có AC
+    (f'new\n\n{AC_TEXT}', True),                     # description mới + AC cũ được giữ
+    ('newer old content', False),                    # tiền tố trùng nhưng UPDATE chưa áp dụng
+    (f'newer\n\n{AC_TEXT}', False),                  # tiền tố trùng + AC
+    ('old content', False),
+    (None, False),
+], ids=['exact', 'exact+ac', 'prefix-collision', 'prefix-collision+ac', 'unchanged', 'empty'])
+def test_pr2_description_only_update_requires_exact_description(observed, ok):
+    payload = UpdateWorkItemPayload(work_item_id=ITEM, description='new')
+    assert (readback_mismatches(_detail(observed), payload) == []) is ok
+
+
+@pytest.mark.parametrize('observed, ok', [
+    ('mô tả cũ\n\nAcceptance criteria\na', True),
+    ('Acceptance criteria\na', True),
+    ('mô tả\n\nAcceptance criteria\nx\n\nAcceptance criteria\na', False),  # hai khối AC
+    ('mô tả\n\nAcceptance criteria\nba', False),
+], ids=['desc+ac', 'ac-only', 'double-ac', 'suffix-collision'])
+def test_pr2_ac_only_update_requires_exact_ac_block(observed, ok):
+    payload = UpdateWorkItemPayload(work_item_id=ITEM, acceptance_criteria=['a'])
+    assert (readback_mismatches(_detail(observed), payload) == []) is ok
+
+
+@pytest.mark.parametrize('applied, status', [(False, 'RETRY_ALLOWED'), (True, 'SUCCESS')])
+def test_pr2_update_description_timeout_prefix_collision_is_not_false_success(store, applied, status):
+    """Plane đang có 'newer old content'; UPDATE description='new' timeout. Chưa áp dụng → KHÔNG SUCCESS
+    (fingerprint không đổi → RETRY_ALLOWED); đã áp dụng → SUCCESS."""
+    w = MockPlaneWriteAdapter('unknown', unknown_applied=applied)
+    d = w.snapshot['issue_details'][ITEM]
+    d['description_stripped'], d['description_html'] = 'newer old content', '<p>newer old content</p>'
+    action = make_action(UpdateWorkItemPayload(work_item_id=ITEM, description='new'), fp=item_fp(w))
+    out = run(store, w, action, approve(action))
+    _assert_reconciled(store, out, status)
+    assert len([r for r in w.requests if r['step'] == 'UPDATE']) == 1
+
+
+# ---------------------------------------------------------------- PR-3 (P2): expiry kiểm tra SAU khi giành lock
+
+def test_pr3_approval_expiry_is_checked_after_acquiring_sqlite_lock(tmp_path):
+    """Connection khác giữ write lock; trong lúc claim chờ BEGIN IMMEDIATE, approval hết hạn. Claim phải dùng thời
+    điểm SAU khi có lock → từ chối, không claim/consume/audit."""
+    import sqlite3
+    db = tmp_path / 'expiry.db'
+    expires = NOW + timedelta(hours=1)
+    action = make_action(CreateWorkItemPayload(title='PR3 expiry'))
+    approval = approve(action, expires_at=expires)
+    with ExecutorStore(db) as setup:
+        f06_persist(setup, action, approval)
+    clock = {'now': expires - timedelta(seconds=1)}
+    store = ExecutorStore(db, busy_timeout_s=30, clock=lambda: clock['now'])
+    holder = sqlite3.connect(str(db), isolation_level=None, timeout=30)
+    holder.execute('BEGIN IMMEDIATE')                       # connection khác giữ write lock
+    waiting = threading.Event()
+    orig_tx = store.transaction
+
+    def tx():
+        waiting.set()                                       # sắp chờ lock
+        return orig_tx()
+
+    store.transaction = tx
+    result: dict = {}
+
+    def worker():
+        try:
+            result['claim'] = store.claim_execution(action_id=action.action_id, revision=1,
+                                                    approval_id=approval.approval_id,
+                                                    ctx=TraceContext(trace_id='t', run_id='r'))
+        except BaseException as exc:  # noqa: BLE001
+            result['err'] = exc
+
+    t = threading.Thread(target=worker)
+    t.start()
+    assert waiting.wait(60)
+    clock['now'] = expires + timedelta(seconds=1)           # approval hết hạn trong lúc chờ lock
+    holder.execute('COMMIT')
+    holder.close()
+    t.join(60)
+    assert isinstance(result.get('err'), ClaimRejectedError) and 'hết hạn' in str(result['err'])
+    del store.transaction
+    assert store.get_claim(action.action_id, 1) is None
+    assert store.get_approval(approval.approval_id).consumed_at is None
+    assert store.list_executions(action.action_id) == []
+    assert 'APPROVAL_CONSUMED' not in audit_types(store, action.action_id)
+    store.close()

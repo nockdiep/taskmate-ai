@@ -1,7 +1,7 @@
 {
-  "fixture_version": "ui-demo-v1",
+  "fixture_version": "ui-demo-v2",
   "schema_version": "1.2.0",
-  "note": "Mock cho demo Streamlit (Nhánh 4). Dữ liệu giả, KHÔNG phải dữ liệu Plane thật. Mọi object phải parse được bằng shared.models; payload_hash tính bằng shared.hashing.compute_payload_hash. Đổi payload => chạy pytest ui/tests để lấy hash mới.",
+  "note": "Mock cho demo Streamlit (Nhánh 4). Dữ liệu giả, KHÔNG phải dữ liệu Plane thật. Mọi object parse bằng shared.models; payload_hash/source_hash tính bằng shared.hashing. Đổi payload hoặc biên bản => chạy pytest ui/tests để lấy hash mới.",
   "projects": [
     {
       "project_id": "proj-taskmate-demo",
@@ -61,6 +61,33 @@
       "role": "member",
       "eligible": true,
       "fetched_at": "2026-11-19T08:00:00Z"
+    },
+    {
+      "member_id": "plane-mem-minh-h",
+      "project_id": "proj-taskmate-demo",
+      "display_name": "Hoàng Văn Minh",
+      "status": "active",
+      "role": "member",
+      "eligible": true,
+      "fetched_at": "2026-11-19T08:00:00Z"
+    },
+    {
+      "member_id": "plane-mem-minh-v",
+      "project_id": "proj-taskmate-demo",
+      "display_name": "Vũ Minh",
+      "status": "active",
+      "role": "member",
+      "eligible": true,
+      "fetched_at": "2026-11-19T08:00:00Z"
+    },
+    {
+      "member_id": "plane-mem-thu",
+      "project_id": "proj-taskmate-demo",
+      "display_name": "Đặng Thu",
+      "status": "active",
+      "role": "guest",
+      "eligible": false,
+      "fetched_at": "2026-11-19T08:00:00Z"
     }
   ],
   "demo_actors": [
@@ -68,30 +95,482 @@
       "actor_id": "demo-user-an",
       "display_name": "Nguyễn Văn An",
       "memberships": [
-        {"project_id": "proj-taskmate-demo", "member_id": "plane-mem-an", "taskmate_role": "OWNER"}
+        {
+          "project_id": "proj-taskmate-demo",
+          "member_id": "plane-mem-an",
+          "taskmate_role": "OWNER"
+        }
       ]
     },
     {
       "actor_id": "demo-user-binh",
       "display_name": "Trần Thị Bình",
       "memberships": [
-        {"project_id": "proj-taskmate-demo", "member_id": "plane-mem-binh", "taskmate_role": "MEMBER"},
-        {"project_id": "proj-marketing-demo", "member_id": "plane-mem-binh", "taskmate_role": "MEMBER"}
+        {
+          "project_id": "proj-taskmate-demo",
+          "member_id": "plane-mem-binh",
+          "taskmate_role": "MEMBER"
+        },
+        {
+          "project_id": "proj-marketing-demo",
+          "member_id": "plane-mem-binh",
+          "taskmate_role": "MEMBER"
+        }
       ]
     },
     {
       "actor_id": "demo-user-chi",
       "display_name": "Lê Minh Chi",
       "memberships": [
-        {"project_id": "proj-taskmate-demo", "member_id": "plane-mem-chi", "taskmate_role": "MEMBER"}
+        {
+          "project_id": "proj-taskmate-demo",
+          "member_id": "plane-mem-chi",
+          "taskmate_role": "MEMBER"
+        }
       ]
     },
     {
       "actor_id": "demo-user-dung",
       "display_name": "Phạm Quốc Dũng",
       "memberships": [
-        {"project_id": "proj-marketing-demo", "member_id": "plane-mem-dung", "taskmate_role": "OWNER"}
+        {
+          "project_id": "proj-marketing-demo",
+          "member_id": "plane-mem-dung",
+          "taskmate_role": "OWNER"
+        }
       ]
+    }
+  ],
+  "plane_seed": {
+    "proj-taskmate-demo": {
+      "cycles": [
+        {
+          "id": "cyc-s1",
+          "project_id": "proj-taskmate-demo",
+          "name": "Sprint 1",
+          "kind": "CYCLE"
+        },
+        {
+          "id": "cyc-s2",
+          "project_id": "proj-taskmate-demo",
+          "name": "Sprint 2",
+          "kind": "CYCLE"
+        }
+      ],
+      "labels": [
+        {
+          "id": "lbl-backend",
+          "project_id": "proj-taskmate-demo",
+          "name": "backend",
+          "kind": "LABEL"
+        },
+        {
+          "id": "lbl-frontend",
+          "project_id": "proj-taskmate-demo",
+          "name": "frontend",
+          "kind": "LABEL"
+        },
+        {
+          "id": "lbl-qa",
+          "project_id": "proj-taskmate-demo",
+          "name": "qa",
+          "kind": "LABEL"
+        },
+        {
+          "id": "lbl-data",
+          "project_id": "proj-taskmate-demo",
+          "name": "data",
+          "kind": "LABEL"
+        }
+      ],
+      "states": [
+        {
+          "id": "st-todo",
+          "project_id": "proj-taskmate-demo",
+          "name": "Todo",
+          "kind": "STATE"
+        },
+        {
+          "id": "st-progress",
+          "project_id": "proj-taskmate-demo",
+          "name": "In Progress",
+          "kind": "STATE"
+        },
+        {
+          "id": "st-done",
+          "project_id": "proj-taskmate-demo",
+          "name": "Done",
+          "kind": "STATE"
+        }
+      ],
+      "done_state_ids": [
+        "st-done"
+      ],
+      "work_items": [
+        {
+          "work_item_id": "TM-101",
+          "project_id": "proj-taskmate-demo",
+          "title": "Thiết kế schema dùng chung D0",
+          "description": null,
+          "assignee_ids": [
+            "plane-mem-an"
+          ],
+          "state_id": "st-done",
+          "cycle_id": "cyc-s1",
+          "label_ids": [
+            "lbl-backend"
+          ],
+          "priority": "medium",
+          "due_date": null,
+          "created_at": "2026-11-02T02:00:00Z",
+          "updated_at": "2026-11-15T02:00:00Z"
+        },
+        {
+          "work_item_id": "TM-102",
+          "project_id": "proj-taskmate-demo",
+          "title": "API đăng nhập JWT cho backend FastAPI",
+          "description": null,
+          "assignee_ids": [
+            "plane-mem-binh"
+          ],
+          "state_id": "st-done",
+          "cycle_id": "cyc-s1",
+          "label_ids": [
+            "lbl-backend"
+          ],
+          "priority": "medium",
+          "due_date": null,
+          "created_at": "2026-11-02T02:00:00Z",
+          "updated_at": "2026-11-15T02:00:00Z"
+        },
+        {
+          "work_item_id": "TM-103",
+          "project_id": "proj-taskmate-demo",
+          "title": "API danh sách Work Item có phân trang",
+          "description": null,
+          "assignee_ids": [
+            "plane-mem-binh"
+          ],
+          "state_id": "st-progress",
+          "cycle_id": "cyc-s2",
+          "label_ids": [
+            "lbl-backend"
+          ],
+          "priority": "medium",
+          "due_date": "2026-11-25",
+          "created_at": "2026-11-02T02:00:00Z",
+          "updated_at": "2026-11-15T02:00:00Z"
+        },
+        {
+          "work_item_id": "TM-104",
+          "project_id": "proj-taskmate-demo",
+          "title": "Màn hình đăng nhập Streamlit",
+          "description": null,
+          "assignee_ids": [
+            "plane-mem-chi"
+          ],
+          "state_id": "st-done",
+          "cycle_id": "cyc-s1",
+          "label_ids": [
+            "lbl-frontend"
+          ],
+          "priority": "medium",
+          "due_date": null,
+          "created_at": "2026-11-02T02:00:00Z",
+          "updated_at": "2026-11-15T02:00:00Z"
+        },
+        {
+          "work_item_id": "TM-105",
+          "project_id": "proj-taskmate-demo",
+          "title": "Màn hình Chat Streamlit",
+          "description": null,
+          "assignee_ids": [
+            "plane-mem-chi"
+          ],
+          "state_id": "st-progress",
+          "cycle_id": "cyc-s2",
+          "label_ids": [
+            "lbl-frontend"
+          ],
+          "priority": "medium",
+          "due_date": "2026-11-24",
+          "created_at": "2026-11-02T02:00:00Z",
+          "updated_at": "2026-11-15T02:00:00Z"
+        },
+        {
+          "work_item_id": "TM-106",
+          "project_id": "proj-taskmate-demo",
+          "title": "Viết test hồi quy cho F07 validator",
+          "description": null,
+          "assignee_ids": [
+            "plane-mem-minh-h"
+          ],
+          "state_id": "st-todo",
+          "cycle_id": "cyc-s2",
+          "label_ids": [
+            "lbl-qa"
+          ],
+          "priority": "medium",
+          "due_date": "2026-11-21",
+          "created_at": "2026-11-02T02:00:00Z",
+          "updated_at": "2026-11-15T02:00:00Z"
+        },
+        {
+          "work_item_id": "TM-107",
+          "project_id": "proj-taskmate-demo",
+          "title": "Kiểm thử luồng duyệt HITL",
+          "description": null,
+          "assignee_ids": [
+            "plane-mem-minh-h"
+          ],
+          "state_id": "st-done",
+          "cycle_id": "cyc-s1",
+          "label_ids": [
+            "lbl-qa"
+          ],
+          "priority": "medium",
+          "due_date": null,
+          "created_at": "2026-11-02T02:00:00Z",
+          "updated_at": "2026-11-15T02:00:00Z"
+        },
+        {
+          "work_item_id": "TM-108",
+          "project_id": "proj-taskmate-demo",
+          "title": "Báo cáo số liệu eval F05 và F02",
+          "description": null,
+          "assignee_ids": [
+            "plane-mem-minh-v"
+          ],
+          "state_id": "st-progress",
+          "cycle_id": "cyc-s2",
+          "label_ids": [
+            "lbl-data"
+          ],
+          "priority": "medium",
+          "due_date": "2026-11-26",
+          "created_at": "2026-11-02T02:00:00Z",
+          "updated_at": "2026-11-15T02:00:00Z"
+        },
+        {
+          "work_item_id": "TM-109",
+          "project_id": "proj-taskmate-demo",
+          "title": "Pipeline đồng bộ dữ liệu Plane vào SQLite",
+          "description": null,
+          "assignee_ids": [
+            "plane-mem-minh-v"
+          ],
+          "state_id": "st-done",
+          "cycle_id": "cyc-s1",
+          "label_ids": [
+            "lbl-data"
+          ],
+          "priority": "medium",
+          "due_date": null,
+          "created_at": "2026-11-02T02:00:00Z",
+          "updated_at": "2026-11-15T02:00:00Z"
+        }
+      ]
+    },
+    "proj-marketing-demo": {
+      "cycles": [
+        {
+          "id": "cyc-mk-12",
+          "project_id": "proj-marketing-demo",
+          "name": "Tháng 12",
+          "kind": "CYCLE"
+        }
+      ],
+      "labels": [
+        {
+          "id": "lbl-content",
+          "project_id": "proj-marketing-demo",
+          "name": "content",
+          "kind": "LABEL"
+        }
+      ],
+      "states": [
+        {
+          "id": "st-mk-todo",
+          "project_id": "proj-marketing-demo",
+          "name": "Todo",
+          "kind": "STATE"
+        },
+        {
+          "id": "st-mk-done",
+          "project_id": "proj-marketing-demo",
+          "name": "Done",
+          "kind": "STATE"
+        }
+      ],
+      "done_state_ids": [
+        "st-mk-done"
+      ],
+      "work_items": [
+        {
+          "work_item_id": "MK-1",
+          "project_id": "proj-marketing-demo",
+          "title": "Kế hoạch nội dung tháng 12",
+          "description": null,
+          "assignee_ids": [
+            "plane-mem-dung"
+          ],
+          "state_id": "st-mk-todo",
+          "cycle_id": null,
+          "label_ids": [
+            "lbl-content"
+          ],
+          "priority": "medium",
+          "due_date": null,
+          "created_at": "2026-11-02T02:00:00Z",
+          "updated_at": "2026-11-15T02:00:00Z"
+        }
+      ]
+    }
+  },
+  "skill_profiles": [
+    {
+      "skill_id": "sk-an-pm",
+      "member_id": "plane-mem-an",
+      "project_id": "proj-taskmate-demo",
+      "skill": "Quản lý dự án",
+      "level": "ADVANCED",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "TM-101",
+          "project_id": "proj-taskmate-demo",
+          "provenance": "mock:ui-demo-v2",
+          "captured_at": "2026-11-19T08:00:00Z"
+        }
+      ],
+      "updated_at": "2026-11-10T02:00:00Z",
+      "provenance": "verified"
+    },
+    {
+      "skill_id": "sk-an-backend",
+      "member_id": "plane-mem-an",
+      "project_id": "proj-taskmate-demo",
+      "skill": "Backend API",
+      "level": "INTERMEDIATE",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "TM-101",
+          "project_id": "proj-taskmate-demo",
+          "provenance": "mock:ui-demo-v2",
+          "captured_at": "2026-11-19T08:00:00Z"
+        }
+      ],
+      "updated_at": "2026-11-10T02:00:00Z",
+      "provenance": "self_reported"
+    },
+    {
+      "skill_id": "sk-binh-backend",
+      "member_id": "plane-mem-binh",
+      "project_id": "proj-taskmate-demo",
+      "skill": "Backend API",
+      "level": "ADVANCED",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "TM-102",
+          "project_id": "proj-taskmate-demo",
+          "provenance": "mock:ui-demo-v2",
+          "captured_at": "2026-11-19T08:00:00Z"
+        },
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "TM-103",
+          "project_id": "proj-taskmate-demo",
+          "provenance": "mock:ui-demo-v2",
+          "captured_at": "2026-11-19T08:00:00Z"
+        }
+      ],
+      "updated_at": "2026-11-10T02:00:00Z",
+      "provenance": "self_reported"
+    },
+    {
+      "skill_id": "sk-chi-frontend",
+      "member_id": "plane-mem-chi",
+      "project_id": "proj-taskmate-demo",
+      "skill": "Frontend/UI",
+      "level": "ADVANCED",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "TM-104",
+          "project_id": "proj-taskmate-demo",
+          "provenance": "mock:ui-demo-v2",
+          "captured_at": "2026-11-19T08:00:00Z"
+        },
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "TM-105",
+          "project_id": "proj-taskmate-demo",
+          "provenance": "mock:ui-demo-v2",
+          "captured_at": "2026-11-19T08:00:00Z"
+        }
+      ],
+      "updated_at": "2026-11-10T02:00:00Z",
+      "provenance": "self_reported"
+    },
+    {
+      "skill_id": "sk-minhh-qa",
+      "member_id": "plane-mem-minh-h",
+      "project_id": "proj-taskmate-demo",
+      "skill": "Kiểm thử",
+      "level": "INTERMEDIATE",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "TM-106",
+          "project_id": "proj-taskmate-demo",
+          "provenance": "mock:ui-demo-v2",
+          "captured_at": "2026-11-19T08:00:00Z"
+        },
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "TM-107",
+          "project_id": "proj-taskmate-demo",
+          "provenance": "mock:ui-demo-v2",
+          "captured_at": "2026-11-19T08:00:00Z"
+        }
+      ],
+      "updated_at": "2026-11-10T02:00:00Z",
+      "provenance": "self_reported"
+    },
+    {
+      "skill_id": "sk-minhv-data",
+      "member_id": "plane-mem-minh-v",
+      "project_id": "proj-taskmate-demo",
+      "skill": "Dữ liệu/Báo cáo",
+      "level": "INTERMEDIATE",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "TM-108",
+          "project_id": "proj-taskmate-demo",
+          "provenance": "mock:ui-demo-v2",
+          "captured_at": "2026-11-19T08:00:00Z"
+        },
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "TM-109",
+          "project_id": "proj-taskmate-demo",
+          "provenance": "mock:ui-demo-v2",
+          "captured_at": "2026-11-19T08:00:00Z"
+        }
+      ],
+      "updated_at": "2026-11-10T02:00:00Z",
+      "provenance": "self_reported"
+    }
+  ],
+  "meeting_sources": [
+    {
+      "source_id": "meet-demo-0001",
+      "project_id": "proj-taskmate-demo",
+      "text": "Biên bản họp nhóm TaskMate — 19/11/2026\nQuyết định đã chốt:\n- Viết tài liệu hướng dẫn demo cho màn hình Review, ưu tiên thấp, chưa giao người.\n- Giao Bình làm API ghi nhận quyết định duyệt theo lô, ưu tiên cao, hạn 27/11.\n- Đưa việc kiểm thử luồng F05 end-to-end vào Sprint 2.\nChưa chốt:\n- Có cần trang Trace riêng hay không.\n",
+      "provenance": "mock:ui-demo-v2"
     }
   ],
   "proposal_batches": [
@@ -100,8 +579,22 @@
       "project_id": "proj-taskmate-demo",
       "source_feature": "F05",
       "source_ref": "chat:thread-demo-0001",
-      "action_ids": ["act-demo-0001"],
+      "action_ids": [
+        "act-demo-0001"
+      ],
       "created_at": "2026-11-19T08:05:00Z"
+    },
+    {
+      "batch_id": "batch-demo-0002",
+      "project_id": "proj-taskmate-demo",
+      "source_feature": "F02",
+      "source_ref": "meet-demo-0001",
+      "action_ids": [
+        "act-demo-0002",
+        "act-demo-0003",
+        "act-demo-0004"
+      ],
+      "created_at": "2026-11-19T08:10:00Z"
     }
   ],
   "proposed_actions": [
@@ -123,7 +616,9 @@
         ],
         "priority": "high",
         "due_date": "2026-11-28",
-        "assignee_ids": ["plane-mem-chi"],
+        "assignee_ids": [
+          "plane-mem-chi"
+        ],
         "cycle_id": null,
         "label_ids": null
       },
@@ -144,6 +639,125 @@
       "payload_hash": "a5b4ed26e2e8068e5f6ae39bd6bcdd90bcc6b0c02f73e6e356d829cf627f68b4",
       "status": "PENDING_REVIEW",
       "created_at": "2026-11-19T08:05:00Z"
+    },
+    {
+      "schema_version": "1.2.0",
+      "action_id": "act-demo-0002",
+      "project_id": "proj-taskmate-demo",
+      "batch_id": "batch-demo-0002",
+      "source_feature": "F02",
+      "operation": "CREATE_WORK_ITEM",
+      "payload": {
+        "operation": "CREATE_WORK_ITEM",
+        "title": "Viết tài liệu hướng dẫn demo màn hình Review",
+        "description": "Hướng dẫn từng bước demo màn hình Review cho buổi trình bày.",
+        "acceptance_criteria": null,
+        "priority": "low",
+        "due_date": null,
+        "assignee_ids": null,
+        "cycle_id": null,
+        "label_ids": null
+      },
+      "evidence_refs": [
+        {
+          "kind": "MEETING_SPAN",
+          "source_id": "meet-demo-0001",
+          "project_id": "proj-taskmate-demo",
+          "source_hash": "424475f6c7a8b801a4be32179cab99443f9c44b6b17bf7cf08b856ae2783500e",
+          "span_start": 62,
+          "span_end": 142,
+          "excerpt": "Viết tài liệu hướng dẫn demo cho màn hình Review, ưu tiên thấp, chưa giao người.",
+          "provenance": "mock:ui-demo-v2",
+          "captured_at": "2026-11-19T08:10:00Z"
+        }
+      ],
+      "read_complete": true,
+      "duplicate_candidates": [],
+      "assignment_resolution": "UNASSIGNED",
+      "revision": 1,
+      "payload_hash": "046c5d2c419e8a4a5f02358f1f6ece0c1780d9640d1109ee08867a92c0df7b36",
+      "status": "PENDING_REVIEW",
+      "created_at": "2026-11-19T08:10:00Z"
+    },
+    {
+      "schema_version": "1.2.0",
+      "action_id": "act-demo-0003",
+      "project_id": "proj-taskmate-demo",
+      "batch_id": "batch-demo-0002",
+      "source_feature": "F02",
+      "operation": "CREATE_WORK_ITEM",
+      "payload": {
+        "operation": "CREATE_WORK_ITEM",
+        "title": "API ghi nhận quyết định duyệt theo lô",
+        "description": null,
+        "acceptance_criteria": null,
+        "priority": "high",
+        "due_date": "2026-11-27",
+        "assignee_ids": [
+          "plane-mem-binh"
+        ],
+        "cycle_id": null,
+        "label_ids": null
+      },
+      "evidence_refs": [
+        {
+          "kind": "MEETING_SPAN",
+          "source_id": "meet-demo-0001",
+          "project_id": "proj-taskmate-demo",
+          "source_hash": "424475f6c7a8b801a4be32179cab99443f9c44b6b17bf7cf08b856ae2783500e",
+          "span_start": 145,
+          "span_end": 221,
+          "excerpt": "Giao Bình làm API ghi nhận quyết định duyệt theo lô, ưu tiên cao, hạn 27/11.",
+          "provenance": "mock:ui-demo-v2",
+          "captured_at": "2026-11-19T08:10:00Z"
+        }
+      ],
+      "read_complete": true,
+      "duplicate_candidates": [],
+      "assignment_resolution": "EXPLICIT_RESOLVED",
+      "revision": 1,
+      "payload_hash": "a28d64f379192b1c62f607cbee195b5234b5cb9989807c2dc3c1916dd8c49750",
+      "status": "PENDING_REVIEW",
+      "created_at": "2026-11-19T08:10:00Z"
+    },
+    {
+      "schema_version": "1.2.0",
+      "action_id": "act-demo-0004",
+      "project_id": "proj-taskmate-demo",
+      "batch_id": "batch-demo-0002",
+      "source_feature": "F02",
+      "operation": "CREATE_WORK_ITEM",
+      "payload": {
+        "operation": "CREATE_WORK_ITEM",
+        "title": "Kiểm thử luồng F05 end-to-end",
+        "description": null,
+        "acceptance_criteria": null,
+        "priority": "medium",
+        "due_date": null,
+        "assignee_ids": null,
+        "cycle_id": "cyc-s2",
+        "label_ids": null
+      },
+      "evidence_refs": [
+        {
+          "kind": "MEETING_SPAN",
+          "source_id": "meet-demo-0001",
+          "project_id": "proj-taskmate-demo",
+          "source_hash": "424475f6c7a8b801a4be32179cab99443f9c44b6b17bf7cf08b856ae2783500e",
+          "span_start": 224,
+          "span_end": 276,
+          "excerpt": "Đưa việc kiểm thử luồng F05 end-to-end vào Sprint 2.",
+          "provenance": "mock:ui-demo-v2",
+          "captured_at": "2026-11-19T08:10:00Z"
+        }
+      ],
+      "read_complete": true,
+      "duplicate_candidates": [],
+      "assignment_resolution": "UNASSIGNED",
+      "revision": 1,
+      "payload_hash": "b1170e9467dbfcd581f86da9b13c8ca5548fdce5d1c72597ace78b2bbe4f6c13",
+      "status": "PENDING_REVIEW",
+      "created_at": "2026-11-19T08:10:00Z"
     }
   ],
   "review_requests": [
@@ -151,7 +765,9 @@
       "review_request_id": "rr-demo-0001",
       "thread_id": "thread-demo-0001",
       "batch_id": "batch-demo-0001",
-      "action_ids": ["act-demo-0001"],
+      "action_ids": [
+        "act-demo-0001"
+      ],
       "payload_hashes": {
         "act-demo-0001": "a5b4ed26e2e8068e5f6ae39bd6bcdd90bcc6b0c02f73e6e356d829cf627f68b4"
       },
@@ -162,15 +778,52 @@
       "status": "PENDING",
       "issued_at": "2026-11-19T08:05:00Z",
       "expires_at": "2026-11-20T08:05:00Z"
+    },
+    {
+      "review_request_id": "rr-demo-0002",
+      "thread_id": "thread-demo-0002",
+      "batch_id": "batch-demo-0002",
+      "action_ids": [
+        "act-demo-0002",
+        "act-demo-0003",
+        "act-demo-0004"
+      ],
+      "payload_hashes": {
+        "act-demo-0002": "046c5d2c419e8a4a5f02358f1f6ece0c1780d9640d1109ee08867a92c0df7b36",
+        "act-demo-0003": "a28d64f379192b1c62f607cbee195b5234b5cb9989807c2dc3c1916dd8c49750",
+        "act-demo-0004": "b1170e9467dbfcd581f86da9b13c8ca5548fdce5d1c72597ace78b2bbe4f6c13"
+      },
+      "required_roles_by_action": {
+        "act-demo-0002": "MEMBER",
+        "act-demo-0003": "OWNER",
+        "act-demo-0004": "OWNER"
+      },
+      "review_summary": "Lô F02 (biên bản 19/11): 3 đề xuất tạo Work Item — 1 việc Member tự duyệt được, 2 việc cần Owner (priority high / gắn Cycle) theo §6.2.",
+      "status": "PENDING",
+      "issued_at": "2026-11-19T08:10:00Z",
+      "expires_at": "2026-11-20T08:10:00Z"
     }
   ],
   "chat_seed": {
     "proj-taskmate-demo": [
-      {"role": "USER", "content": "Tạo task làm màn hình Review theo lô cho F06, giao cho Chi, ưu tiên cao, hạn 28/11."},
-      {"role": "ASSISTANT", "content": "Tôi đã lập 1 đề xuất CREATE_WORK_ITEM (act-demo-0001). Đề xuất đang ở trạng thái PENDING_REVIEW — hãy mở trang Review để duyệt. Tôi chưa ghi gì lên Plane."}
+      {
+        "role": "USER",
+        "content": "Tạo task làm màn hình Review theo lô cho F06, giao cho Chi, ưu tiên cao, hạn 28/11."
+      },
+      {
+        "role": "ASSISTANT",
+        "content": "Tôi đã lập 1 đề xuất CREATE_WORK_ITEM (act-demo-0001). Đề xuất đang ở trạng thái PENDING_REVIEW — hãy mở trang Review để duyệt. Tôi chưa ghi gì lên Plane."
+      },
+      {
+        "role": "ASSISTANT",
+        "content": "Gợi ý thử: \"Tạo task viết API xuất báo cáo eval, ưu tiên thấp\" (chưa giao → có gợi ý F03 top 3), \"Tạo task kiểm thử màn hình Result, giao cho tôi\" (Member tự duyệt được), \"Giao cho Minh làm test API\" (trùng tên → hỏi lại)."
+      }
     ],
     "proj-marketing-demo": [
-      {"role": "ASSISTANT", "content": "Project này hiện không có đề xuất nào đang chờ duyệt."}
+      {
+        "role": "ASSISTANT",
+        "content": "Project này hiện không có đề xuất nào đang chờ duyệt."
+      }
     ]
   }
 }

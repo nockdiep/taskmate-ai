@@ -1,9 +1,10 @@
-"""TaskMate AI — Streamlit skeleton (Nhánh 4).
+"""TaskMate AI — Streamlit UI demo (Nhánh 4): Chat / Review / Result nối service MOCK.
 
 Chạy từ thư mục gốc repo:
     streamlit run ui/app.py
 
-Mô phỏng cho demo: phiên đăng nhập giả lập + mock JSON. KHÔNG phải xác thực/RBAC production.
+Mô phỏng cho demo: phiên đăng nhập giả lập + Agent/F03/F07/Executor/Plane MOCK (ui/services).
+KHÔNG phải xác thực/RBAC production, không ghi Plane thật.
 """
 from __future__ import annotations
 

@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from shared.models import (ActionStatus, ApproverRole, ErrorCode, Priority, ReviewDecision, ReviewDecisionInput, ReviewDecisionItem,
+from shared.models import (ActionStatus, ApproverRole, ErrorCode, ReviewDecision, ReviewDecisionInput, ReviewDecisionItem,
                            REVIEW_TTL)
 from ui.demo_backend import BackendError, DemoBackend, SandboxSessionStore, load_fixture, request_fingerprint
 from ui.demo_backend.fixtures import check_fixture
@@ -19,13 +19,18 @@ def backend():
     return DemoBackend.from_fixture()
 
 
-def decide(backend, token, decision='APPROVE', *, submission_id='sub-1', **override):
+def review_of(view, action_id=ACTION):
+    """Review chứa action (có nhiều review: proposal mẫu F05, lô F02 mẫu, đề xuất từ chat)."""
+    return next(g.review for g in view.groups if any(av.action.action_id == action_id for av in g.actions))
+
+
+def decide(backend, token, decision='APPROVE', *, submission_id='sub-1', action_id=ACTION, **override):
     view = backend.get_review_view(token)
-    a = view.actions[0].action
+    a = view.find(action_id).action
     item = dict(action_id=a.action_id, decision=decision, revision=a.revision, reviewed_payload_hash=a.payload_hash)
     item.update(override)
-    body = ReviewDecisionInput(review_request_id=view.review.review_request_id, submission_id=submission_id,
-                               decisions=[ReviewDecisionItem(**item)])
+    body = ReviewDecisionInput(review_request_id=review_of(view, action_id).review_request_id,
+                               submission_id=submission_id, decisions=[ReviewDecisionItem(**item)])
     return backend.submit_review_decisions(token, body)
 
 
@@ -129,24 +134,28 @@ def test_member_cannot_approve_owner_required_action(backend):
 def test_owner_approves_and_approval_uses_session_actor(backend):
     t = backend.login_sandbox(OWNER, P)
     resp = decide(backend, t)
-    assert resp.status == 'ACCEPTED' and resp.resume_status == 'WAITING'
-    assert resp.action_results[0].decision_status == 'APPROVED'
+    # APPROVE → F07 revalidate → Executor MOCK: review chỉ có 1 action nên luồng chạy tiếp (RESUMED).
+    assert resp.status == 'ACCEPTED' and resp.resume_status == 'RESUMED'
+    assert resp.action_results[0].decision_status == 'SUCCESS'
     result = backend.get_result_view(t)
-    av = result.actions[0]
-    assert av.action.status == ActionStatus.APPROVED
+    av = result.find(ACTION)
+    assert av.action.status == ActionStatus.SUCCESS
     apv = av.approvals[0]
     assert apv.actor_id == OWNER and apv.permission_snapshot.actor_id == OWNER
     assert apv.reviewed_payload_hash == av.action.payload_hash
-    assert apv.expires_at is not None and apv.consumed_at is None  # chưa thực thi
-    assert result.status_counts == {'APPROVED': 1}
-    assert backend.get_review_view(t).review.status == 'COMPLETED'
+    assert apv.expires_at is not None and apv.consumed_at is not None  # Executor đã dùng approval
+    assert av.execution.readback.confirmed is True
+    assert result.status_counts == {'SUCCESS': 1, 'PENDING_REVIEW': 3}
+    assert review_of(backend.get_review_view(t)).status == 'COMPLETED'
 
 
 def test_reject_creates_reject_approval(backend):
     t = backend.login_sandbox(OWNER, P)
     assert decide(backend, t, 'REJECT').action_results[0].decision_status == 'REJECTED'
-    apv = backend.get_result_view(t).actions[0].approvals[0]
+    av = backend.get_result_view(t).find(ACTION)
+    apv = av.approvals[0]
     assert apv.decision.value == 'REJECT' and apv.expires_at is None
+    assert av.execution is None and backend._state[P].svc.store.write_calls == []   # REJECT: không ghi
 
 
 def test_same_submission_id_is_idempotent(backend):
@@ -155,7 +164,8 @@ def test_same_submission_id_is_idempotent(backend):
     again = decide(backend, t, submission_id='sub-x')
     assert again.status == 'ALREADY_PROCESSED'
     assert again.action_results == first.action_results
-    assert len(backend.get_result_view(t).actions[0].approvals) == 1
+    assert len(backend.get_result_view(t).find(ACTION).approvals) == 1
+    assert len(backend._state[P].svc.store.write_calls) == 1          # không ghi lần hai
 
 
 def test_stale_hash_or_revision_rejected(backend):
@@ -164,13 +174,14 @@ def test_stale_hash_or_revision_rejected(backend):
     assert decide(backend, t, submission_id='sub-2', revision=2).action_results[0].safe_error_code == ErrorCode.APPROVAL_INVALID
 
 
-def test_edit_not_supported_yet(backend):
+def test_edit_without_change_is_rejected(backend):
     t = backend.login_sandbox(OWNER, P)
-    a = backend.get_review_view(t).actions[0].action
+    a = backend.get_review_view(t).find(ACTION).action
     body = ReviewDecisionInput(review_request_id=REVIEW, submission_id='sub-e', decisions=[ReviewDecisionItem(
         action_id=ACTION, decision='EDIT', revision=1, reviewed_payload_hash=a.payload_hash,
-        edited_payload=a.payload.model_copy(update={'priority': Priority.LOW}))])
+        edited_payload=a.payload.model_copy())])
     assert backend.submit_review_decisions(t, body).action_results[0].safe_error_code == ErrorCode.VALIDATION_FAILED
+    assert backend.get_review_view(t).find(ACTION).action.revision == 1
 
 
 def test_project_scope_isolated(backend):
@@ -189,8 +200,8 @@ def test_expired_review_blocks_decision(backend):
     past = datetime.now(timezone.utc) - timedelta(hours=25)
     st_.reviews[REVIEW] = st_.reviews[REVIEW].model_copy(update={'issued_at': past, 'expires_at': past + REVIEW_TTL})
     view = backend.get_review_view(t)
-    assert view.review.status == 'EXPIRED'
-    assert view.actions[0].action.status == ActionStatus.EXPIRED
+    assert review_of(view).status == 'EXPIRED'
+    assert view.find(ACTION).action.status == ActionStatus.EXPIRED
     with pytest.raises(BackendError) as e:
         decide(backend, t)
     assert e.value.error.code == ErrorCode.APPROVAL_INVALID
@@ -198,13 +209,13 @@ def test_expired_review_blocks_decision(backend):
 
 def test_views_are_copies(backend):
     t = backend.login_sandbox(OWNER, P)
-    backend.get_review_view(t).actions[0].action.status = ActionStatus.APPROVED
-    assert backend.get_review_view(t).actions[0].action.status == ActionStatus.PENDING_REVIEW
+    backend.get_review_view(t).find(ACTION).action.status = ActionStatus.APPROVED
+    assert backend.get_review_view(t).find(ACTION).action.status == ActionStatus.PENDING_REVIEW
 
 
 def test_chat_mock_reports_pending(backend):
     t = backend.login_sandbox(MEMBER, P)
-    assert len(backend.get_chat(t)) == 2
+    assert len(backend.get_chat(t)) == 3
     reply = backend.send_chat(t, 'Tình hình?')
     assert 'PENDING_REVIEW' in reply
     with pytest.raises(BackendError):
@@ -220,8 +231,8 @@ def test_same_submission_id_different_decision_is_conflict(backend):
     assert first.status == 'ACCEPTED'
     assert again.status == 'CONFLICT' and again.action_results == []
     res = backend.get_result_view(t)
-    assert res.actions[0].action.status == ActionStatus.APPROVED     # quyết định đầu giữ nguyên
-    assert len(res.actions[0].approvals) == 1
+    assert res.find(ACTION).action.status == ActionStatus.SUCCESS     # quyết định đầu giữ nguyên
+    assert len(res.find(ACTION).approvals) == 1
     assert any(e.event_type == 'f06.review.conflict' for e in res.audit_events)
 
 
@@ -245,7 +256,7 @@ def test_conflict_audit_does_not_leak_other_project_fingerprint(backend):
     conflicts = [e for e in backend.get_result_view(other).audit_events if e.event_type == 'f06.review.conflict']
     assert len(conflicts) == 1 and conflicts[0].before_fingerprint is None
     assert all(e.event_type != 'f06.review.conflict' for e in backend.get_result_view(owner).audit_events)
-    assert backend.get_result_view(owner).actions[0].action.status == ActionStatus.APPROVED
+    assert backend.get_result_view(owner).find(ACTION).action.status == ActionStatus.SUCCESS
 
 
 def test_conflict_audit_keeps_fingerprint_for_same_actor(backend):
@@ -286,7 +297,7 @@ def test_member_cannot_reset(backend):
     with pytest.raises(BackendError) as e:
         backend.reset_project(member)
     assert e.value.error.code == ErrorCode.FORBIDDEN
-    assert backend.get_result_view(owner).actions[0].action.status == ActionStatus.APPROVED
+    assert backend.get_result_view(owner).find(ACTION).action.status == ActionStatus.SUCCESS
 
 
 def test_reset_scope_and_isolation(backend):

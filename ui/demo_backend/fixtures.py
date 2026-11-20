@@ -16,14 +16,18 @@ from shared.models import (
     InternalID,
     MemberSummary,
     NonEmptyStr,
+    PlaneRef,
     PlaneMemberID,
     PlaneProjectID,
     ProjectSummary,
     ProposalBatch,
     ProposedAction,
     ReviewRequest,
+    SkillProfile,
     StrictModel,
+    WorkItemSummary,
 )
+from shared.hashing import compute_source_hash, normalize_source_text
 
 DEFAULT_FIXTURE_PATH = Path(__file__).resolve().parents[1] / 'mock' / 'demo_sandbox.json'
 
@@ -49,6 +53,23 @@ class ChatSeedMessage(StrictModel):
     content: NonEmptyStr
 
 
+class PlaneProjectSeed(StrictModel):
+    """Dữ liệu READ giả lập của một project trên Plane (mock adapter đọc từ đây; Executor mock ghi vào bản sao)."""
+    cycles: list[PlaneRef] = Field(default_factory=list)
+    labels: list[PlaneRef] = Field(default_factory=list)
+    states: list[PlaneRef] = Field(default_factory=list)
+    done_state_ids: list[NonEmptyStr] = Field(default_factory=list)
+    work_items: list[WorkItemSummary] = Field(default_factory=list)
+
+
+class MeetingSource(StrictModel):
+    """Biên bản giả lập làm nguồn cho lô F02 mẫu (để demo duyệt theo lô)."""
+    source_id: NonEmptyStr
+    project_id: PlaneProjectID
+    text: NonEmptyStr
+    provenance: NonEmptyStr
+
+
 class DemoFixture(StrictModel):
     fixture_version: NonEmptyStr
     schema_version: NonEmptyStr
@@ -56,6 +77,9 @@ class DemoFixture(StrictModel):
     projects: list[ProjectSummary]
     members: list[MemberSummary]
     demo_actors: list[DemoActor]
+    plane_seed: dict[PlaneProjectID, PlaneProjectSeed] = Field(default_factory=dict)
+    skill_profiles: list[SkillProfile] = Field(default_factory=list)
+    meeting_sources: list[MeetingSource] = Field(default_factory=list)
     proposal_batches: list[ProposalBatch] = Field(default_factory=list)
     proposed_actions: list[ProposedAction] = Field(default_factory=list)
     review_requests: list[ReviewRequest] = Field(default_factory=list)
@@ -90,6 +114,59 @@ def check_fixture(fx: DemoFixture) -> list[str]:
                 errors.append(f'{rr.review_request_id}: action {aid} không tồn tại')
             elif rr.payload_hashes[aid] != a.payload_hash:
                 errors.append(f'{rr.review_request_id}: payload_hash của {aid} lệch với action')
+    errors += _check_plane_seed(fx, project_ids, member_keys)
+    errors += _check_meeting_spans(fx)
+    return errors
+
+
+def _check_plane_seed(fx: DemoFixture, project_ids: set[str], member_keys: set[tuple[str, str]]) -> list[str]:
+    errors: list[str] = []
+    item_owner: dict[str, tuple[str, list[str]]] = {}
+    for pid, seed in fx.plane_seed.items():
+        if pid not in project_ids:
+            errors.append(f'plane_seed: project {pid} không tồn tại')
+        refs = {r.id for r in [*seed.cycles, *seed.labels, *seed.states]}
+        for r in [*seed.cycles, *seed.labels, *seed.states]:
+            if r.project_id != pid:
+                errors.append(f'plane_seed[{pid}]: {r.kind} {r.id} thuộc project khác')
+        for w in seed.work_items:
+            if w.project_id != pid:
+                errors.append(f'plane_seed[{pid}]: {w.work_item_id} thuộc project khác')
+            for ref in [w.state_id, w.cycle_id, *w.label_ids]:
+                if ref is not None and ref not in refs:
+                    errors.append(f'plane_seed[{pid}]: {w.work_item_id} trỏ tới {ref} không tồn tại')
+            for m in w.assignee_ids:
+                if (pid, m) not in member_keys:
+                    errors.append(f'plane_seed[{pid}]: {w.work_item_id} giao cho {m} không phải member')
+            item_owner[w.work_item_id] = (pid, w.assignee_ids)
+    for sp in fx.skill_profiles:
+        if (sp.project_id, sp.member_id) not in member_keys:
+            errors.append(f'{sp.skill_id}: member {sp.member_id} không thuộc {sp.project_id}')
+        for ev in sp.evidence:
+            owner = item_owner.get(ev.source_id)
+            if ev.kind == 'PLANE_WORK_ITEM' and (owner is None or owner[0] != sp.project_id
+                                                 or sp.member_id not in owner[1]):
+                errors.append(f'{sp.skill_id}: evidence {ev.source_id} không phải việc của {sp.member_id}')
+    return errors
+
+
+def _check_meeting_spans(fx: DemoFixture) -> list[str]:
+    """MEETING_SPAN phải trỏ đúng biên bản: source_hash khớp và đoạn [start, end) đúng bằng excerpt."""
+    errors: list[str] = []
+    sources = {m.source_id: m for m in fx.meeting_sources}
+    for a in fx.proposed_actions:
+        for ev in a.evidence_refs:
+            if ev.kind != 'MEETING_SPAN':
+                continue
+            src = sources.get(ev.source_id)
+            if src is None:
+                errors.append(f'{a.action_id}: biên bản {ev.source_id} không có trong meeting_sources')
+                continue
+            if ev.source_hash != compute_source_hash(src.text):
+                errors.append(f'{a.action_id}: source_hash sai, đúng = {compute_source_hash(src.text)}')
+            text = normalize_source_text(src.text)
+            if ev.excerpt is not None and text[ev.span_start:ev.span_end] != ev.excerpt:
+                errors.append(f'{a.action_id}: span [{ev.span_start}, {ev.span_end}) không khớp excerpt')
     return errors
 
 

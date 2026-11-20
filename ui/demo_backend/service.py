@@ -1,15 +1,22 @@
-"""Backend demo cho Streamlit: phiên sandbox + đọc proposal/review từ mock + nhận quyết định (mock F06).
+"""Backend demo cho Streamlit (Nhánh 4): phiên sandbox + F06 backend + điều phối luồng P0 với các service MOCK.
+
+Luồng (đặc tả §2, §6, demo P0 (1)):
+    Chat (UI) → Agent F05 mock (READ + F03) → ProposedAction DRAFT → F07 validate → VALIDATED → ReviewRequest
+    (PENDING_REVIEW) → Review (UI) → POST quyết định từng action → F06 kiểm tra session/role/hash/revision →
+    APPROVE: Approval → F07 revalidate → Executor F08 mock (claim, ghi mock, read-back) → SUCCESS/PARTIAL/...
+    REJECT: terminal. EDIT: revision+1, hash mới, F07 validate lại, chờ duyệt lại.
 
 Ranh giới tin cậy (File 02 §1, File 01 §2):
 - Mọi hàm sau đăng nhập chỉ nhận `session_token`; actor được tra lại từ server session.
 - Body quyết định là ReviewDecisionInput (extra=forbid, không có actor_id). Gửi kèm actor_id => VALIDATION_FAILED.
-- Không có Plane WRITE, không có F07 thật, không có LangGraph resume: chỉ mô phỏng để demo luồng UI.
+- UI không gọi Plane WRITE: chỉ `MockExecutor` giữ writer, và chỉ được gọi sau Approval + F07 revalidate.
 
-Đây KHÔNG phải xác thực/RBAC production. Kiểm tra vai trò ở đây chỉ để demo hiển thị
-"ai được duyệt"; quyết định hợp lệ thật thuộc F07 + F06 (Nhánh 4 + 5) ở các nhiệm vụ sau.
+Mọi service (Agent/F03/F07/F08/Plane) ở đây là MOCK trong ui/services — KHÔNG phải xác thực/RBAC production,
+không phải F03/F07 chính thức, không chứng minh kết nối Plane. Thay bằng module thật qua ui/services/ports.py.
 """
 from __future__ import annotations
 
+import itertools
 import threading
 import uuid
 from collections import Counter
@@ -20,37 +27,57 @@ from typing import Any
 from pydantic import ValidationError
 
 from shared.errors import default_retryable
-from shared.hashing import canonical_json, sha256_hex
+from shared.hashing import canonical_json, compute_payload_hash, sha256_hex
 from shared.models import (
     ActionStatus,
     Approval,
     ApproverRole,
+    AssignmentResolution,
     AuditEvent,
     ContractError,
     ErrorCode,
+    EventEnvelope,
+    EventType,
+    Execution,
+    Intent,
     MemberSummary,
     PermissionSnapshot,
     ProjectSummary,
     ProposalBatch,
     ProposedAction,
+    Recommendation,
+    REVIEW_TTL,
     ReviewActionResult,
     ReviewDecision,
     ReviewDecisionInput,
+    ReviewDecisionItem,
     ReviewDecisionResponse,
     ReviewRequest,
-    REVIEW_TTL,
+    StopReason,
+    ValidationResult,
+    WaitState,
     is_due_date_in_past,
 )
 
-from .fixtures import DemoFixture, load_fixture
-from .session import ActorContext, SandboxSessionStore
+from ui.services.mock_agent import AgentContext, AgentRun, MockF05Agent, PendingClarification, classify
+from ui.services.mock_executor import ATTEMPT_TO_ACTION_STATUS, ExecutionBlocked, MockExecutor
+from ui.services.mock_f03 import MockRecommender
+from ui.services.mock_f07 import POLICY_VERSION as F07_POLICY_VERSION
+from ui.services.mock_f07 import MockValidator, stricter
+from ui.services.mock_plane import MockPlaneStore
 
-POLICY_VERSION = 'ui-sandbox-demo-0'
+from .fixtures import DemoFixture, load_fixture
+from .session import ActorContext, SandboxSessionStore, SessionRecord
+
+POLICY_VERSION = 'ui-sandbox-demo-1'
 MAX_CHAT_CHARS = 2000
+MAX_TRACE = 500
 # Quyền Plane tối thiểu để thao tác (guest không được). Mapping thật xác nhận sau API Gate.
 PLANE_ROLES_CAN_WRITE = frozenset({'admin', 'member'})
 # §6.2: việc cần Owner thì Owner hoặc role có thẩm quyền đều đạt.
 _ELEVATED = frozenset({ApproverRole.OWNER, ApproverRole.AUTHORIZED_ROLE})
+FIT_LABEL = {'HIGH': 'Phù hợp cao', 'MEDIUM': 'Phù hợp khá', 'LOW': 'Ít phù hợp',
+             'INSUFFICIENT_DATA': 'Cần xác minh (thiếu dữ liệu)'}
 
 
 def _now() -> datetime:
@@ -85,13 +112,19 @@ def request_fingerprint(inp: ReviewDecisionInput) -> str:
     return sha256_hex(canonical_json(body))
 
 
+def pseudonymize(actor_id: str) -> str:
+    """§10.2/D24: reviewer_id trong trace phải ẩn danh. Bản demo dùng SHA-256 cắt ngắn (production: HMAC có salt)."""
+    return 'pseud-' + sha256_hex(actor_id.encode('utf-8'))[:12]
+
+
 def can_reset_sandbox(actor: ActorContext) -> bool:
     """Chỉ OWNER/AUTHORIZED_ROLE của project được reset sandbox (reset ảnh hưởng mọi phiên của project)."""
     return actor.taskmate_role in _ELEVATED
 
 
 def role_satisfies(actor: ActorContext, required: ApproverRole) -> tuple[bool, str]:
-    """Demo policy: TaskMate role ∩ Plane role. KHÔNG thay thế F07-ROLE-001."""
+    """Kiểm tra thô TaskMate role ∩ Plane role (giữ cho tương thích). Quyết định thật dùng F07.check_approver,
+    vốn xét thêm 'Member tự giao/không giao' theo §6.2."""
     if actor.plane_role not in PLANE_ROLES_CAN_WRITE:
         return False, f'Vai trò Plane "{actor.plane_role}" không có quyền ghi.'
     if required == ApproverRole.MEMBER or actor.taskmate_role in _ELEVATED:
@@ -108,23 +141,73 @@ class LoginOption:
 
 
 @dataclass(frozen=True)
+class RecommendationView:
+    recommendation: Recommendation
+    verified: bool                      # F07 §5.7 đạt
+    verify_errors: list[ContractError]
+
+
+@dataclass(frozen=True)
 class ActionView:
     action: ProposedAction
     required_role: ApproverRole
-    role_ok: bool          # actor hiện tại đủ vai trò (demo policy)
+    role_ok: bool          # actor hiện tại đủ vai trò (F07 check_approver — chỉ để hiển thị)
     can_decide: bool       # role_ok và action còn PENDING_REVIEW
     permission_note: str
     assignee_names: list[str]
     due_date_in_past: bool
     approvals: list[Approval]
+    recommendation: RecommendationView | None = None
+    validation: ValidationResult | None = None
+    execution: Execution | None = None
+    requester_name: str | None = None
+    role_reasons: tuple[str, ...] = ()
+    cycle_name: str | None = None
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class ReviewGroup:
+    review: ReviewRequest
+    batch: ProposalBatch | None
+    actions: list[ActionView]
+    decidable_ids: list[str]            # action PENDING mà actor hiện tại đủ quyền ("Duyệt tất cả")
+
+
+@dataclass(frozen=True)
+class EditOptions:
+    members: list[tuple[str, str]]      # (member_id, tên) — chỉ thành viên active + eligible
+    cycles: list[tuple[str, str]]       # (cycle_id, tên)
 
 
 @dataclass(frozen=True)
 class ReviewView:
     actor: ActorContext
-    review: ReviewRequest | None
-    batch: ProposalBatch | None
-    actions: list[ActionView]
+    groups: list[ReviewGroup]
+    edit_options: EditOptions
+
+    # Tương thích bản skeleton: review/batch/actions = nhóm đầu tiên (ưu tiên review đang PENDING).
+    @property
+    def review(self) -> ReviewRequest | None:
+        return self.groups[0].review if self.groups else None
+
+    @property
+    def batch(self) -> ProposalBatch | None:
+        return self.groups[0].batch if self.groups else None
+
+    @property
+    def actions(self) -> list[ActionView]:
+        return self.groups[0].actions if self.groups else []
+
+    def find(self, action_id: str) -> ActionView | None:
+        return next((av for g in self.groups for av in g.actions if av.action.action_id == action_id), None)
+
+
+@dataclass(frozen=True)
+class ClarificationView:
+    question: str
+    options: list[tuple[str, str]]      # (value, label)
+    kind: str
 
 
 @dataclass(frozen=True)
@@ -143,24 +226,62 @@ class ResultView:
     actions: list[ActionView]
     status_counts: dict[str, int]
     audit_events: list[AuditEvent]
+    trace_events: list[EventEnvelope] = field(default_factory=list)
+    batch_summaries: list[tuple[str, dict[str, int]]] = field(default_factory=list)
+
+    def find(self, action_id: str) -> ActionView | None:
+        return next((av for av in self.actions if av.action.action_id == action_id), None)
 
 
 # ----------------------------------------------------------------------------- trạng thái sandbox
+
+@dataclass
+class ProjectServices:
+    """Các service của MỘT project. Agent/F03/F07 chỉ nhận reader; chỉ Executor nhận writer."""
+    store: MockPlaneStore
+    validator: MockValidator
+    recommender: MockRecommender
+    agent: MockF05Agent
+    executor: MockExecutor
+
+
+def build_services(fx: DemoFixture, project_id: str) -> ProjectServices:
+    seed = fx.plane_seed.get(project_id)
+    store = MockPlaneStore(
+        project_id, members=[m for m in fx.members if m.project_id == project_id],
+        cycles=seed.cycles if seed else [], labels=seed.labels if seed else [], states=seed.states if seed else [],
+        done_state_ids=seed.done_state_ids if seed else [], work_items=seed.work_items if seed else [])
+    skills = [s for s in fx.skill_profiles if s.project_id == project_id]
+    reader = store.reader()
+    recommender = MockRecommender(reader, skills)
+    return ProjectServices(store=store, validator=MockValidator(reader, skills), recommender=recommender,
+                           agent=MockF05Agent(reader, recommender), executor=MockExecutor(store.writer(), reader))
+
 
 @dataclass
 class _ProjectState:
     """Trạng thái sandbox của MỘT project, DÙNG CHUNG cho mọi phiên đăng nhập vào project đó.
 
     Đây là thiết kế chủ đích: demo nhiều vai trò cần Member và Owner (hai phiên/tab khác nhau) cùng nhìn
-    thấy một proposal — Member thấy PENDING_REVIEW, Owner duyệt, Member thấy APPROVED — giống server thật,
+    thấy một proposal — Member thấy PENDING_REVIEW, Owner duyệt, Member thấy kết quả — giống server thật,
     nơi proposal thuộc về project chứ không thuộc về phiên. Dữ liệu theo phiên (chat) nằm ở SessionRecord.
     """
     actions: dict[str, ProposedAction]
     batches: dict[str, ProposalBatch]
     reviews: dict[str, ReviewRequest]
+    svc: ProjectServices
     approvals: list[Approval] = field(default_factory=list)
     epoch: int = 0                                         # tăng sau mỗi lần reset
     retired_review_ids: set[str] = field(default_factory=set)
+    review_order: dict[str, int] = field(default_factory=dict)
+    requesters: dict[str, str | None] = field(default_factory=dict)       # action_id -> member_id người yêu cầu
+    sticky_roles: dict[str, ApproverRole] = field(default_factory=dict)  # vai trò không giảm sau khi sửa
+    role_reasons: dict[str, list[str]] = field(default_factory=dict)
+    recommendations: dict[str, RecommendationView] = field(default_factory=dict)
+    validations: dict[str, ValidationResult] = field(default_factory=dict)
+    executions: dict[str, Execution] = field(default_factory=dict)
+    notes: dict[str, str] = field(default_factory=dict)
+    seed_review_ids: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -171,6 +292,9 @@ class _Submission:
     response: ReviewDecisionResponse
 
 
+_ORDER = itertools.count()
+
+
 class DemoBackend:
     def __init__(self, fixture: DemoFixture, sessions: SandboxSessionStore | None = None) -> None:
         self._fx = fixture
@@ -179,40 +303,55 @@ class DemoBackend:
         self._projects = {p.project_id: p for p in fixture.projects}
         self._members: dict[tuple[str, str], MemberSummary] = {(m.project_id, m.member_id): m for m in fixture.members}
         self._actors = {a.actor_id: a for a in fixture.demo_actors}
-        self._state: dict[str, _ProjectState] = {pid: self._fresh_state(pid) for pid in self._projects}
-        # Audit và sổ submission nằm NGOÀI _ProjectState để reset không xóa được:
+        # Audit, trace và sổ submission nằm NGOÀI _ProjectState để reset không xóa được:
         # audit là bản ghi bền (D24), sổ submission chặn replay request cũ sau reset.
         self._audit_log: dict[str, list[AuditEvent]] = {pid: [] for pid in self._projects}
+        self._trace: dict[str, list[EventEnvelope]] = {pid: [] for pid in self._projects}
         self._submissions: dict[str, _Submission] = {}
+        self._state: dict[str, _ProjectState] = {pid: self._fresh_state(pid) for pid in self._projects}
 
     @classmethod
     def from_fixture(cls, path=None) -> 'DemoBackend':
         return cls(load_fixture(path) if path else load_fixture())
 
-    # ------------------------------------------------------------------ nội bộ
+    # ------------------------------------------------------------------ nội bộ: khởi tạo
 
     def _fresh_state(self, project_id: str, now: datetime | None = None, epoch: int = 0) -> _ProjectState:
-        """Sao chép mock cho project. ReviewRequest được 'phát hành lại' tại thời điểm tạo sandbox để
-        thời hạn 24h (D20) luôn còn hiệu lực khi demo; hash/revision giữ nguyên.
+        """Sao chép mock cho project + dựng service mock mới (Plane store từ seed).
 
-        Từ epoch 1 trở đi (sau reset), review_request_id có hậu tố '-e{epoch}' để form cũ đang mở ở phiên
-        khác không thể gửi quyết định vào review mới."""
+        ReviewRequest mẫu được 'phát hành lại' tại thời điểm tạo sandbox để thời hạn 24h (D20) luôn còn hiệu
+        lực khi demo; hash/revision giữ nguyên. Từ epoch 1 (sau reset) review_request_id có hậu tố '-e{epoch}'
+        để form cũ đang mở ở phiên khác không thể gửi quyết định vào review mới. Proposal mẫu cũng đi qua F07
+        như proposal từ chat (vai trò duyệt = chặt hơn giữa fixture và F07)."""
         now = now or _now()
+        svc = build_services(self._fx, project_id)
         actions = {a.action_id: a.model_copy(deep=True) for a in self._fx.proposed_actions if a.project_id == project_id}
         batches = {b.batch_id: b.model_copy(deep=True) for b in self._fx.proposal_batches if b.project_id == project_id}
-        reviews: dict[str, ReviewRequest] = {}
+        st = _ProjectState(actions=actions, batches=batches, reviews={}, svc=svc, epoch=epoch)
         for rr in self._fx.review_requests:
-            if rr.action_ids and all(aid in actions for aid in rr.action_ids):
-                rid = rr.review_request_id if epoch == 0 else f'{rr.review_request_id}-e{epoch}'
-                reviews[rid] = rr.model_copy(update={'review_request_id': rid, 'issued_at': now,
-                                                     'expires_at': now + REVIEW_TTL})
-        return _ProjectState(actions=actions, batches=batches, reviews=reviews, epoch=epoch)
+            if not (rr.action_ids and all(aid in actions for aid in rr.action_ids)):
+                continue
+            rid = rr.review_request_id if epoch == 0 else f'{rr.review_request_id}-e{epoch}'
+            roles = {}
+            for aid in rr.action_ids:
+                computed, reasons = svc.validator.required_role(actions[aid], requester_member_id=None, now=now)
+                roles[aid] = stricter(rr.required_roles_by_action[aid], computed)
+                st.sticky_roles[aid], st.role_reasons[aid], st.requesters[aid] = roles[aid], reasons, None
+                st.validations[aid] = svc.validator.validate_proposal(actions[aid], session_project_id=project_id,
+                                                                      now=now)
+            st.reviews[rid] = rr.model_copy(update={'review_request_id': rid, 'issued_at': now,
+                                                    'expires_at': now + REVIEW_TTL, 'required_roles_by_action': roles})
+            st.review_order[rid] = next(_ORDER)
+            st.seed_review_ids.add(rid)
+        return st
 
-    def _ctx(self, token: str | None) -> tuple[ActorContext, Any]:
+    def _ctx(self, token: str | None) -> tuple[ActorContext, SessionRecord]:
         rec = self._sessions.get(token)
         if rec is None:
             raise BackendError(ErrorCode.AUTH_FAILED, 'Phiên không hợp lệ hoặc đã hết hạn. Hãy chọn lại actor.')
         return rec.actor, rec
+
+    # ------------------------------------------------------------------ nội bộ: audit + trace
 
     def _audit(self, project_id: str, actor: ActorContext, event_type: str, result: str, *,
                action: ProposedAction | None = None, before: str | None = None, after: str | None = None) -> None:
@@ -220,6 +359,25 @@ class DemoBackend:
             audit_id=_id('aud'), event_id=_id('evt'), action_id=action.action_id if action else None,
             revision=action.revision if action else None, actor_ref=actor.actor_id, event_type=event_type,
             before_fingerprint=before, after_fingerprint=after, result=result, occurred_at=_now()))
+
+    def _emit(self, project_id: str, event_type: EventType, payload: dict, *, trace_id: str, run_id: str,
+              actor: ActorContext | None = None, action_id: str | None = None, thread_id: str | None = None) -> None:
+        """Ghi EventEnvelope (§10.2) vào trace in-memory của project (thư viện trace chung thuộc nhánh khác)."""
+        safe = {k: (v.value if hasattr(v, 'value') else v) for k, v in payload.items()}
+        buf = self._trace[project_id]
+        buf.append(EventEnvelope(event_id=_id('evt'), event_type=event_type, occurred_at=_now(), trace_id=trace_id,
+                                 run_id=run_id, thread_id=thread_id, action_id=action_id, project_id=project_id,
+                                 actor_ref=actor.actor_id if actor else None, payload=safe))
+        del buf[:-MAX_TRACE]
+
+    def _emit_validation(self, project_id: str, v: ValidationResult, phase: str, *, trace_id: str, run_id: str,
+                         actor: ActorContext) -> None:
+        self._emit(project_id, EventType.F07_VALIDATION, {
+            'phase': phase, 'action_id': v.action_id, 'revision': v.revision, 'passed': v.passed,
+            'policy_rule_ids': v.policy_rule_ids, 'safe_error_code': v.errors[0].code.value if v.errors else None,
+            'policy_version': F07_POLICY_VERSION}, trace_id=trace_id, run_id=run_id, actor=actor, action_id=v.action_id)
+
+    # ------------------------------------------------------------------ nội bộ: review
 
     def _expire_if_needed(self, st: _ProjectState, now: datetime) -> None:
         for rid, rr in list(st.reviews.items()):
@@ -236,17 +394,43 @@ class DemoBackend:
                 return rr.required_roles_by_action[action_id]
         return ApproverRole.OWNER  # không rõ => mức chặt nhất
 
+    def _check_approver(self, st: _ProjectState, actor: ActorContext, a: ProposedAction,
+                        required: ApproverRole, now: datetime) -> tuple[bool, str]:
+        return st.svc.validator.check_approver(a, required=required, actor_member_id=actor.plane_member_id,
+                                               actor_role=actor.taskmate_role, actor_plane_role=actor.plane_role,
+                                               now=now)
+
     def _action_view(self, st: _ProjectState, actor: ActorContext, a: ProposedAction, now: datetime) -> ActionView:
         required = self._required_role(st, a.action_id)
-        ok, note = role_satisfies(actor, required)
+        ok, note = self._check_approver(st, actor, a, required, now)
         assignees = getattr(a.payload, 'assignee_ids', None) or []
         names = [self.member_name(a.project_id, m) for m in assignees]
         due = getattr(a.payload, 'due_date', None)
+        cycle = getattr(a.payload, 'cycle_id', None)
+        cycle_name = next((c.name for c in st.svc.store.cycles if c.id == cycle), cycle) if cycle else None
+        requester = st.requesters.get(a.action_id)
         return ActionView(
             action=a.model_copy(deep=True), required_role=required, role_ok=ok,
             can_decide=ok and a.status == ActionStatus.PENDING_REVIEW, permission_note=note,
             assignee_names=names, due_date_in_past=bool(due and is_due_date_in_past(due, now=now)),
-            approvals=[x.model_copy(deep=True) for x in st.approvals if x.action_id == a.action_id])
+            approvals=[x.model_copy(deep=True) for x in st.approvals if x.action_id == a.action_id],
+            recommendation=st.recommendations.get(a.action_id), validation=st.validations.get(a.action_id),
+            execution=st.executions.get(a.action_id),
+            requester_name=self.member_name(a.project_id, requester) if requester else None,
+            role_reasons=tuple(st.role_reasons.get(a.action_id, [])), cycle_name=cycle_name,
+            note=st.notes.get(a.action_id))
+
+    def _issue_review(self, st: _ProjectState, actions: list[ProposedAction], *, thread_id: str, summary: str,
+                      batch_id: str | None, now: datetime) -> ReviewRequest:
+        rid = f'rr-{uuid.uuid4().hex[:12]}'
+        rr = ReviewRequest(review_request_id=rid, thread_id=thread_id, batch_id=batch_id,
+                           action_ids=[a.action_id for a in actions],
+                           payload_hashes={a.action_id: a.payload_hash for a in actions},
+                           required_roles_by_action={a.action_id: st.sticky_roles[a.action_id] for a in actions},
+                           review_summary=summary, status='PENDING', issued_at=now, expires_at=now + REVIEW_TTL)
+        st.reviews[rid] = rr
+        st.review_order[rid] = next(_ORDER)
+        return rr
 
     # ------------------------------------------------------------------ trước đăng nhập
 
@@ -280,7 +464,7 @@ class DemoBackend:
             self._audit(project_id, ctx, 'session.login', 'SIMULATED_LOGIN')
         return token
 
-    # ------------------------------------------------------------------ sau đăng nhập
+    # ------------------------------------------------------------------ sau đăng nhập: chung
 
     def whoami(self, token: str | None) -> ActorContext:
         return self._ctx(token)[0]
@@ -296,22 +480,168 @@ class DemoBackend:
         m = self._members.get((project_id, member_id))
         return m.display_name if m else f'(không rõ: {member_id})'
 
+    # ------------------------------------------------------------------ Chat → Agent → Proposal
+
     def get_chat(self, token: str | None) -> list[dict]:
         _, rec = self._ctx(token)
         return [dict(m) for m in rec.chat]
 
+    def get_pending_clarification(self, token: str | None) -> ClarificationView | None:
+        _, rec = self._ctx(token)
+        p: PendingClarification | None = rec.pending_clarification
+        if p is None:
+            return None
+        return ClarificationView(question=p.question, options=[(o.value, o.label) for o in p.options], kind=p.kind)
+
     def send_chat(self, token: str | None, text: str) -> str:
-        """Agent giả: không gọi LLM, không tạo proposal mới; chỉ trả lời theo trạng thái sandbox."""
+        """Gửi tin nhắn cho Agent F05 mock. Nếu đang chờ trả lời câu hỏi lại, tin nhắn được hiểu là câu trả lời
+        (trừ khi đó rõ ràng là một yêu cầu mới)."""
         actor, rec = self._ctx(token)
         text = (text or '').strip()
         if not text:
             raise BackendError(ErrorCode.VALIDATION_FAILED, 'Tin nhắn trống.')
         text = text[:MAX_CHAT_CHARS]
+        rec.chat.append({'role': 'USER', 'content': text})
         with self._lock:
-            st = self._state[actor.project_id]
-            self._expire_if_needed(st, _now())
-            pending = [a for a in st.actions.values() if a.status == ActionStatus.PENDING_REVIEW]
-            done = [a for a in st.actions.values() if a.status != ActionStatus.PENDING_REVIEW]
+            if rec.pending_clarification is not None:
+                reply = self._answer(actor, rec, text, typed=True)
+                if reply is not None:
+                    rec.chat.append({'role': 'ASSISTANT', 'content': reply})
+                    return reply
+            reply = self._run_agent(actor, rec, text, overrides=None)
+        rec.chat.append({'role': 'ASSISTANT', 'content': reply})
+        return reply
+
+    def answer_clarification(self, token: str | None, value: str) -> str:
+        """Người dùng bấm một lựa chọn của câu hỏi lại (value lấy từ get_pending_clarification)."""
+        actor, rec = self._ctx(token)
+        p: PendingClarification | None = rec.pending_clarification
+        if p is None:
+            raise BackendError(ErrorCode.VALIDATION_FAILED, 'Không có câu hỏi nào đang chờ trả lời.')
+        label = next((lbl for v, lbl in ((o.value, o.label) for o in p.options) if v == value), None)
+        if label is None and value != 'cancel':
+            raise BackendError(ErrorCode.VALIDATION_FAILED, 'Lựa chọn không hợp lệ.')
+        rec.chat.append({'role': 'USER', 'content': label or 'Hủy'})
+        with self._lock:
+            reply = self._answer(actor, rec, value, typed=False) or '[Agent mock] Chưa hiểu lựa chọn.'
+        rec.chat.append({'role': 'ASSISTANT', 'content': reply})
+        return reply
+
+    def _answer(self, actor: ActorContext, rec: SessionRecord, answer: str, *, typed: bool) -> str | None:
+        p: PendingClarification = rec.pending_clarification
+        st = self._state[actor.project_id]
+        ov = st.svc.agent.interpret_answer(p, answer)
+        if ov is None:
+            rec.pending_clarification = None
+            return '[Agent mock] Đã hủy yêu cầu. Chưa có đề xuất nào được tạo.'
+        if not ov:
+            if typed and classify(answer) != Intent.OTHER:
+                rec.pending_clarification = None      # người dùng chuyển sang yêu cầu mới
+                return None
+            opts = ', '.join(o.label for o in p.options)
+            return f'[Agent mock] Chưa hiểu câu trả lời. {p.question}' + (f' Lựa chọn: {opts}.' if opts else '')
+        rec.pending_clarification = None
+        return self._run_agent(actor, rec, p.original_text, overrides=ov)
+
+    def _run_agent(self, actor: ActorContext, rec: SessionRecord, text: str, *, overrides: dict | None) -> str:
+        now = _now()
+        st = self._state[actor.project_id]
+        self._expire_if_needed(st, now)
+        ctx = AgentContext(project_id=actor.project_id, requester_member_id=actor.plane_member_id,
+                           thread_id=rec.thread_id, message_id=f'msg-{len(rec.chat)}')
+        run = st.svc.agent.run(text, ctx, now=now, overrides=overrides)
+        trace_id = f'trace-{uuid.uuid4().hex[:12]}'
+        for et, payload in run.events:
+            self._emit(actor.project_id, et, payload, trace_id=trace_id, run_id=run.run_id, actor=actor,
+                       thread_id=rec.thread_id, action_id=run.action.action_id if run.action else None)
+
+        def finish(stop: StopReason | None = None, wait: WaitState = WaitState.NONE) -> None:
+            self._emit(actor.project_id, EventType.AGENT_RUN_FINISHED, {
+                'intent': run.intent.value, 'stop_reason': stop.value if stop else None, 'wait_state': wait.value,
+                'tool_calls': run.budget.used_tool_calls}, trace_id=trace_id, run_id=run.run_id, actor=actor,
+                thread_id=rec.thread_id)
+
+        if run.clarification is not None:
+            rec.pending_clarification = run.clarification
+            finish(wait=WaitState.WAIT_USER)
+            opts = ', '.join(o.label for o in run.clarification.options)
+            return f'[Agent mock] {run.reply}' + (f' Lựa chọn: {opts}.' if opts else '')
+        if run.intent == Intent.READ_ONLY:
+            finish(StopReason.ANSWER_READ_ONLY)
+            return self._read_only_reply(st)
+        if run.action is None:
+            finish(run.stop_reason or StopReason.ANSWER_READ_ONLY)
+            prefix = '' if run.stop_reason in (None, StopReason.ANSWER_READ_ONLY) else f'Dừng ({run.stop_reason.value}): '
+            return f'[Agent mock] {prefix}{run.reply}'
+        return self._accept_proposal(st, actor, rec, run, trace_id, finish, now)
+
+    def _accept_proposal(self, st: _ProjectState, actor: ActorContext, rec: SessionRecord, run: AgentRun,
+                         trace_id: str, finish, now: datetime) -> str:
+        """DRAFT → F07 validate → VALIDATED → PENDING_REVIEW (interrupt). F07 reject → không có review."""
+        a = run.action
+        v = st.svc.validator.validate_proposal(a, session_project_id=actor.project_id, now=now)
+        self._emit_validation(actor.project_id, v, 'pre_review', trace_id=trace_id, run_id=run.run_id, actor=actor)
+        rec_view = None
+        if run.recommendation is not None:
+            rv = st.svc.validator.verify_recommendation(run.recommendation, action_id=a.action_id, revision=a.revision,
+                                                        now=now)
+            self._emit_validation(actor.project_id, rv, 'verify_recommendation', trace_id=trace_id,
+                                  run_id=run.run_id, actor=actor)
+            rec_view = RecommendationView(run.recommendation, rv.passed, list(rv.errors))
+        if not v.passed:
+            run.budget.record_validator_reject(run.run_id)
+            finish(StopReason.BLOCKED)
+            self._audit(actor.project_id, actor, 'f07.validation', 'REJECTED:' + ','.join(v.policy_rule_ids), action=a)
+            reasons = '; '.join(f'{e.policy_rule_id}: {e.safe_message}' for e in v.errors)
+            return (f'[Agent mock] F07 chặn đề xuất "{a.payload.title}" nên KHÔNG tạo review: {reasons} '
+                    'Hãy sửa yêu cầu rồi gửi lại.')
+
+        required, reasons = st.svc.validator.required_role(a, requester_member_id=actor.plane_member_id, now=now)
+        a = a.model_copy(update={'status': ActionStatus.PENDING_REVIEW})   # DRAFT → VALIDATED → PENDING_REVIEW
+        st.actions[a.action_id] = a
+        st.validations[a.action_id] = v
+        st.requesters[a.action_id] = actor.plane_member_id
+        st.sticky_roles[a.action_id], st.role_reasons[a.action_id] = required, reasons
+        if rec_view is not None:
+            st.recommendations[a.action_id] = rec_view
+        summary = f'F05: tạo Work Item "{a.payload.title}" — cần {required.value}' + \
+                  (f' ({", ".join(reasons)})' if reasons else ' (Member tự duyệt được)')
+        rr = self._issue_review(st, [a], thread_id=rec.thread_id, summary=summary, batch_id=None, now=now)
+        self._emit(actor.project_id, EventType.F06_REVIEW, {
+            'review_request_id': rr.review_request_id, 'action_id': a.action_id, 'payload_hash': a.payload_hash,
+            'status': 'PENDING_REVIEW', 'required_role': required.value}, trace_id=trace_id, run_id=run.run_id,
+            actor=actor, action_id=a.action_id, thread_id=rec.thread_id)
+        finish(wait=WaitState.PENDING_REVIEW)
+        self._audit(actor.project_id, actor, 'f05.proposal', f'PENDING_REVIEW:{rr.review_request_id}', action=a)
+        return self._proposal_reply(st, a, required, reasons, rec_view)
+
+    def _proposal_reply(self, st: _ProjectState, a: ProposedAction, required: ApproverRole, reasons: list[str],
+                        rec_view: RecommendationView | None) -> str:
+        p = a.payload
+        parts = [f'giao: {", ".join(self.member_name(a.project_id, m) for m in p.assignee_ids)}' if p.assignee_ids
+                 else 'chưa giao người']
+        parts.append(f'priority: {p.priority.value}' if p.priority else 'priority: (không nêu)')
+        parts.append(f'hạn: {p.due_date.strftime("%d/%m/%Y")}' if p.due_date else 'hạn: (không nêu)')
+        if p.cycle_id:
+            parts.append(f'cycle: {next((c.name for c in st.svc.store.cycles if c.id == p.cycle_id), p.cycle_id)}')
+        msg = (f'[Agent mock] Đã lập đề xuất CREATE_WORK_ITEM {a.action_id}: "{p.title}" ({"; ".join(parts)}). '
+               f'F07: đạt. Trạng thái PENDING_REVIEW — cần vai trò {required.value}'
+               + (f' vì {", ".join(reasons)}' if reasons else '') + '.')
+        if a.duplicate_candidates:
+            msg += ' Lưu ý Work Item tương tự: ' + ', '.join(f'{d.work_item_id} "{d.title}"'
+                                                            for d in a.duplicate_candidates[:3]) + '.'
+        if rec_view is not None:
+            if rec_view.verified and rec_view.recommendation.candidates:
+                msg += ' F03 (mock) gợi ý: ' + '; '.join(
+                    f'{c.rank}) {c.display_name} — {FIT_LABEL[c.fit_level.value]}'
+                    for c in rec_view.recommendation.candidates) + '. Chọn người ở trang Review (Sửa).'
+            elif not rec_view.verified:
+                msg += ' Gợi ý F03 bị F07 loại (F07-F03-001) nên không hiển thị ứng viên.'
+        return msg + ' Tôi chưa ghi gì lên Plane. Mở trang Review để duyệt / sửa / từ chối.'
+
+    def _read_only_reply(self, st: _ProjectState) -> str:
+        pending = [a for a in st.actions.values() if a.status == ActionStatus.PENDING_REVIEW]
+        done = [a for a in st.actions.values() if a.status != ActionStatus.PENDING_REVIEW]
         if pending:
             items = '; '.join(f'"{getattr(a.payload, "title", None) or a.action_id}" '
                               f'({a.operation.value}, rev {a.revision})' for a in pending)
@@ -321,10 +651,10 @@ class DemoBackend:
             summary = ', '.join(f'{a.action_id}: {a.status.value}' for a in done)
             reply = f'[Agent mock] Không còn đề xuất chờ duyệt. Trạng thái hiện tại: {summary}. Xem trang Result.'
         else:
-            reply = '[Agent mock] Project này không có đề xuất nào. (Skeleton chưa nối Agent/LLM nên không tạo đề xuất mới.)'
-        rec.chat.append({'role': 'USER', 'content': text})
-        rec.chat.append({'role': 'ASSISTANT', 'content': reply})
+            reply = '[Agent mock] Project này không có đề xuất nào. Hãy thử "Tạo task …".'
         return reply
+
+    # ------------------------------------------------------------------ Review (F06)
 
     def get_review_view(self, token: str | None) -> ReviewView:
         actor, _ = self._ctx(token)
@@ -332,18 +662,29 @@ class DemoBackend:
         with self._lock:
             st = self._state[actor.project_id]
             self._expire_if_needed(st, now)
-            # Ưu tiên review đang PENDING; nếu không có thì review gần nhất (để xem trạng thái đã xong).
-            reviews = sorted(st.reviews.values(), key=lambda r: (r.status != 'PENDING', -r.issued_at.timestamp()))
-            rr = reviews[0] if reviews else None
-            if rr is None:
-                return ReviewView(actor=actor, review=None, batch=None, actions=[])
-            actions = [self._action_view(st, actor, st.actions[aid], now) for aid in rr.action_ids]
-            batch = st.batches.get(rr.batch_id) if rr.batch_id else None
-            return ReviewView(actor=actor, review=rr.model_copy(deep=True),
-                              batch=batch.model_copy(deep=True) if batch else None, actions=actions)
+            # Thứ tự: review PENDING từ chat (mới nhất trước) → review PENDING mẫu (thứ tự fixture) → review đã xong.
+            def key(r: ReviewRequest) -> tuple:
+                order = st.review_order.get(r.review_request_id, 0)
+                if r.status != 'PENDING':
+                    return (2, -order)
+                return (1, order) if r.review_request_id in st.seed_review_ids else (0, -order)
+            ordered = sorted(st.reviews.values(), key=key)
+            groups = []
+            for rr in ordered:
+                avs = [self._action_view(st, actor, st.actions[aid], now) for aid in rr.action_ids]
+                batch = st.batches.get(rr.batch_id) if rr.batch_id else None
+                groups.append(ReviewGroup(review=rr.model_copy(deep=True),
+                                          batch=batch.model_copy(deep=True) if batch else None, actions=avs,
+                                          decidable_ids=[av.action.action_id for av in avs if av.can_decide]))
+            members = [(m.member_id, m.display_name) for m in st.svc.store.members if m.status == 'active' and m.eligible]
+            cycles = [(c.id, c.name) for c in st.svc.store.cycles]
+            return ReviewView(actor=actor, groups=groups, edit_options=EditOptions(members=members, cycles=cycles))
 
     def submit_review_decisions(self, token: str | None, body: ReviewDecisionInput | dict) -> ReviewDecisionResponse:
-        """Mock POST /reviews/{id}/decisions. Actor lấy từ session; body không được chứa actor_id."""
+        """Mock POST /reviews/{id}/decisions. Actor lấy từ session; body không được chứa actor_id.
+
+        Mỗi action trong body được xử lý ĐỘC LẬP (§6.3): một action bị từ chối/không đủ quyền không chặn action
+        khác; "Duyệt tất cả" chỉ là nhiều quyết định APPROVE trong một submission, mỗi action một Approval."""
         actor, _ = self._ctx(token)
         try:
             # Luôn validate lại (kể cả khi UI đưa model) — không tin dữ liệu từ UI.
@@ -390,24 +731,31 @@ class DemoBackend:
                 raise BackendError(ErrorCode.APPROVAL_INVALID, f'Review không còn chờ duyệt (status={rr.status}).',
                                    policy_rule_id='F07-APPROVAL-001')
 
+            trace_id, run_id = f'trace-{rr.review_request_id}', f'resume-{uuid.uuid4().hex[:12]}'
             results: list[ReviewActionResult] = []
             for d in inp.decisions:
-                results.append(self._apply_decision(st, actor, rr, inp.submission_id, d, now))
-
+                results.append(self._apply_decision(st, actor, rr.review_request_id, inp.submission_id, d, now,
+                                                    trace_id=trace_id, run_id=run_id))
+            rr = st.reviews[rr.review_request_id]
             if all(st.actions[aid].status != ActionStatus.PENDING_REVIEW for aid in rr.action_ids):
                 st.reviews[rr.review_request_id] = rr.model_copy(update={'status': 'COMPLETED'})
+                resume = 'RESUMED'
+            else:
+                resume = 'WAITING'
 
             accepted = [r for r in results if r.safe_error_code is None]
             resp = ReviewDecisionResponse(
                 submission_id=inp.submission_id, review_request_id=rr.review_request_id,
                 status='ACCEPTED' if accepted else 'REJECTED', action_results=results,
-                # Skeleton chưa nối LangGraph: không bao giờ báo RESUMED.
-                resume_status='WAITING')
+                # Mock: RESUMED = mọi action trong review đã có quyết định và luồng đã chạy tiếp (F07 → F08 mock).
+                resume_status=resume)
             self._submissions[inp.submission_id] = _Submission(actor.actor_id, actor.project_id, fingerprint, resp)
             return resp.model_copy(deep=True)
 
-    def _apply_decision(self, st: _ProjectState, actor: ActorContext, rr: ReviewRequest, submission_id: str,
-                        d, now: datetime) -> ReviewActionResult:
+    def _apply_decision(self, st: _ProjectState, actor: ActorContext, rr_id: str, submission_id: str,
+                        d: ReviewDecisionItem, now: datetime, *, trace_id: str, run_id: str) -> ReviewActionResult:
+        rr = st.reviews[rr_id]
+
         def fail(code: ErrorCode, rule: str, a: ProposedAction | None = None) -> ReviewActionResult:
             if a is not None:
                 self._audit(actor.project_id, actor, 'f06.review.denied', f'{code.value}:{rule}', action=a)
@@ -422,30 +770,158 @@ class DemoBackend:
         if d.revision != a.revision or d.reviewed_payload_hash != a.payload_hash \
                 or rr.payload_hashes.get(a.action_id) != a.payload_hash:
             return fail(ErrorCode.APPROVAL_INVALID, 'F07-APPROVAL-001', a)
-        if d.decision == ReviewDecision.EDIT:
-            # EDIT (tăng revision, vô hiệu approval cũ) làm ở nhiệm vụ F06 tiếp theo.
-            return fail(ErrorCode.VALIDATION_FAILED, 'F07-SCHEMA-001', a)
         required = rr.required_roles_by_action[a.action_id]
-        allowed, _ = role_satisfies(actor, required)
+        allowed, _ = self._check_approver(st, actor, a, required, now)
         if not allowed:
             return fail(ErrorCode.FORBIDDEN, 'F07-ROLE-001', a)
+        if d.decision == ReviewDecision.EDIT:
+            return self._apply_edit(st, actor, rr, submission_id, a, d, required, now, trace_id=trace_id,
+                                    run_id=run_id, fail=fail)
 
+        approve = d.decision == ReviewDecision.APPROVE
+        approval = self._record_approval(st, actor, rr, submission_id, a, d.decision, required, now)
+        new_status = ActionStatus.APPROVED if approve else ActionStatus.REJECTED
+        a = a.model_copy(update={'status': new_status})
+        st.actions[a.action_id] = a
+        self._audit(actor.project_id, actor, 'f06.review.decision', f'{d.decision.value}->{new_status.value}', action=a,
+                    before=a.payload_hash, after=a.payload_hash)
+        self._emit(actor.project_id, EventType.F06_REVIEW, {
+            'review_request_id': rr.review_request_id, 'batch_id': rr.batch_id, 'action_id': a.action_id,
+            'reviewer_id': pseudonymize(actor.actor_id), 'decision': d.decision.value, 'payload_hash': a.payload_hash,
+            'waiting_duration_s': int((now - rr.issued_at).total_seconds())}, trace_id=trace_id, run_id=run_id,
+            actor=actor, action_id=a.action_id, thread_id=rr.thread_id)
+        if not approve:
+            return ReviewActionResult(action_id=a.action_id, decision_status=new_status.value)
+        return self._revalidate_and_execute(st, actor, a, approval, required, now, trace_id=trace_id, run_id=run_id)
+
+    def _record_approval(self, st: _ProjectState, actor: ActorContext, rr: ReviewRequest, submission_id: str,
+                         a: ProposedAction, decision: ReviewDecision, required: ApproverRole,
+                         now: datetime) -> Approval:
         snapshot = PermissionSnapshot(
             actor_id=actor.actor_id, project_id=actor.project_id, taskmate_role=actor.taskmate_role.value,
             plane_role=actor.plane_role, required_approval_role=required,
             permissions=['sandbox:simulated'], allowed=True, checked_at=now, policy_version=POLICY_VERSION)
-        approve = d.decision == ReviewDecision.APPROVE
-        st.approvals.append(Approval(
+        approval = Approval(
             approval_id=_id('apv'), review_request_id=rr.review_request_id, submission_id=submission_id,
             action_id=a.action_id, project_id=a.project_id, operation=a.operation,
             actor_id=actor.actor_id,  # LUÔN từ server session
-            decision=d.decision, revision=a.revision, reviewed_payload_hash=a.payload_hash, decided_at=now,
-            expires_at=rr.expires_at if approve else None, permission_snapshot=snapshot))
-        new_status = ActionStatus.APPROVED if approve else ActionStatus.REJECTED
-        st.actions[a.action_id] = a.model_copy(update={'status': new_status})
-        self._audit(actor.project_id, actor, 'f06.review.decision', f'{d.decision.value}->{new_status.value}', action=a,
-                    before=a.payload_hash, after=a.payload_hash)
-        return ReviewActionResult(action_id=a.action_id, decision_status=new_status.value)
+            decision=decision, revision=a.revision, reviewed_payload_hash=a.payload_hash, decided_at=now,
+            expires_at=rr.expires_at if decision == ReviewDecision.APPROVE else None, permission_snapshot=snapshot)
+        st.approvals.append(approval)
+        return approval
+
+    def _update_approval(self, st: _ProjectState, approval_id: str, **changes) -> Approval:
+        for i, x in enumerate(st.approvals):
+            if x.approval_id == approval_id:
+                st.approvals[i] = x.model_copy(update=changes)
+                return st.approvals[i]
+        raise KeyError(approval_id)
+
+    def _revalidate_and_execute(self, st: _ProjectState, actor: ActorContext, a: ProposedAction, approval: Approval,
+                                required: ApproverRole, now: datetime, *, trace_id: str,
+                                run_id: str) -> ReviewActionResult:
+        """APPROVED → F07 revalidate → F08 (mock). Lỗi revalidate → INVALIDATED, không ghi."""
+        v = st.svc.validator.revalidate(a, approval, session_project_id=actor.project_id,
+                                        actor_member_id=actor.plane_member_id, actor_role=actor.taskmate_role,
+                                        actor_plane_role=actor.plane_role, required=required, now=now)
+        st.validations[a.action_id] = v
+        self._emit_validation(actor.project_id, v, 'revalidate', trace_id=trace_id, run_id=run_id, actor=actor)
+        if not v.passed:
+            return self._invalidate(st, actor, a, approval, now, v.errors[0].code,
+                                    'F07 revalidate: ' + '; '.join(f'{e.policy_rule_id} {e.safe_message}' for e in v.errors))
+        try:
+            ex = st.svc.executor.execute(a, approval, now=now)
+        except ExecutionBlocked as e:
+            return self._invalidate(st, actor, a, approval, now, e.code, f'Executor chặn: {e}')
+        self._update_approval(st, approval.approval_id, consumed_at=now)
+        status = ATTEMPT_TO_ACTION_STATUS[ex.status]
+        a = a.model_copy(update={'status': status})
+        st.actions[a.action_id] = a
+        st.executions[a.action_id] = ex
+        self._emit(actor.project_id, EventType.F08_EXECUTION, {
+            'action_id': a.action_id, 'attempt_id': ex.attempt_id, 'operation': a.operation.value,
+            'result': ex.status.value, 'steps': [f'{s.step}:{s.status}' for s in ex.steps],
+            'plane_work_item_id': ex.plane_work_item_id,
+            'readback_status': (ex.readback.confirmed if ex.readback else None),
+            'reconciliation_status': ex.readback.reconciliation_status if ex.readback else None,
+            'adapter': 'MOCK'}, trace_id=trace_id, run_id=run_id, actor=actor, action_id=a.action_id)
+        self._audit(actor.project_id, actor, 'f08.execution', f'{ex.status.value}:{ex.plane_work_item_id or "-"}',
+                    action=a, before=approval.reviewed_payload_hash,
+                    after=ex.readback.observed_fingerprint if ex.readback else None)
+        return ReviewActionResult(action_id=a.action_id, decision_status=status.value)
+
+    def _invalidate(self, st: _ProjectState, actor: ActorContext, a: ProposedAction, approval: Approval,
+                    now: datetime, code: ErrorCode, note: str) -> ReviewActionResult:
+        self._update_approval(st, approval.approval_id, invalidated_at=now)
+        a = a.model_copy(update={'status': ActionStatus.INVALIDATED})
+        st.actions[a.action_id] = a
+        st.notes[a.action_id] = note
+        self._audit(actor.project_id, actor, 'f07.revalidate', f'INVALIDATED:{code.value}', action=a)
+        return ReviewActionResult(action_id=a.action_id, decision_status=ActionStatus.INVALIDATED.value,
+                                  safe_error_code=code)
+
+    def _apply_edit(self, st: _ProjectState, actor: ActorContext, rr: ReviewRequest, submission_id: str,
+                    a: ProposedAction, d: ReviewDecisionItem, required: ApproverRole, now: datetime, *,
+                    trace_id: str, run_id: str, fail) -> ReviewActionResult:
+        """EDIT: payload mới → revision+1, hash mới → F07 validate. Không hợp lệ → giữ nguyên bản cũ.
+        Hợp lệ → Approval(EDIT) ghi hash TRƯỚC khi sửa, vô hiệu approval cũ của action, chờ duyệt lại.
+        Vai trò duyệt không bao giờ giảm sau khi sửa (§6.2: không tự hạ priority/bỏ Cycle để né duyệt)."""
+        new_payload = d.edited_payload
+        if new_payload.operation != a.operation:
+            return fail(ErrorCode.VALIDATION_FAILED, 'F07-SCHEMA-001', a)
+        if new_payload.model_dump(mode='json') == a.payload.model_dump(mode='json'):
+            return fail(ErrorCode.VALIDATION_FAILED, 'F07-SCHEMA-001', a)
+        new_rev = a.revision + 1
+        assignees = list(getattr(new_payload, 'assignee_ids', None) or [])
+        rec_ids = {c.member_id for c in st.recommendations[a.action_id].recommendation.candidates} \
+            if a.action_id in st.recommendations else set()
+        if not assignees:
+            resolution = AssignmentResolution.UNASSIGNED
+        elif assignees != list(getattr(a.payload, 'assignee_ids', None) or []) and assignees[0] in rec_ids:
+            resolution = AssignmentResolution.RECOMMENDED
+        elif assignees == list(getattr(a.payload, 'assignee_ids', None) or []):
+            resolution = a.assignment_resolution
+        else:
+            resolution = AssignmentResolution.EXPLICIT_RESOLVED
+        candidate = a.model_copy(update={
+            'payload': new_payload, 'revision': new_rev, 'assignment_resolution': resolution,
+            'payload_hash': compute_payload_hash(action_id=a.action_id, project_id=a.project_id, operation=a.operation,
+                                                 revision=new_rev, payload=new_payload),
+            'status': ActionStatus.DRAFT})
+        v = st.svc.validator.validate_proposal(candidate, session_project_id=actor.project_id, now=now)
+        self._emit_validation(actor.project_id, v, 'edit', trace_id=trace_id, run_id=run_id, actor=actor)
+        if not v.passed:
+            st.notes[a.action_id] = 'Bản sửa bị F07 từ chối: ' + '; '.join(
+                f'{e.policy_rule_id} {e.safe_message}' for e in v.errors)
+            return fail(v.errors[0].code, v.errors[0].policy_rule_id or 'F07', a)
+
+        self._record_approval(st, actor, rr, submission_id, a, ReviewDecision.EDIT, required, now)
+        for x in list(st.approvals):
+            if x.action_id == a.action_id and x.decision == ReviewDecision.APPROVE and x.consumed_at is None \
+                    and x.invalidated_at is None:
+                self._update_approval(st, x.approval_id, invalidated_at=now)
+        computed, reasons = st.svc.validator.required_role(candidate, requester_member_id=st.requesters.get(a.action_id),
+                                                           now=now)
+        new_required = stricter(st.sticky_roles.get(a.action_id, required), computed)
+        st.sticky_roles[a.action_id] = new_required
+        st.role_reasons[a.action_id] = reasons if computed == new_required else \
+            [*reasons, 'giữ mức duyệt trước khi sửa (§6.2)']
+        edited = candidate.model_copy(update={'status': ActionStatus.PENDING_REVIEW})
+        st.actions[a.action_id] = edited
+        st.validations[a.action_id] = v
+        st.notes.pop(a.action_id, None)
+        st.reviews[rr.review_request_id] = rr.model_copy(update={
+            'payload_hashes': {**rr.payload_hashes, a.action_id: edited.payload_hash},
+            'required_roles_by_action': {**rr.required_roles_by_action, a.action_id: new_required}})
+        self._audit(actor.project_id, actor, 'f06.review.edit', f'EDIT:rev{a.revision}->rev{new_rev}', action=edited,
+                    before=a.payload_hash, after=edited.payload_hash)
+        self._emit(actor.project_id, EventType.F06_REVIEW, {
+            'review_request_id': rr.review_request_id, 'action_id': a.action_id, 'reviewer_id': pseudonymize(actor.actor_id),
+            'decision': 'EDIT', 'payload_hash': edited.payload_hash, 'revision': new_rev}, trace_id=trace_id,
+            run_id=run_id, actor=actor, action_id=a.action_id, thread_id=rr.thread_id)
+        return ReviewActionResult(action_id=a.action_id, decision_status=ActionStatus.PENDING_REVIEW.value)
+
+    # ------------------------------------------------------------------ Result
 
     def get_result_view(self, token: str | None) -> ResultView:
         actor, _ = self._ctx(token)
@@ -453,10 +929,19 @@ class DemoBackend:
         with self._lock:
             st = self._state[actor.project_id]
             self._expire_if_needed(st, now)
-            views = [self._action_view(st, actor, a, now) for a in st.actions.values()]
+            ordered = sorted(st.actions.values(), key=lambda a: (a.created_at, a.action_id))
+            views = [self._action_view(st, actor, a, now) for a in ordered]
             counts = Counter(v.action.status.value for v in views)
+            batches = []
+            for rr in st.reviews.values():
+                c = Counter(st.actions[aid].status.value for aid in rr.action_ids)
+                batches.append((rr.batch_id or rr.review_request_id, dict(c)))
             audit = [e.model_copy(deep=True) for e in self._audit_log[actor.project_id]]
-        return ResultView(actor=actor, actions=views, status_counts=dict(counts), audit_events=audit)
+            trace = [e.model_copy(deep=True) for e in self._trace[actor.project_id]]
+        return ResultView(actor=actor, actions=views, status_counts=dict(counts), audit_events=audit,
+                          trace_events=trace, batch_summaries=batches)
+
+    # ------------------------------------------------------------------ reset
 
     def describe_reset(self, token: str | None) -> ResetScope:
         actor, rec = self._ctx(token)
@@ -473,11 +958,13 @@ class DemoBackend:
         """Đưa sandbox của project HIỆN TẠI về trạng thái mock ban đầu.
 
         Phạm vi:
-        - CÓ reset (chung cho mọi phiên của project): actions, batches, reviews, approvals. Review được phát
-          hành lại với review_request_id mới; ID cũ bị đánh dấu retired => form cũ ở phiên khác nhận STALE_STATE.
-        - KHÔNG reset: phiên đăng nhập và chat của từng phiên, project khác, audit log (append-only, ghi thêm
-          sự kiện demo.reset), sổ submission_id (gửi lại request cũ vẫn chỉ nhận ALREADY_PROCESSED, không áp
-          dụng lại vào review mới).
+        - CÓ reset (chung cho mọi phiên của project): actions (cả đề xuất tạo từ chat), batches, reviews,
+          approvals, kết quả F07/F03/F08 và dữ liệu Plane mock (Work Item do Executor mock tạo bị xóa). Review
+          mẫu được phát hành lại với review_request_id mới; ID cũ bị đánh dấu retired => form cũ ở phiên khác
+          nhận STALE_STATE.
+        - KHÔNG reset: phiên đăng nhập và chat của từng phiên, project khác, audit log và trace (append-only,
+          ghi thêm sự kiện demo.reset), sổ submission_id (gửi lại request cũ vẫn chỉ nhận ALREADY_PROCESSED,
+          không áp dụng lại vào review mới).
         - Quyền: chỉ OWNER/AUTHORIZED_ROLE (FORBIDDEN với MEMBER).
         """
         actor, rec = self._ctx(token)

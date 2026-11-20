@@ -109,21 +109,22 @@ def test_review_member_sees_pending_and_cannot_decide(backend):
         == ActionStatus.PENDING_REVIEW
 
 
-def test_review_owner_approves_then_result_says_not_executed(backend):
+def test_review_owner_approves_then_executor_mock_runs(backend):
     token = backend.login_sandbox(OWNER, P)
     at = _view('review', token)
-    submit = next(b for b in at.button if b.label == 'Gửi quyết định')
+    submit = next(b for b in at.button if b.label == 'Gửi quyết định')     # form đầu tiên = act-demo-0001
     assert not submit.disabled
     submit.click().run()
     assert not at.exception
     assert any('ACCEPTED' in s for s in _texts(at.success))
-    av = backend.get_result_view(token).actions[0]
-    assert av.action.status == ActionStatus.APPROVED and av.approvals[0].actor_id == OWNER
+    av = backend.get_result_view(token).find('act-demo-0001')
+    assert av.action.status == ActionStatus.SUCCESS and av.approvals[0].actor_id == OWNER
+    assert av.execution.readback.confirmed is True
 
     res = _view('result', token)
     assert not res.exception
-    assert any('chưa thực thi' in i for i in _texts(res.info))
-    assert not any('SUCCESS' in m for m in _texts(res.metric))  # không báo đã thực thi
+    assert any('Executor MOCK' in s and 'Không phải Plane thật' in s for s in _texts(res.success))
+    assert any(m.label == 'SUCCESS' for m in res.metric)
 
 
 def test_spoof_button_is_rejected_by_backend(backend):
@@ -288,3 +289,60 @@ def test_auth_failed_clears_state_and_redirects(backend):
     assert not at.exception
     assert _ui_keys(at) == {common.FLASH_KEY}
     assert at.session_state[common.FLASH_KEY] == 'Phiên hết hạn.'
+
+
+# ------------------------------------------------------------------ nối service mock: Chat → Agent → Review → F07 → F08
+
+def test_chat_request_creates_proposal_shown_on_review(backend):
+    at = _login(_app(), MEMBER)
+    at.chat_input[0].set_value('Tạo task kiểm thử màn hình Result, giao cho tôi').run()
+    assert not at.exception
+    assert any(common.md('PENDING_REVIEW') in m and common.md('[Agent mock]') in m for m in _texts(at.markdown))
+    token = at.session_state[common.TOKEN_KEY]
+    rv = _view('review', token)
+    assert not rv.exception
+    assert any('Kiểm thử màn hình Result' in m for m in _texts(rv.markdown))
+    res = _view('result', token)
+    assert not res.exception and len(res.dataframe) >= 2                      # trace + audit
+
+
+def test_clarification_buttons_resolve_ambiguous_name(backend):
+    at = _login(_app(), OWNER)
+    at.chat_input[0].set_value('Giao cho Minh làm test API đăng nhập').run()
+    assert not at.exception
+    token = at.session_state[common.TOKEN_KEY]
+    assert backend.get_pending_clarification(token) is not None
+    next(b for b in at.button if b.label == 'Vũ Minh').click().run()
+    assert not at.exception
+    assert backend.get_pending_clarification(token) is None
+    assert any(a.payload.assignee_ids == ['plane-mem-minh-v'] for a in backend._state[P].actions.values())
+
+
+def test_unassigned_proposal_shows_f03_top3(backend):
+    token = backend.login_sandbox(MEMBER, P)
+    backend.send_chat(token, 'Tạo task viết API xuất báo cáo eval, ưu tiên thấp')
+    rv = _view('review', token)
+    assert not rv.exception
+    assert any('Phù hợp cao' in m for m in _texts(rv.markdown))
+    assert any(e.label.startswith('👥 Gợi ý người thực hiện F03') for e in rv.expander)
+
+
+def test_batch_approve_button_only_approves_allowed_actions(backend):
+    token = backend.login_sandbox(MEMBER, P)
+    at = _view('review', token)
+    at.checkbox(key='tm_batch_confirm_rr-demo-0002').check()
+    next(b for b in at.button if b.label == '✅ Duyệt tất cả (1)').click().run()
+    assert not at.exception
+    res = backend.get_result_view(token)
+    assert res.find('act-demo-0002').action.status == ActionStatus.SUCCESS
+    assert res.find('act-demo-0003').action.status == ActionStatus.PENDING_REVIEW   # cần Owner, vẫn chờ
+
+
+def test_edit_form_creates_new_revision(backend):
+    token = backend.login_sandbox(OWNER, P)
+    at = _view('review', token)
+    at.selectbox(key='tm_edit_act-demo-0001_1_prio').set_value('medium')
+    next(b for b in at.button if b.label == 'Lưu bản sửa (EDIT)').click().run()   # form sửa đầu tiên = act-demo-0001
+    assert not at.exception
+    a = backend.get_review_view(token).find('act-demo-0001').action
+    assert a.revision == 2 and a.payload.priority.value == 'medium' and a.status == ActionStatus.PENDING_REVIEW

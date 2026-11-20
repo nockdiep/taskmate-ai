@@ -13,6 +13,7 @@ import hashlib
 import secrets
 import threading
 from dataclasses import dataclass, field
+from typing import Any
 from datetime import datetime, timedelta, timezone
 
 from shared.models import ApproverRole
@@ -41,6 +42,13 @@ class SessionRecord:
     expires_at: datetime
     chat: list[dict] = field(default_factory=list)
     revoked: bool = False
+    # Câu hỏi lại của Agent đang chờ trả lời (WAIT_USER) — lưu phía server, UI chỉ nhận bản hiển thị.
+    pending_clarification: Any = None
+
+    @property
+    def thread_id(self) -> str:
+        """thread_id ổn định cho hội thoại của phiên (checkpointer LangGraph thật sẽ dùng khóa này)."""
+        return f'thread-{self.session_id}'
 
 
 def _digest(token: str) -> str:

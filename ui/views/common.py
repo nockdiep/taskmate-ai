@@ -10,8 +10,8 @@ from datetime import date, datetime, timezone
 
 import streamlit as st
 
-from shared.models import BUSINESS_TIMEZONE, ActionStatus, ErrorCode
-from ui.demo_backend import ActionView, ActorContext, BackendError, DemoBackend
+from shared.models import BUSINESS_TIMEZONE, ActionStatus, ErrorCode, Execution
+from ui.demo_backend import ActionView, ActorContext, BackendError, DemoBackend, RecommendationView
 
 TOKEN_KEY = 'tm_session_token'
 UI_STATE_PREFIX = 'tm_'          # mọi state UI gắn với một phiên đăng nhập đều có tiền tố này
@@ -63,10 +63,15 @@ def clear_ui_session() -> None:
             del st.session_state[k]
 
 STATUS_COLOR = {
-    'PENDING_REVIEW': 'orange', 'PENDING': 'orange', 'APPROVED': 'green', 'SUCCESS': 'green',
+    'PENDING_REVIEW': 'orange', 'PENDING': 'orange', 'APPROVED': 'blue', 'SUCCESS': 'green',
     'COMPLETED': 'green', 'REJECTED': 'red', 'FAILED': 'red', 'EXPIRED': 'gray', 'INVALIDATED': 'gray',
+    'PARTIAL_SUCCESS': 'orange', 'UNKNOWN_RESULT': 'violet', 'NEEDS_MANUAL_CHECK': 'violet', 'RECONCILING': 'violet',
+    'EXECUTING': 'blue', 'VALIDATED': 'blue', 'DRAFT': 'gray',
 }
-DECISION_LABEL = {'APPROVE': '✅ Duyệt', 'REJECT': '❌ Từ chối'}
+DECISION_LABEL = {'APPROVE': '✅ Duyệt', 'REJECT': '❌ Từ chối', 'EDIT': '✏️ Sửa'}
+# §5.5: nhãn hiển thị fit_level (không xuất điểm 0–100).
+FIT_LABEL = {'HIGH': 'Phù hợp cao', 'MEDIUM': 'Phù hợp khá', 'LOW': 'Ít phù hợp',
+             'INSUFFICIENT_DATA': 'Cần xác minh (thiếu dữ liệu)'}
 
 
 @st.cache_resource(show_spinner=False)
@@ -131,8 +136,9 @@ def status_md(status: str | ActionStatus) -> str:
 
 
 def demo_banner() -> None:
-    st.caption('🧪 **Sandbox demo** — đăng nhập giả lập, dữ liệu mock. KHÔNG phải xác thực/RBAC production; '
-               'không có thao tác ghi Plane.')
+    st.caption('🧪 **Sandbox demo — MOCK**: đăng nhập giả lập; Agent F05, F03, F07, Executor F08 và Plane đều là '
+               'mock trong ui/services. Executor chỉ ghi vào Plane MOCK (in-memory), KHÔNG ghi Plane thật. '
+               'Không phải xác thực/RBAC production.')
 
 
 def render_sidebar(actor: ActorContext) -> None:
@@ -158,9 +164,10 @@ def _render_reset(actor: ActorContext) -> None:
     except BackendError as e:
         handle_error(e)
         return
-    st.caption(f'Áp dụng cho **cả project** {actor.project_id}: đưa proposal về PENDING_REVIEW, xóa approval, '
-               f'phát hành review mới. Đang có **{scope.other_active_sessions}** phiên khác mở project này. '
-               'Không ảnh hưởng: phiên đăng nhập, chat, project khác, audit log.')
+    st.caption(f'Áp dụng cho **cả project** {md_code(actor.project_id)}: xóa đề xuất từ chat, approval, kết quả '
+               'Executor và Work Item trên Plane MOCK; đưa proposal mẫu về PENDING_REVIEW với review mới. Đang có '
+               f'**{scope.other_active_sessions}** phiên khác mở project này. Không ảnh hưởng: phiên đăng nhập, '
+               'chat, project khác, audit log, trace.')
     if not scope.allowed:
         st.caption(f'🔒 {scope.reason}')
         return
@@ -183,7 +190,9 @@ def render_action_card(av: ActionView) -> None:
     title = getattr(p, 'title', None) or f'{a.operation.value} {getattr(p, "work_item_id", "")}'
     with st.container(border=True):
         st.markdown(f'#### {md_inline(title)}')
-        st.markdown(f'Trạng thái: {status_md(a.status)} · {md_code(a.action_id)} · nguồn {a.source_feature.value}')
+        who = f' · yêu cầu bởi {md_inline(av.requester_name)}' if av.requester_name else ''
+        st.markdown(f'Trạng thái: {status_md(a.status)} · {md_code(a.action_id)} · rev {a.revision} · '
+                    f'nguồn {a.source_feature.value}{who}')
 
         c1, c2, c3, c4 = st.columns(4)
         c1.metric('Operation', a.operation.value.replace('_', ' '))
@@ -191,8 +200,10 @@ def render_action_card(av: ActionView) -> None:
         c2.metric('Priority', prio.value if prio else '—')
         c3.metric('Hạn chót', fmt_date(getattr(p, 'due_date', None)))
         c4.metric('Người được giao', ', '.join(av.assignee_names) or 'Chưa giao')
+        if av.cycle_name:
+            st.markdown(f'**Cycle:** {md_inline(av.cycle_name)}')
         if av.due_date_in_past:
-            st.warning('Hạn chót đã ở quá khứ (D27, theo Asia/Ho_Chi_Minh) — F07 sẽ chặn khi validate thật.')
+            st.warning('Hạn chót đã ở quá khứ (D27, theo Asia/Ho_Chi_Minh) — cần Owner duyệt (§6.2).')
 
         desc = getattr(p, 'description', None)
         if desc:
@@ -204,6 +215,17 @@ def render_action_card(av: ActionView) -> None:
         st.markdown(f'**Gán người:** `{a.assignment_resolution.value}` · '
                     f'**Đọc đủ dữ liệu:** {"có" if a.read_complete else "KHÔNG"} · '
                     f'**Ứng viên trùng:** {len(a.duplicate_candidates)}')
+        for d in a.duplicate_candidates[:5]:
+            st.caption(f'↔ Có thể trùng: {md_code(d.work_item_id)} {md_inline(d.title)} ({md_inline(d.match_basis)})')
+        if av.validation is not None:
+            v = av.validation
+            if v.passed:
+                st.caption(f'F07 (mock, rev {v.revision}): ✅ đạt · {fmt_dt(v.checked_at)}')
+            else:
+                st.caption(f'F07 (mock, rev {v.revision}): ⛔ ' + '; '.join(
+                    f'{md_code(e.policy_rule_id)} {md_inline(e.safe_message)}' for e in v.errors))
+        if av.note:
+            st.warning(md_inline(av.note))
 
         with st.expander('🔒 Toàn vẹn đề xuất (revision / payload_hash)'):
             st.markdown(f'Revision: **{a.revision}** · tạo lúc {fmt_dt(a.created_at)}')
@@ -219,6 +241,48 @@ def render_action_card(av: ActionView) -> None:
         with st.expander('{ } JSON ProposedAction'):
             st.json(a.model_dump(mode='json'))
 
-        role_txt = f'Cần vai trò tối thiểu: **{av.required_role.value}** — {av.permission_note}'
+        why = f' (vì {md_inline(", ".join(av.role_reasons))})' if av.role_reasons else ''
+        role_txt = f'Cần vai trò tối thiểu: **{av.required_role.value}**{why} — {md_inline(av.permission_note)}'
         st.caption('Quyền duyệt (chỉ để hiển thị; backend kiểm tra lại khi nhận quyết định):')
         (st.success if av.role_ok else st.warning)(role_txt)
+
+
+def render_recommendation(rv: RecommendationView | None) -> None:
+    """F03 top 3 (§5.5): fit_level dạng nhãn, lý do, bằng chứng, workload, gaps, limitations. Không có điểm số."""
+    if rv is None:
+        return
+    rec = rv.recommendation
+    with st.expander(f'👥 Gợi ý người thực hiện F03 (mock) — {len(rec.candidates)} ứng viên', expanded=False):
+        if not rv.verified:
+            st.error('F07 loại gợi ý F03 này (F07-F03-001): ' + '; '.join(md_inline(e.safe_message)
+                                                                        for e in rv.verify_errors))
+            return
+        st.caption(f'Yêu cầu kỹ năng: {md_inline(", ".join(rec.requirements))} · đã xét '
+                   f'{len(rec.evaluated_member_ids)}/{len(rec.eligible_member_ids)} thành viên đủ điều kiện · '
+                   f'data_complete={rec.data_complete} · {md_inline(rec.model_version)}')
+        for c in rec.candidates:
+            w = c.workload_snapshot
+            st.markdown(f'**{c.rank}. {md_inline(c.display_name)}** — {FIT_LABEL[c.fit_level.value]}  \n'
+                        f'{md_inline(c.rationale)}')
+            ev = ', '.join(md_code(x) for x in c.evidence_work_item_ids) or '—'
+            sk = ', '.join(md_code(x) for x in c.skill_evidence_refs) or '—'
+            st.caption(f'Bằng chứng Work Item: {ev} · Skill: {sk} · Workload: {w.open_count} mở, '
+                       f'{w.overdue_count} quá hạn, {w.due_soon_count} sắp đến hạn')
+            if c.gaps or c.limitations:
+                st.caption('Lưu ý: ' + md_inline('; '.join([*c.gaps, *c.limitations])))
+        if rec.limitations:
+            st.caption('Giới hạn: ' + md_inline(' '.join(rec.limitations)))
+        st.caption('F03 chỉ đề xuất — muốn giao người, chọn trong phần ✏️ Sửa đề xuất rồi duyệt.')
+
+
+def render_execution(ex: Execution | None) -> None:
+    if ex is None:
+        return
+    rb = ex.readback
+    st.markdown(f'**Execution (Executor MOCK):** {status_md(ex.status.value)} · attempt {md_code(ex.attempt_id)} · '
+                f'Plane ID {md_code(ex.plane_work_item_id or "—")} (Plane MOCK)')
+    st.caption('Các bước: ' + ' → '.join(f'{s.step}:{s.status}' + (f' ({s.error_code.value})' if s.error_code else '')
+                                       for s in ex.steps))
+    if rb is not None:
+        st.caption(f'Read-back: confirmed={rb.confirmed} · đối soát={rb.reconciliation_status or "—"} · '
+                   f'{fmt_dt(rb.checked_at)}')

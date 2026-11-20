@@ -25,11 +25,13 @@ from langgraph.types import Command
 
 from agent import trace
 from agent.checkpoint import memory_checkpointer
+from agent.f02 import MeetingInput
 from agent.graph import AgentDeps, build_graph
+from agent.hitl import ReviewerContext, ReviewResumePayload
 from agent.ids import new_id
 from agent.ports import TraceSink, UserReply
 from agent.state import AgentGraphState
-from shared.models import MessageRef, StopReason, ToolBudget, WaitState
+from shared.models import MessageRef, ReviewDecisionInput, ReviewDecisionResponse, StopReason, ToolBudget, WaitState
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +43,16 @@ class ThreadBusyError(RuntimeError):
 @dataclass(frozen=True)
 class ResumeResult:
     status: Literal['RESUMED', 'ALREADY_PROCESSED', 'REJECTED']
+    state: AgentGraphState | None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class ReviewSubmitResult:
+    """RESUMED: review đã có kết quả cuối, graph chạy tiếp (đúng 1 lần). WAITING: còn action chưa quyết định.
+    NOT_WAITING: graph không còn chờ review (đã xử lý trước đó). REJECTED: bị chặn trước khi tới service."""
+    status: Literal['RESUMED', 'WAITING', 'NOT_WAITING', 'REJECTED']
+    response: ReviewDecisionResponse | None
     state: AgentGraphState | None
     reason: str | None = None
 
@@ -57,25 +69,70 @@ class AgentRunner:
     # ------------------------------------------------------------------ API
 
     def start_turn(self, *, thread_id: str, session_user_id: str, user_request: str,
-                   project_id: str | None = None) -> AgentGraphState:
-        """session_user_id và project_id (nếu có) phải lấy từ phiên phía server, không từ LLM."""
+                   project_id: str | None = None, session_member_id: str | None = None) -> AgentGraphState:
+        """F05/chat. session_user_id, project_id và session_member_id (nếu có) phải lấy từ phiên phía server,
+        không từ LLM/client. Có project_id → phạm vi project bị khóa (LLM không đổi được project)."""
+        with self._lock(thread_id):
+            self._ensure_idle(thread_id)
+            return self._start(thread_id, session_user_id=session_user_id, user_request=user_request,
+                               project_id=project_id, session_member_id=session_member_id)
+
+    def start_meeting(self, *, thread_id: str, session_user_id: str, project_id: str, source_ref: str,
+                      meeting_text: str, session_member_id: str | None = None) -> AgentGraphState:
+        """F02 Meeting-to-Work (Contracts §4: meeting_text, project_id, source_ref). project_id BẮT BUỘC từ phiên;
+        source_hash do server tính (D11). meeting_text chỉ đi vào F02 extraction như dữ liệu không tin cậy."""
+        if not project_id:
+            raise ValueError('F02 cần project_id từ server session')
+        meeting = MeetingInput.build(source_ref=source_ref, meeting_text=meeting_text)
+        with self._lock(thread_id):
+            self._ensure_idle(thread_id)
+            return self._start(thread_id, session_user_id=session_user_id,
+                               user_request=f'Chuyển biên bản họp {source_ref} thành đề xuất công việc (F02)',
+                               project_id=project_id, session_member_id=session_member_id, meeting=meeting)
+
+    def submit_review(self, *, thread_id: str, reviewer: ReviewerContext,
+                      decision: ReviewDecisionInput) -> ReviewSubmitResult:
+        """POST /reviews/{id}/decisions phía Agent (Contracts §6, §12; D25). reviewer do backend dựng từ server session.
+
+        Thứ tự: (1) thread tồn tại và có review service, (2) review_request_id thuộc thread này, (3) service kiểm
+        scope/quyền/revision/hash/trạng thái/hết hạn + idempotency submission_id, (4) CHỈ khi service báo review đã có
+        kết quả cuối VÀ graph đang dừng ở wait_review thì resume (một lần duy nhất; khóa thread chống chạy song song).
+        Quyết định trùng / sai không bao giờ làm graph chạy lại."""
+        review = self.deps.review
         with self._lock(thread_id):
             snapshot = self.graph.get_state(self._config(thread_id))
-            if snapshot.next:
-                raise ThreadBusyError(f'thread {thread_id} đang chờ ở {snapshot.next}; dùng resume_user_reply')
-            run_id = new_id()
-            now = self.deps.clock.now()
-            initial = AgentGraphState(
-                thread_id=thread_id,
-                session_user_id=session_user_id,
-                project_id=project_id,
-                messages=[MessageRef(message_id=new_id(), role='USER', content_ref='user_request', created_at=now)],
-                tool_budget=ToolBudget.for_run(run_id),
-                run_id=run_id,
-                trace_id=new_id(),
-                user_request=user_request,
-            )
-            return self._drive(thread_id, initial, initial)
+            if review is None or not snapshot.values:
+                return ReviewSubmitResult('REJECTED', None, None, 'thread hoặc review service không tồn tại')
+            state = AgentGraphState.model_validate(snapshot.values)
+            if state.review_request_id is None or decision.review_request_id != state.review_request_id:
+                return ReviewSubmitResult('REJECTED', None, None, 'review_request_id không thuộc thread')
+            if reviewer.project_id != state.project_id:
+                # Không gọi service với reviewer khác project; không trả state cho reviewer ngoài phạm vi.
+                return ReviewSubmitResult('REJECTED', None, None, 'reviewer khác project (SCOPE_VIOLATION)')
+            response = review.submit_decisions(decision, reviewer=reviewer, now=self.deps.clock.now())
+            waiting = 'wait_review' in snapshot.next
+            outcome = review.get_outcome(state.review_request_id)
+            if waiting and outcome is not None:  # review đã có kết quả cuối (lần gửi này hoặc trước đó) → resume đúng 1 lần
+                final = self._drive(thread_id, Command(resume=ReviewResumePayload(
+                    review_request_id=state.review_request_id, submission_id=decision.submission_id).model_dump()), state)
+                return ReviewSubmitResult('RESUMED', response, final)
+            return ReviewSubmitResult('WAITING' if waiting else 'NOT_WAITING', response, state)
+
+    def expire_review(self, *, thread_id: str) -> ReviewSubmitResult:
+        """Job phía server (D20): review quá 24h → EXPIRED; graph tiếp tục, action EXPIRED (không write)."""
+        review = self.deps.review
+        with self._lock(thread_id):
+            snapshot = self.graph.get_state(self._config(thread_id))
+            if review is None or not snapshot.values:
+                return ReviewSubmitResult('REJECTED', None, None, 'thread hoặc review service không tồn tại')
+            state = AgentGraphState.model_validate(snapshot.values)
+            if 'wait_review' not in snapshot.next or state.review_request_id is None or not hasattr(review, 'expire_if_due'):
+                return ReviewSubmitResult('NOT_WAITING', None, state)
+            if not review.expire_if_due(state.review_request_id, self.deps.clock.now()):
+                return ReviewSubmitResult('WAITING', None, state)
+            final = self._drive(thread_id, Command(resume=ReviewResumePayload(
+                review_request_id=state.review_request_id, submission_id='system:expiry').model_dump()), state)
+            return ReviewSubmitResult('RESUMED', None, final)
 
     def resume_user_reply(self, *, thread_id: str, session_user_id: str, reply: UserReply) -> ResumeResult:
         """Thứ tự kiểm tra: (1) thread tồn tại, (2) ACTOR — trước mọi dedup/flush/trả state, (3) reply đã nhận?
@@ -88,7 +145,7 @@ class AgentRunner:
             if session_user_id != state.session_user_id:
                 return ResumeResult('REJECTED', None, 'actor không có quyền với thread')
             if reply.reply_id in state.processed_reply_ids:
-                if snapshot.next and 'wait_user' not in snapshot.next:
+                if snapshot.next and 'wait_user' not in snapshot.next and 'wait_review' not in snapshot.next:
                     # Reply ĐÃ NHẬN (checkpoint sau wait_user) nhưng continuation CHƯA HOÀN TẤT (process chết giữa
                     # các node) → chạy tiếp từ checkpoint, không ghi reply lần hai, không tạo continuation thứ hai.
                     final = self._drive(thread_id, None, state)
@@ -107,6 +164,31 @@ class AgentRunner:
         return AgentGraphState.model_validate(snapshot.values) if snapshot.values else None
 
     # ------------------------------------------------------------------ nội bộ
+
+    def _ensure_idle(self, thread_id: str) -> None:
+        snapshot = self.graph.get_state(self._config(thread_id))
+        if snapshot.next:
+            raise ThreadBusyError(f'thread {thread_id} đang chờ ở {snapshot.next}; dùng resume_user_reply/submit_review')
+
+    def _start(self, thread_id: str, *, session_user_id: str, user_request: str, project_id: str | None,
+               session_member_id: str | None, meeting: MeetingInput | None = None) -> AgentGraphState:
+        run_id = new_id()
+        now = self.deps.clock.now()
+        initial = AgentGraphState(
+            thread_id=thread_id,
+            session_user_id=session_user_id,
+            project_id=project_id,
+            project_scope_locked=project_id is not None,
+            session_member_id=session_member_id,
+            meeting_input=meeting,
+            messages=[MessageRef(message_id=new_id(), role='USER',
+                                 content_ref='meeting_input' if meeting else 'user_request', created_at=now)],
+            tool_budget=ToolBudget.for_run(run_id),
+            run_id=run_id,
+            trace_id=new_id(),
+            user_request=user_request,
+        )
+        return self._drive(thread_id, initial, initial)
 
     def _config(self, thread_id: str) -> dict[str, Any]:
         return {'recursion_limit': self.deps.limits.recursion_limit(), 'configurable': {'thread_id': thread_id}}

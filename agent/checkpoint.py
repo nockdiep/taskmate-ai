@@ -21,14 +21,17 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
 from pydantic import BaseModel
 
+import agent.f02
 import agent.f05
+import agent.hitl
 import agent.ports
 import agent.routing
 import agent.state
 import shared.contracts
 import shared.models
 
-_MODULES: tuple[ModuleType, ...] = (shared.models, shared.contracts, agent.state, agent.f05, agent.routing, agent.ports)
+_MODULES: tuple[ModuleType, ...] = (shared.models, shared.contracts, agent.state, agent.f05, agent.f02, agent.hitl,
+                                    agent.routing, agent.ports)
 
 
 def checkpoint_allowlist() -> set[type]:

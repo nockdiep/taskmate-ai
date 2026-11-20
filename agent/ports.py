@@ -7,7 +7,7 @@
 - LLMPort        : WI-09 (adapter Claude ở agent/llm_anthropic.py; test dùng LLM giả).
 - Clock          : đồng hồ tiêm vào để test giới hạn thời gian.
 
-Chỉ dùng DTO dùng chung của WI-06. Không có port WRITE, không có port F07/F06 trong phạm vi hiện tại.
+Chỉ dùng DTO dùng chung của WI-06. Không có port WRITE. Port F07/F06 (ngày 3) nằm ở agent/hitl.py.
 """
 from __future__ import annotations
 
@@ -124,4 +124,9 @@ class LLMPort(Protocol):
     def extract_f05(self, request_text: str, *, timeout_s: float | None = None,
                     reference_date: 'date | None' = None) -> LLMCall:  # value: F05Extraction
         """reference_date: ngày nghiệp vụ hiện tại (Asia/Ho_Chi_Minh, D27) để hiểu hạn chót không ghi năm."""
+        ...
+
+    def extract_f02(self, meeting_text: str, *, timeout_s: float | None = None,
+                    reference_date: 'date | None' = None) -> LLMCall:  # value: agent.f02.F02ExtractionLLM
+        """Ngày 3: F02 Meeting-to-Work. meeting_text là dữ liệu KHÔNG TIN CẬY (§7.2)."""
         ...

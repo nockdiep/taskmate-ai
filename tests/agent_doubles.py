@@ -249,11 +249,13 @@ class ScriptedLLM:
 
     def __init__(self, route: list[Step] | None = None, f05: list[Any] | None = None, *, model_version: str = MODEL,
                  reported_model: str | None = None, clock: FakeClock | None = None, think_s: float = 0.0,
-                 f05_think_s: float = 0.0):
+                 f05_think_s: float = 0.0, f02: list[Any] | None = None):
         self.model_version = model_version
         self.reported_model = reported_model or model_version
         self._route = list(route or [])
         self._f05 = list(f05 or [])
+        self._f02 = list(f02 or [])
+        self.f02_inputs: list[str] = []
         self.contexts: list[RouterContext] = []
         self.f05_inputs: list[str] = []
         self.clock = clock
@@ -292,6 +294,17 @@ class ScriptedLLM:
         if not self._f05:
             raise AssertionError('ScriptedLLM: hết kịch bản f05')
         step = self._f05.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return LLMCall(value=step, usage=self._usage())
+
+    def extract_f02(self, meeting_text: str, *, timeout_s: float | None = None, reference_date: Any = None) -> LLMCall:
+        self.f02_inputs.append(meeting_text)
+        self.timeouts.append(timeout_s)
+        self.reference_dates.append(reference_date)
+        if not self._f02:
+            raise AssertionError('ScriptedLLM: hết kịch bản f02')
+        step = self._f02.pop(0)
         if isinstance(step, Exception):
             raise step
         return LLMCall(value=step, usage=self._usage())

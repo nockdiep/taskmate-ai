@@ -13,13 +13,20 @@ from typing import Any, Literal
 
 from pydantic import Field
 
+from agent.f02 import F02Extraction, MeetingInput
 from agent.f05 import F05Extraction
+from agent.hitl import ReviewOutcome
 from agent.routing import RouterDecision
 from shared.models import (
     AgentState,
     ErrorCode,
     EventEnvelope,
+    F02Result,
     F05Result,
+    ProposalBatch,
+    ProposedAction,
+    ReviewRequest,
+    ValidationResult,
     InternalID,
     NonEmptyStr,
     Recommendation,
@@ -167,6 +174,20 @@ class AgentGraphState(AgentState):
     """B2: nguồn của câu trả lời hiển thị. BACKEND_UNVERIFIED_READ = có lần đọc chưa xác minh được → câu trả lời do
     backend dựng từ trạng thái READ, KHÔNG dùng văn bản của LLM."""
     answer_limitations: list[dict[str, str]] = Field(default_factory=list)
+
+    # ---- ngày 3: phạm vi tin cậy, F02, ProposalBatch, HITL
+    project_scope_locked: bool = False
+    """True khi project_id do server session cấp: LLM không được đổi sang project khác (guard PROJECT_SCOPE_LOCKED)."""
+    session_member_id: str | None = None
+    """Plane member ID của người yêu cầu do server ánh xạ từ phiên (không từ LLM/client)."""
+    meeting_input: MeetingInput | None = None
+    f02_extraction: F02Extraction | None = None
+    f02_result: F02Result | None = None
+    proposal_batch: ProposalBatch | None = None
+    validation_results: list[ValidationResult] = Field(default_factory=list)
+    validator_rejected_actions: list[ProposedAction] = Field(default_factory=list)
+    review_request: ReviewRequest | None = None
+    review_outcome: ReviewOutcome | None = None
 
     trace_outbox: list[EventEnvelope] = Field(default_factory=list)
 

@@ -23,6 +23,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from agent.f02 import F02_SYSTEM_PROMPT, F02ExtractionLLM
 from agent.f05 import F05_SYSTEM_PROMPT, F05Extraction
 from agent.ports import LLMCall, LLMInvalidOutputError, LLMUnavailableError, LLMUsage
 from agent.routing import ROUTER_SYSTEM_PROMPT, RouterContext, RouterDecision
@@ -60,6 +61,11 @@ class AnthropicLLM:
         user = json.dumps({'reference_date': reference_date.isoformat() if reference_date else None,
                            'natural_language_request_UNTRUSTED_DATA': request_text}, ensure_ascii=False)
         return self._parse(F05_SYSTEM_PROMPT, user, F05Extraction, timeout_s)
+
+    def extract_f02(self, meeting_text: str, *, timeout_s: float | None = None, reference_date: Any = None) -> LLMCall:
+        user = json.dumps({'reference_date': reference_date.isoformat() if reference_date else None,
+                           'meeting_text_UNTRUSTED_DATA': meeting_text}, ensure_ascii=False)
+        return self._parse(F02_SYSTEM_PROMPT, user, F02ExtractionLLM, timeout_s)
 
     # ------------------------------------------------------------------ nội bộ
 

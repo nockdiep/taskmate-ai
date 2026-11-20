@@ -4,15 +4,19 @@ START → load_minimal_context → reason_and_route
 reason_and_route ─┬ CALL_READ_TOOL     → execute_read_tool → observe → reason_and_route
                   ├ RUN_F05_EXTRACTION → run_f05 → reason_and_route
                   ├ ASK_CLARIFY        → ask_clarify → wait_user[interrupt] → start_continuation → reason_and_route
+                  ├ RUN_F02_EXTRACTION → run_f02 → reason_and_route                (ngày 3, chỉ khi có biên bản họp)
                   ├ ANSWER_READ_ONLY   → answer_read_only → finish
-                  ├ BUILD_PROPOSAL     → build_proposal → finish (fail closed: F07/F06 chưa nối → BLOCKED)
+                  ├ BUILD_PROPOSAL     → build_proposal ─┬ F07/F06 chưa nối → finish (BLOCKED, fail closed)
+                  │                                      ├ F07 từ chối hết → reason_and_route (≤3 lần/run → BLOCKED)
+                  │                                      └ ProposalBatch → request_review → wait_review[interrupt]
+                  │                                          → apply_review (APPROVED/REJECTED) → finish (COMPLETED)
                   └ STOP / giới hạn    → finish
-Không có cạnh cố định nào giữa F05, các read tool và F03: chỉ reason_and_route có cạnh điều kiện tỏa ra
-các nhánh, và nhánh nào chạy do LLM chọn (guard chỉ phủ quyết).
+Không có cạnh cố định nào giữa F05/F02, các read tool và F03: chỉ reason_and_route có cạnh điều kiện tỏa ra
+các nhánh, và nhánh nào chạy do LLM chọn (guard chỉ phủ quyết). LLM KHÔNG có nhánh nào để duyệt/từ chối:
+quyết định chỉ đến từ ReviewServicePort sau khi người duyệt gửi qua runner.submit_review.
 
-WAIT_USER (SPEC §3, §6.1; docs/04 "state/checkpointer", "interrupt/resume"): interrupt cần checkpointer
-(AgentRunner luôn cấp; SQLite qua agent.checkpoint.open_sqlite_checkpointer).
-Ngoài phạm vi WI-09: F07 ProposalValidatorPort, F06 ReviewHandoffPort / PENDING_REVIEW.
+WAIT_USER / PENDING_REVIEW (SPEC §3, §6, §6.1): interrupt cần checkpointer (AgentRunner luôn cấp).
+Ngày 3: review service là in-memory (MOCK) → chưa có durable resume PENDING_REVIEW sau restart (ngày 4).
 """
 from __future__ import annotations
 
@@ -23,7 +27,21 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from agent import trace
+from agent.f02 import (
+    F02_PROMPT_VERSION,
+    F02Extraction,
+    build_f02_result,
+    extract_meeting,
+    meeting_span,
+)
 from agent.f05 import F05_PROMPT_VERSION, F05Extraction, build_f05_result, extract_chat_request, to_work_item_draft
+from agent.hitl import (
+    REVIEW_INTERRUPT_SCHEMA,
+    ProposalValidatorPort,
+    ReviewResumePayload,
+    ReviewServicePort,
+    review_summary,
+)
 from agent.ids import new_id
 from agent.ports import (
     WAIT_USER_INTERRUPT_SCHEMA,
@@ -43,6 +61,7 @@ from agent.routing import (
     check_decision,
     current_draft_fp,
     effective_project_id,
+    f02_assignment,
     fresh_recommendation,
     latest_f03_call,
     read_complete_for,
@@ -78,6 +97,7 @@ from agent.tools import (
 )
 from shared.errors import default_retryable
 from shared.hashing import compute_payload_hash
+from shared.errors import PolicyRuleId
 from shared.models import (
     BUSINESS_TIMEZONE,
     ActionStatus,
@@ -90,17 +110,20 @@ from shared.models import (
     Intent,
     MessageRef,
     Operation,
+    ProposalBatch,
     ProposedAction,
     Recommendation,
     RecommendAssigneesInput,
+    ReviewDecision,
     SourceFeature,
     StopReason,
     ToolBudget,
     WaitState,
 )
 
-PROMPT_VERSION = f'{ROUTER_PROMPT_VERSION}+{F05_PROMPT_VERSION}'
+PROMPT_VERSION = f'{ROUTER_PROMPT_VERSION}+{F05_PROMPT_VERSION}+{F02_PROMPT_VERSION}'
 F07_NOT_WIRED_MESSAGE = 'F07 Validator/F06 Review chưa được nối: proposal giữ ở DRAFT, không chuyển sang review (fail closed)'
+F07_LIMIT_MESSAGE = 'F07 từ chối đề xuất 3 lần trong run: dừng BLOCKED, không tự sửa tiếp (F07-LIMIT-001, §3.2)'
 _GUARD_FEEDBACK_KEEP = 8
 
 
@@ -112,6 +135,10 @@ class AgentDeps:
     recommender: RecommenderPort | None = None
     limits: AgentLimits = field(default_factory=AgentLimits)
     prompt_version: str = PROMPT_VERSION
+    validator: ProposalValidatorPort | None = None
+    """F07 validate_proposal. None → proposal giữ DRAFT, run BLOCKED (fail closed, hành vi ngày 2)."""
+    review: ReviewServicePort | None = None
+    """F06 Review Service. None → không có PENDING_REVIEW, run BLOCKED (fail closed)."""
 
 
 class _Nodes:
@@ -191,6 +218,9 @@ class _Nodes:
             recommendation_id=state.recommendation.recommendation_id if state.recommendation else None,
             f03_available=state.f03_available,
             unresolved_reads=unresolved_reads(state),
+            input_kind='MEETING' if state.meeting_input is not None else 'CHAT',
+            project_scope_locked=state.project_scope_locked,
+            f02_extraction=_f02_view(state.f02_extraction),
         )
 
     def _remaining_s(self, state: AgentGraphState, timer: NodeTimer) -> float:
@@ -431,6 +461,54 @@ class _Nodes:
             upd['intent'] = Intent.CHAT_TO_WORK
         return self._finish_time(state, upd, timer)
 
+    def run_f02(self, state: AgentGraphState) -> dict[str, Any]:
+        """F02 Meeting-to-Work (§4.2): LLM phân loại + code kiểm tra span/hash. Không tính vào 15 lời gọi tool
+        (giống F05 — quyết định tạm thời của Leader), vẫn tính bước reasoning và thời gian Agent."""
+        timer = NodeTimer(self.d.clock)
+        upd: dict[str, Any] = {'pending_decision': None}
+        events = list(state.trace_outbox)
+        meeting = state.meeting_input
+        assert meeting is not None  # guard bảo đảm
+        if time_exhausted(state, timer):
+            self._stop(upd, StopReason.LIMIT_REACHED, 'agent_time')
+            upd['trace_outbox'] = events
+            return self._finish_time(state, upd, timer)
+        try:
+            extraction, call = extract_meeting(meeting, self.d.llm, new_id=new_id, timeout_s=self._remaining_s(state, timer),
+                                               reference_date=self._now().astimezone(BUSINESS_TIMEZONE).date())
+        except (LLMUnavailableError, LLMInvalidOutputError) as exc:
+            if time_exhausted(state, timer):
+                self._stop(upd, StopReason.LIMIT_REACHED, 'agent_time')
+            elif isinstance(exc, LLMUnavailableError):
+                self._llm_unavailable(state, upd, f'F02 LLM không khả dụng: {type(exc).__name__}')
+            else:
+                self._invalid_output(state, upd, str(exc))
+            upd['trace_outbox'] = events
+            return self._finish_time(state, upd, timer)
+        events.append(self._usage_event(state, call, 'f02_extract'))
+        if self._model_mismatch(call):
+            self._llm_unavailable(state, upd, 'model trả lời khác model đã cấu hình; không đổi model giữa run (§0.1)')
+            upd['trace_outbox'] = events
+            return self._finish_time(state, upd, timer)
+        accepted = not time_exhausted(state, timer)
+        cands = extraction.candidates()
+        events.append(trace.step(state, self._now(), step_index=state.reasoning_steps, selected='f02_extract',
+                                 decision_kind='RUN_F02_EXTRACTION',
+                                 decision_summary=f'F02: {len(extraction.items)} mục, {len(cands)} ứng viên đã chốt, '
+                                                  f'{len(extraction.limitations)} hạn chế',
+                                 accepted=accepted, guard_reason=None if accepted else 'AGENT_TIME_EXHAUSTED_AFTER_LLM',
+                                 duration_ms=timer.elapsed_ms()))
+        if not accepted:
+            self._stop(upd, StopReason.LIMIT_REACHED, 'agent_time')
+            upd['trace_outbox'] = events
+            return self._finish_time(state, upd, timer)
+        upd.update({'f02_extraction': extraction, 'invalid_llm_outputs': 0, 'trace_outbox': events,
+                    'f02_result': build_f02_result(extraction, project_id=state.project_id, now=self._now())
+                    if state.project_id else None})
+        if state.intent is None:
+            upd['intent'] = Intent.MEETING_TO_WORK
+        return self._finish_time(state, upd, timer)
+
     def ask_clarify(self, state: AgentGraphState) -> dict[str, Any]:
         """ASK_CLARIFY → WAIT_USER (§3). Run hiện tại kết thúc ở trạng thái chờ (D16: run.finished mang wait_state);
         graph dừng ở node wait_user (interrupt) và tiếp tục cùng thread khi có câu trả lời."""
@@ -531,20 +609,42 @@ class _Nodes:
         return self._finish_time(state, upd, timer)
 
     def build_proposal(self, state: AgentGraphState) -> dict[str, Any]:
-        """Dựng ProposedAction (DRAFT) theo shared contract rồi fail closed vì F07/F06 chưa nối.
-
-        Không đặt VALIDATED/PENDING_REVIEW; không tạo ValidationResult; không tăng validator_reject_count.
+        """Dựng ProposedAction (DRAFT) theo shared contract cho F05 hoặc F02, rồi:
+        - F07/F06 chưa nối (deps.validator / deps.review None) → giữ DRAFT, BLOCKED (fail closed, hành vi ngày 2);
+        - đã nối → F07 validate TỪNG action (§4.5) → action đạt = VALIDATED, gom ProposalBatch → request_review.
+          Không action nào đạt → phản hồi cho LLM (đếm validator_reject_count, 3 lần/run → BLOCKED, F07-LIMIT-001).
         """
         timer = NodeTimer(self.d.clock)
         d = state.pending_decision
         assert d is not None and d.kind == 'BUILD_PROPOSAL' and d.proposal is not None
-        spec = d.proposal
-        ex: F05Extraction = state.f05_extraction  # guard đã bảo đảm tồn tại
         project_id = effective_project_id(d, state)
         assert project_id is not None
-        action_id = state.planned_action_id or new_id()
         now = self._now()
+        if (d.intent or state.intent) == Intent.MEETING_TO_WORK:
+            actions, upd = self._f02_actions(state, d, project_id, now)
+            source_feature, source_ref = SourceFeature.F02, state.meeting_input.source_ref
+        else:
+            actions, upd = self._f05_action(state, d, project_id, now)
+            source_feature, source_ref = SourceFeature.F05, None
+        upd['project_id'] = project_id
+        upd['pending_decision'] = None
+        if self.d.validator is None or self.d.review is None:
+            upd['draft_actions'] = [*state.draft_actions, *actions]
+            self._stop(upd, StopReason.BLOCKED, error=ContractError(
+                code=ErrorCode.UPSTREAM_ERROR, safe_message=F07_NOT_WIRED_MESSAGE, retryable=False,
+                details={'action_ids': [a.action_id for a in actions], 'reason': 'validator_not_wired'}), state=state)
+            return self._finish_time(state, upd, timer)
+        self._validate_and_batch(state, upd, actions, project_id=project_id, source_feature=source_feature,
+                                 source_ref=source_ref, now=now)
+        return self._finish_time(state, upd, timer)
 
+    def _f05_action(self, state: AgentGraphState, d, project_id: str, now) -> tuple[list[ProposedAction], dict[str, Any]]:
+        spec = d.proposal
+        ex: F05Extraction = state.f05_extraction  # guard đã bảo đảm tồn tại
+        action_id = state.planned_action_id or new_id()
+        if any(r.action_id == action_id for r in state.validator_rejected_actions):
+            # F07 đã từ chối action_id này: đề xuất lại dùng ID mới để (action_id, revision) không mang 2 payload khác nhau.
+            action_id = new_id()
         payload = CreateWorkItemPayload(
             title=ex.title, description=ex.description, acceptance_criteria=ex.acceptance_criteria,
             priority=ex.priority, due_date=ex.due_date,
@@ -560,30 +660,208 @@ class _Nodes:
         read_complete = read_complete_for(state, 'search_work_items', project_id, require_visible=True, current_draft=True)
         uses_rec = spec.assignment_resolution in (AssignmentResolution.RECOMMENDED, AssignmentResolution.EXPLICIT_COMPARED)
         rec = fresh_recommendation(state, project_id)
-        action = ProposedAction(
-            action_id=action_id, project_id=project_id, source_feature=SourceFeature.F05,
-            operation=Operation.CREATE_WORK_ITEM, payload=payload, evidence_refs=[], read_complete=read_complete,
-            duplicate_candidates=duplicates, assignment_resolution=spec.assignment_resolution,
-            recommendation_id=rec.recommendation_id if (uses_rec and rec) else None,
-            based_on_snapshot_at=latest_observation_time(state), revision=1,
-            payload_hash=compute_payload_hash(action_id=action_id, project_id=project_id,
-                                              operation=Operation.CREATE_WORK_ITEM, revision=1, payload=payload),
-            status=ActionStatus.DRAFT, created_at=now,
-        )
+        action = _new_action(action_id=action_id, project_id=project_id, source_feature=SourceFeature.F05, payload=payload,
+                             evidence_refs=[], read_complete=read_complete, duplicates=duplicates,
+                             assignment_resolution=spec.assignment_resolution,
+                             recommendation_id=rec.recommendation_id if (uses_rec and rec) else None,
+                             snapshot_at=latest_observation_time(state), now=now)
         f05_result = build_f05_result(project_id=project_id, request_text=state.user_request, extraction=ex,
                                       duplicate_candidates=duplicates, read_complete=read_complete,
                                       proposed_action_id=action_id)
-        upd: dict[str, Any] = {
-            'draft_actions': [*state.draft_actions, action],
-            'f05_result': f05_result,
-            'planned_action_id': action_id,
-            'project_id': project_id,
-            'f03_outcome': _f03_outcome(state, project_id, spec),
+        return [action], {'f05_result': f05_result, 'planned_action_id': action_id,
+                          'f03_outcome': _f03_outcome(state, project_id, spec)}
+
+    def _f02_actions(self, state: AgentGraphState, d, project_id: str, now) -> tuple[list[ProposedAction], dict[str, Any]]:
+        """§4.2/§4.5: mỗi ACTION/DECISION đã chốt (trừ mục LLM bỏ vì trùng đã kiểm chứng) → một CREATE riêng, có
+        MEETING_SPAN (span + source_hash) làm evidence; assignee chỉ khi tên trong biên bản resolve duy nhất."""
+        spec = d.proposal
+        ex: F02Extraction = state.f02_extraction  # guard đã bảo đảm
+        excluded = set(spec.f02_exclude_extract_ids)
+        read_complete = read_complete_for(state, 'search_work_items', project_id, require_visible=True, current_draft=True)
+        snapshot_at = latest_observation_time(state)
+        limitations: list[str] = []
+        actions: list[ProposedAction] = []
+        for item in ex.candidates():
+            if item.extract_id in excluded:
+                limitations.append(f'{item.extract_id}: đã có Work Item trùng → không đề xuất tạo mới')
+                continue
+            assignee, resolution = f02_assignment(state, project_id, item.assignee_text)
+            if resolution in (AssignmentResolution.EXPLICIT_AMBIGUOUS, AssignmentResolution.EXPLICIT_NOT_FOUND):
+                limitations.append(f'{item.extract_id}: người được nêu chưa xác định duy nhất/không thuộc project → '
+                                   'để trống, người duyệt chọn (không đoán danh tính)')
+            elif resolution == AssignmentResolution.UNASSIGNED:
+                limitations.append(f'{item.extract_id}: chưa có assignee; F03 theo từng action F02 chưa nối (ngày 4)')
+            duplicates = []
+            for claim in (c for c in spec.f02_duplicates if c.extract_id == item.extract_id):
+                rec = state.observed_records[record_key('WORK_ITEM', claim.work_item_id)]
+                duplicates.append(DuplicateCandidate(work_item_id=claim.work_item_id, title=rec.name or claim.work_item_id,
+                                                     match_basis=claim.match_basis, observed_at=rec.observed_at))
+            payload = CreateWorkItemPayload(title=item.title, description=item.quote, due_date=item.due_date,
+                                            assignee_ids=[assignee] if assignee else None)
+            actions.append(_new_action(
+                action_id=new_id(), project_id=project_id, source_feature=SourceFeature.F02, payload=payload,
+                evidence_refs=[meeting_span(item, ex, project_id=project_id, now=now)], read_complete=read_complete,
+                duplicates=duplicates, assignment_resolution=resolution, recommendation_id=None,
+                snapshot_at=snapshot_at, now=now))
+        result = build_f02_result(ex, project_id=project_id, now=now, limitations=limitations)
+        return actions, {'f02_result': result}
+
+    def _validate_and_batch(self, state: AgentGraphState, upd: dict[str, Any], actions: list[ProposedAction], *,
+                            project_id: str, source_feature: SourceFeature, source_ref: str | None, now) -> None:
+        events = list(state.trace_outbox)
+        budget = state.tool_budget.model_copy(deep=True)
+        results, passed, failed = [], [], []
+        limit_hit = False
+        for a in actions:
+            try:
+                vr = self.d.validator.validate_proposal(a, session_user_id=state.session_user_id,
+                                                        session_member_id=state.session_member_id,
+                                                        project_id=project_id, now=now)
+            except Exception as exc:  # noqa: BLE001 — F07 lỗi → fail closed, không bao giờ coi là passed
+                upd['draft_actions'] = [*state.draft_actions, *actions]
+                upd['trace_outbox'] = events
+                self._stop(upd, StopReason.BLOCKED, error=ContractError(
+                    code=ErrorCode.UPSTREAM_ERROR, safe_message=f'F07 lỗi khi kiểm tra ({type(exc).__name__}); fail closed',
+                    retryable=False, details={'action_id': a.action_id}), state=state)
+                return
+            ok = vr.passed and vr.action_id == a.action_id and vr.revision == a.revision
+            results.append(vr)
+            events.append(trace.f07_validation(state, self._now(), vr, accepted=ok))
+            if ok:
+                passed.append(_with_status(a, ActionStatus.VALIDATED))
+            else:
+                failed.append(a)
+                limit_hit = budget.record_validator_reject(state.run_id) or limit_hit
+        upd.update({'tool_budget': budget, 'trace_outbox': events,
+                    'validation_results': [*state.validation_results, *results],
+                    'validator_rejected_actions': [*state.validator_rejected_actions, *failed]})
+        if limit_hit:
+            upd['draft_actions'] = [*state.draft_actions, *passed]
+            self._stop(upd, StopReason.BLOCKED, error=ContractError(
+                code=ErrorCode.VALIDATION_FAILED, safe_message=F07_LIMIT_MESSAGE, retryable=False,
+                policy_rule_id=PolicyRuleId.LIMIT_001.value,
+                details={'validator_reject_count': budget.validator_reject_count}), state=state)
+            return
+        if not passed:
+            rules = sorted({r for vr in results for r in vr.policy_rule_ids})
+            upd['guard_feedback'] = self._feedback(state, f'F07_REJECTED: Validator từ chối mọi action ({", ".join(rules)}); '
+                                                          'xem lại dữ liệu đọc (read_complete, ID) hoặc dừng')
+            return
+        batch = ProposalBatch(batch_id=new_id(), project_id=project_id, source_feature=source_feature,
+                              source_ref=source_ref, action_ids=[a.action_id for a in passed], created_at=now)
+        passed = [_with(a, batch_id=batch.batch_id) for a in passed]
+        upd['proposal_batch'] = batch
+        upd['draft_actions'] = [*state.draft_actions, *passed]
+        if source_feature == SourceFeature.F02 and upd.get('f02_result') is not None:
+            upd['f02_result'] = upd['f02_result'].model_copy(update={'batch_id': batch.batch_id})
+
+    def request_review(self, state: AgentGraphState) -> dict[str, Any]:
+        """VALIDATED → PENDING_REVIEW (§6, §6.1): mở ReviewRequest ở F06 service (idempotent theo thread+batch) rồi
+        run hiện tại kết thúc ở trạng thái CHỜ (wait_state=PENDING_REVIEW, D16); graph dừng ở wait_review (interrupt)."""
+        timer = NodeTimer(self.d.clock)
+        batch = state.proposal_batch
+        assert batch is not None and self.d.review is not None
+        in_batch = [a for a in state.draft_actions if a.action_id in batch.action_ids]
+        upd: dict[str, Any] = {'pending_decision': None}
+        req = None
+        detail = 'review_request_mismatch'
+        try:
+            req = self.d.review.open_review(thread_id=state.thread_id, batch=batch, actions=in_batch,
+                                            requester_member_id=state.session_member_id,
+                                            summary=review_summary(in_batch), now=self._now())
+            consistent = (req.status == 'PENDING' and req.thread_id == state.thread_id and req.batch_id == batch.batch_id
+                          and req.action_ids == batch.action_ids
+                          and req.payload_hashes == {a.action_id: a.payload_hash for a in in_batch})
+        except Exception as exc:  # noqa: BLE001
+            consistent, detail = False, type(exc).__name__
+        if not consistent:
+            self._stop(upd, StopReason.BLOCKED, error=ContractError(
+                code=ErrorCode.UPSTREAM_ERROR, safe_message=f'F06 không mở được review hợp lệ ({detail}); fail closed',
+                retryable=False, details={'batch_id': batch.batch_id}), state=state)
+            return self._finish_time(state, upd, timer)
+        ids = set(batch.action_ids)
+        upd.update({
+            'draft_actions': [_with_status(a, ActionStatus.PENDING_REVIEW) if a.action_id in ids else a
+                              for a in state.draft_actions],
+            'review_request': req, 'review_request_id': req.review_request_id,
+            'wait_state': WaitState.PENDING_REVIEW, 'pending_stop': None,
+            'active_elapsed_ms': state.active_elapsed_ms + timer.elapsed_ms(),
+        })
+        tmp = state.model_copy(update=upd)
+        ev = trace.run_finished(tmp, self._now(), stop_reason=None, wait_state=WaitState.PENDING_REVIEW, limit_kind=None,
+                                action_ids=list(batch.action_ids),
+                                f03_outcome=state.f03_outcome.status if state.f03_outcome else None)
+        upd['trace_outbox'] = [*state.trace_outbox, ev]
+        return apply_update(state, upd)
+
+    def wait_review(self, state: AgentGraphState) -> dict[str, Any]:
+        """Node CHỈ chứa interrupt + đọc kết quả từ F06 service (không side effect). Quyết định KHÔNG lấy từ payload
+        resume: payload chỉ báo review_request_id; kết quả lấy từ ReviewServicePort (server) — LLM/client không chèn được."""
+        req = state.review_request
+        assert req is not None and self.d.review is not None
+        raw = interrupt({
+            'kind': 'PENDING_REVIEW', 'schema': REVIEW_INTERRUPT_SCHEMA, 'thread_id': state.thread_id,
+            'run_id': state.run_id, 'review_request_id': req.review_request_id, 'batch_id': req.batch_id,
+            'action_ids': list(req.action_ids), 'payload_hashes': dict(req.payload_hashes),
+            'review_summary': req.review_summary,
+        })
+        resume = ReviewResumePayload.model_validate(raw)
+        if resume.review_request_id != state.review_request_id:
+            raise ValueError('resume không thuộc review đang chờ')  # runner đã kiểm; phòng thủ lớp 2
+        outcome = self.d.review.get_outcome(req.review_request_id)
+        if outcome is None or outcome.review_request_id != req.review_request_id:
+            raise ValueError('review chưa có kết quả cuối')  # runner chỉ resume khi service báo hoàn tất
+        return apply_update(state, {'review_outcome': outcome})
+
+    def apply_review(self, state: AgentGraphState) -> dict[str, Any]:
+        """Continuation sau review (§6, §10.2 "resume tạo continuation cùng thread/action"): áp quyết định ĐÃ được
+        service xác thực vào từng action, kiểm lại revision/hash (fail closed → INVALIDATED). APPROVED ≠ EXECUTED:
+        không gọi F07 revalidate/F08 ở ngày 3. Run kết thúc COMPLETED."""
+        outcome = state.review_outcome
+        assert outcome is not None
+        new_run = new_id()
+        base: dict[str, Any] = {
+            'run_id': new_run, 'parent_run_id': state.run_id, 'tool_budget': ToolBudget.for_run(new_run),
+            'active_elapsed_ms': 0, 'reasoning_steps': 0, 'non_progress_streak': 0, 'invalid_llm_outputs': 0,
+            'physical_attempts': 0, 'limit_kind': None, 'stop_reason': None, 'guard_feedback': [],
+            'wait_state': WaitState.NONE, 'pending_decision': None,
         }
-        self._stop(upd, StopReason.BLOCKED, error=ContractError(
-            code=ErrorCode.UPSTREAM_ERROR, safe_message=F07_NOT_WIRED_MESSAGE, retryable=False,
-            details={'action_id': action_id, 'reason': 'validator_not_wired'}), state=state)
-        return self._finish_time(state, upd, timer)
+        tmp = state.model_copy(update=base)
+        now = self._now()
+        events = [*state.trace_outbox, trace.run_started(tmp, now, model_version=self.d.llm.model_version,
+                                                         prompt_version=self.d.prompt_version,
+                                                         continuation_of=state.run_id, trigger='REVIEW_DECISION')]
+        by_id = {i.action_id: i for i in outcome.items}
+        errors = list(state.errors)
+        actions: list[ProposedAction] = []
+        for a in state.draft_actions:
+            if a.status != ActionStatus.PENDING_REVIEW:
+                actions.append(a)
+                continue
+            it = by_id.get(a.action_id)
+            if it is None or it.decision is None:
+                status = ActionStatus.EXPIRED if outcome.status == 'EXPIRED' else ActionStatus.INVALIDATED
+            elif it.revision != a.revision or it.reviewed_payload_hash != a.payload_hash or not a.hash_is_valid():
+                status = ActionStatus.INVALIDATED
+                errors.append(ContractError(code=ErrorCode.APPROVAL_INVALID, safe_message='quyết định không khớp revision/hash',
+                                            policy_rule_id=PolicyRuleId.APPROVAL_001.value, retryable=False,
+                                            details={'action_id': a.action_id}))
+            elif it.decision == ReviewDecision.APPROVE:
+                status = ActionStatus.APPROVED
+            elif it.decision == ReviewDecision.REJECT:
+                status = ActionStatus.REJECTED
+            else:
+                status = ActionStatus.INVALIDATED  # EDIT chưa hỗ trợ ngày 3
+            actions.append(_with_status(a, status))
+            events.append(trace.f06_review(tmp, now, review_request_id=outcome.review_request_id, batch_id=a.batch_id,
+                                           action_id=a.action_id, decision=it.decision.value if it and it.decision else None,
+                                           payload_hash=a.payload_hash, reviewer_ref=it.reviewer_ref if it else None,
+                                           result_status=status.value))
+        req = state.review_request
+        upd = {**base, 'draft_actions': actions, 'errors': errors, 'trace_outbox': events,
+               'pending_stop': StopReason.COMPLETED,
+               'review_request': req.model_copy(update={'status': outcome.status}) if req else None}
+        return apply_update(state, upd)
 
     def finish(self, state: AgentGraphState) -> dict[str, Any]:
         timer = NodeTimer(self.d.clock)
@@ -610,11 +888,26 @@ class _Nodes:
         return {
             'CALL_READ_TOOL': 'execute_read_tool',
             'RUN_F05_EXTRACTION': 'run_f05',
+            'RUN_F02_EXTRACTION': 'run_f02',
             'ASK_CLARIFY': 'ask_clarify',
             'ANSWER_READ_ONLY': 'answer_read_only',
             'BUILD_PROPOSAL': 'build_proposal',
             'STOP_READ_FAILED': 'finish',
         }[d.kind]
+
+    @staticmethod
+    def after_build(state: AgentGraphState) -> str:
+        """Không có cạnh nào từ build_proposal tới kết thúc 'thành công' mà bỏ qua review: hoặc BLOCKED (finish),
+        hoặc có ProposalBatch đã qua F07 → request_review, hoặc F07 từ chối hết → LLM chọn lại."""
+        if state.pending_stop is not None:
+            return 'finish'
+        if state.proposal_batch is not None and state.review_request is None:
+            return 'request_review'
+        return 'reason_and_route'
+
+    @staticmethod
+    def after_request_review(state: AgentGraphState) -> str:
+        return 'finish' if state.pending_stop is not None else 'wait_review'
 
     @staticmethod
     def after_execute(state: AgentGraphState) -> str:
@@ -688,7 +981,45 @@ def _f05_summary(ex: F05Extraction) -> str:
     return f'F05 trích xuất: có {present}; thiếu {ex.missing_fields}; bỏ {ex.dropped_fields}'
 
 
-ROUTER_BRANCHES = ('execute_read_tool', 'run_f05', 'ask_clarify', 'answer_read_only', 'build_proposal', 'finish', 'reason_and_route')
+def _new_action(*, action_id: str, project_id: str, source_feature: SourceFeature, payload: CreateWorkItemPayload,
+                evidence_refs, read_complete: bool, duplicates, assignment_resolution, recommendation_id, snapshot_at,
+                now) -> ProposedAction:
+    """ProposedAction revision 1, payload_hash tính bằng shared.hashing (D03), trạng thái DRAFT (§6.1)."""
+    return ProposedAction(
+        action_id=action_id, project_id=project_id, source_feature=source_feature,
+        operation=Operation.CREATE_WORK_ITEM, payload=payload, evidence_refs=evidence_refs, read_complete=read_complete,
+        duplicate_candidates=duplicates, assignment_resolution=assignment_resolution, recommendation_id=recommendation_id,
+        based_on_snapshot_at=snapshot_at, revision=1,
+        payload_hash=compute_payload_hash(action_id=action_id, project_id=project_id,
+                                          operation=Operation.CREATE_WORK_ITEM, revision=1, payload=payload),
+        status=ActionStatus.DRAFT, created_at=now,
+    )
+
+
+def _with(action: ProposedAction, **changes: Any) -> ProposedAction:
+    """Bản sao ĐƯỢC VALIDATE lại (không dùng model_copy để không bỏ qua validator). Đổi status/batch_id không đổi hash."""
+    data = action.model_dump()
+    data.update(changes)
+    return ProposedAction.model_validate(data)
+
+
+def _with_status(action: ProposedAction, status: ActionStatus) -> ProposedAction:
+    return _with(action, status=status)
+
+
+def _f02_view(ex: F02Extraction | None) -> dict[str, Any] | None:
+    if ex is None:
+        return None
+    return {'source_ref': ex.source_ref,
+            'items': [{'extract_id': i.extract_id, 'category': i.category, 'title': i.title,
+                       'is_finalized': i.is_finalized, 'is_action_candidate': i.is_action_candidate,
+                       'assignee_text': i.assignee_text, 'due_date': i.due_date.isoformat() if i.due_date else None}
+                      for i in ex.items],
+            'limitations': list(ex.limitations)}
+
+
+ROUTER_BRANCHES = ('execute_read_tool', 'run_f05', 'run_f02', 'ask_clarify', 'answer_read_only', 'build_proposal', 'finish',
+                   'reason_and_route')
 
 
 def build_graph(deps: AgentDeps, *, checkpointer: Any | None = None):
@@ -699,11 +1030,15 @@ def build_graph(deps: AgentDeps, *, checkpointer: Any | None = None):
     g.add_node('execute_read_tool', n.execute_read_tool)
     g.add_node('observe', n.observe)
     g.add_node('run_f05', n.run_f05)
+    g.add_node('run_f02', n.run_f02)
     g.add_node('ask_clarify', n.ask_clarify)
     g.add_node('wait_user', n.wait_user)
     g.add_node('start_continuation', n.start_continuation)
     g.add_node('answer_read_only', n.answer_read_only)
     g.add_node('build_proposal', n.build_proposal)
+    g.add_node('request_review', n.request_review)
+    g.add_node('wait_review', n.wait_review)
+    g.add_node('apply_review', n.apply_review)
     g.add_node('finish', n.finish)
 
     g.add_edge(START, 'load_minimal_context')
@@ -713,10 +1048,15 @@ def build_graph(deps: AgentDeps, *, checkpointer: Any | None = None):
                             {'observe': 'observe', 'reason_and_route': 'reason_and_route', 'finish': 'finish'})
     g.add_conditional_edges('observe', n.after_loop_node, {'reason_and_route': 'reason_and_route', 'finish': 'finish'})
     g.add_conditional_edges('run_f05', n.after_loop_node, {'reason_and_route': 'reason_and_route', 'finish': 'finish'})
+    g.add_conditional_edges('run_f02', n.after_loop_node, {'reason_and_route': 'reason_and_route', 'finish': 'finish'})
     g.add_conditional_edges('ask_clarify', n.after_ask, {'wait_user': 'wait_user', 'finish': 'finish'})
     g.add_edge('wait_user', 'start_continuation')
     g.add_edge('start_continuation', 'reason_and_route')
     g.add_edge('answer_read_only', 'finish')
-    g.add_edge('build_proposal', 'finish')
+    g.add_conditional_edges('build_proposal', n.after_build,
+                            {'request_review': 'request_review', 'reason_and_route': 'reason_and_route', 'finish': 'finish'})
+    g.add_conditional_edges('request_review', n.after_request_review, {'wait_review': 'wait_review', 'finish': 'finish'})
+    g.add_edge('wait_review', 'apply_review')
+    g.add_edge('apply_review', 'finish')
     g.add_edge('finish', END)
     return g.compile(checkpointer=checkpointer)

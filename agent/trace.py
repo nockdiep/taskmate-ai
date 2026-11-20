@@ -18,6 +18,7 @@ from agent.tools import READ_TOOL_NAMES
 from shared.models import EventEnvelope, EventType, StopReason, WaitState
 
 if TYPE_CHECKING:
+    from shared.models import ValidationResult
     from agent.routing import RouterDecision
     from agent.state import AgentGraphState
     from agent.tools import DispatchOutcome
@@ -61,6 +62,9 @@ def sensitive_terms(state: 'AgentGraphState') -> tuple[list[str], list[str]]:
     ex = state.f05_extraction
     if ex is not None and ex.assignee_text:
         known.add(ex.assignee_text)
+    f02 = getattr(state, 'f02_extraction', None)
+    if f02 is not None:
+        known.update(t for i in f02.items for t in (i.assignee_text, i.decision_owner_text) if t)
     maybe: set[str] = set()
     for text in [state.user_request, *(t.text for t in state.user_turns)]:
         maybe |= _proper_noun_candidates(text)
@@ -146,8 +150,9 @@ def step(state: 'AgentGraphState', now: datetime, *, step_index: int, selected: 
 
 
 NOT_ALLOWED_TOOL = '[NOT_ALLOWED]'
-_SAFE_SELECTED = frozenset({'RUN_F05_EXTRACTION', 'ASK_CLARIFY', 'ANSWER_READ_ONLY', 'BUILD_PROPOSAL', 'STOP_READ_FAILED',
-                            'CALL_READ_TOOL', 'f05_extract', 'llm.route'})
+_SAFE_SELECTED = frozenset({'RUN_F05_EXTRACTION', 'RUN_F02_EXTRACTION', 'ASK_CLARIFY', 'ANSWER_READ_ONLY',
+                            'BUILD_PROPOSAL', 'STOP_READ_FAILED', 'CALL_READ_TOOL', 'f05_extract', 'f02_extract',
+                            'llm.route'})
 
 
 def safe_selected(name: str | None) -> str:
@@ -204,6 +209,33 @@ def llm_usage(state: 'AgentGraphState', now: datetime, *, purpose: str, model: s
         'output_tokens': output_tokens,
         'latency_ms': latency_ms,
     })
+
+
+def f07_validation(state: 'AgentGraphState', now: datetime, result: 'ValidationResult', *, accepted: bool) -> EventEnvelope:
+    """§10.2 f07.validation: kết quả F07 mà Agent nhận cho từng action (accepted_by_agent=False khi kết quả không
+    khớp action_id/revision → fail closed)."""
+    return _event(state, EventType.F07_VALIDATION, now, {
+        'action_id': result.action_id,
+        'revision': result.revision,
+        'passed': result.passed,
+        'accepted_by_agent': accepted,
+        'policy_rule_ids': list(result.policy_rule_ids),
+        'safe_error_code': result.errors[0].code.value if result.errors else None,
+    }, action_id=result.action_id)
+
+
+def f06_review(state: 'AgentGraphState', now: datetime, *, review_request_id: str, batch_id: str | None, action_id: str,
+               decision: str | None, payload_hash: str, reviewer_ref: str | None, result_status: str) -> EventEnvelope:
+    """§10.2 f06.review: reviewer đã pseudonymize (D24); không ghi danh tính thô."""
+    return _event(state, EventType.F06_REVIEW, now, {
+        'review_request_id': review_request_id,
+        'batch_id': batch_id,
+        'action_id': action_id,
+        'reviewer_id': reviewer_ref,
+        'decision': decision,
+        'payload_hash': payload_hash,
+        'result_status': result_status,
+    }, action_id=action_id)
 
 
 def run_finished(state: 'AgentGraphState', now: datetime, *, stop_reason: StopReason | None, wait_state: WaitState,

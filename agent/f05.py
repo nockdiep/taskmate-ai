@@ -174,7 +174,8 @@ def _resolve_expr(expr: tuple[int, int, int | None], reference_date: date | None
 
 
 def _date_supported_by_quote(value: date, quote: str, reference_date: date | None) -> bool:
-    q = _norm(quote)
+    # Dấu kết câu ngay sau ngày ("hạn 30/11/2026.") không được làm _NUMERIC bỏ sót ngày (lookahead cấm '.').
+    q = _norm(quote).rstrip(' .!?;,…"\'”)')
     if not any(_has(q, c) for c in _DEADLINE_CUES) or any(_has(q, h) for h in _HEDGES):
         return False
     exprs = _date_expressions(q)

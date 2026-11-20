@@ -12,6 +12,8 @@ Quy ước bắt buộc với adapter:
 - Adapter không ném exception cho lỗi đọc thông thường; trả complete=False / UNKNOWN.
 - Danh sách có ≥2 bản ghi cùng ID nhưng khác dữ kiện (project/status/eligible) → F07 coi là mâu thuẫn và
   trả READ-001; get_work_item trả FOUND thì item.work_item_id PHẢI bằng ID đã hỏi.
+- get_work_item: ≥2 bản ghi cùng work_item_id mà khác BẤT KỲ field nào của WorkItemSummary (so bằng
+  compute_work_item_fingerprint, không phụ thuộc thứ tự) → UNKNOWN; chỉ FOUND khi các bản trùng giống hệt.
 
 InMemoryPlaneSnapshot là bản cài đặt dùng cho mock/test và cho adapter nào đã đọc sẵn toàn bộ dữ liệu.
 """
@@ -22,6 +24,7 @@ from datetime import datetime, timezone
 from typing import Literal, Protocol, runtime_checkable
 
 from shared.models import MemberSummary, PaginatedResult, PlaneRef, WorkItemSummary
+from validator.fingerprint import compute_work_item_fingerprint
 
 RefKind = Literal['CYCLE', 'LABEL', 'STATE']
 
@@ -90,8 +93,10 @@ class InMemoryPlaneSnapshot:
     def get_work_item(self, work_item_id: str) -> WorkItemLookup:
         hits = [wi for wi in self._work_items.items if wi.work_item_id == work_item_id]
         if hits:
-            # Nhiều bản ghi cùng ID nhưng khác project → dữ liệu mâu thuẫn, không chọn theo thứ tự.
-            if len({wi.project_id for wi in hits}) > 1:
+            # Nhiều bản ghi cùng ID nhưng khác dữ kiện (project, title, priority, assignee, cycle, updated_at, …)
+            # → mâu thuẫn, không chọn theo thứ tự (Codex PR #5 P2). So bằng fingerprint toàn schema WorkItemSummary
+            # (id list đã sắp xếp → không phụ thuộc thứ tự) = đúng dữ kiện F07 dùng cho STALE/RBAC/scope.
+            if len({compute_work_item_fingerprint(wi) for wi in hits}) > 1:
                 return WorkItemLookup('UNKNOWN')
             return WorkItemLookup('FOUND', hits[0])
         return WorkItemLookup('NOT_FOUND' if self._work_items.complete else 'UNKNOWN')

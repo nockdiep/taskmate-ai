@@ -15,6 +15,8 @@ from shared.models import (
     AttachCyclePayload,
     CreateWorkItemPayload,
     PermissionSnapshot,
+    REVIEW_TTL,
+    ReviewRequest,
     UpdateWorkItemPayload,
     ValidationResult,
 )
@@ -83,9 +85,18 @@ def attach_cycle():
     return approved(AttachCyclePayload(work_item_id='wi-18', cycle_id='c-s12'), target='wi-18')
 
 
+def current_review(a, required):
+    """ReviewRequest backend đang lưu cho action (trusted state): hash hiện tại = a.payload_hash."""
+    return ReviewRequest(review_request_id='rr-1', thread_id='thr-1', action_ids=[a.action_id],
+                         payload_hashes={a.action_id: a.payload_hash}, required_roles_by_action={a.action_id: required},
+                         review_summary='1 đề xuất', status='PENDING', issued_at=REVIEW_EXP - REVIEW_TTL,
+                         expires_at=REVIEW_EXP)
+
+
 def run(a, ap, *, ctx=HA, required=M, requester='m-ha', snapshot=None, review_expires_at=REVIEW_EXP, now=NOW):
     return revalidate_approved_action(a, ap, ctx, snapshot or snap(), now=now, required_role=required,
-                                      review_expires_at=review_expires_at, requester_member_id=requester)
+                                      review_expires_at=review_expires_at, requester_member_id=requester,
+                                      current_review=current_review(a, required))
 
 
 def member_case(a_fn, **approve_over):

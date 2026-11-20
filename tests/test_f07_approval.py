@@ -109,7 +109,10 @@ def test_same_submission_is_already_processed():
     # gửi lại: submitted_at khác không ảnh hưởng fingerprint
     r2, a2, res2, out2 = run(body(item(acts['act-1']), submitted_at=NOW.isoformat()), HA, review, out1, store)
     assert r1.status == 'ACCEPTED' and r2.status == 'ALREADY_PROCESSED'
-    assert [a.approval_id for a in a2] == [a.approval_id for a in a1] and res2 == res1
+    assert r2.submission_id == r1.submission_id and r2.action_results == r1.action_results
+    # replay = kết quả lịch sử: không trả approval/resume để persist lại, actions giữ bản caller truyền (PR #5 P1)
+    assert a2 == [] and res2 is None and out2 == out1
+    assert [a.approval_id for a in store.get('sub-1').approvals] == [a.approval_id for a in a1]
     assert out2['act-1'].status == ActionStatus.APPROVED
 
 

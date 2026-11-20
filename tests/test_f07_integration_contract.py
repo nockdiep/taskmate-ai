@@ -72,7 +72,8 @@ def f08_gate(action, approval, approver, snapshot, review, executor, *, now=LATE
     rv = revalidate_approved_action(action, approval, approver, snapshot, now=now,
                                     required_role=review.required_roles_by_action[action.action_id],
                                     review_expires_at=review.expires_at,
-                                    requester_member_id=REQUESTERS[action.action_id])
+                                    requester_member_id=REQUESTERS[action.action_id],
+                                    review_request_id=review.review_request_id, current_review=review)
     if not rv.passed:
         return rv, None
     return rv, executor(action, approval)
@@ -268,7 +269,8 @@ def test_real_executor_after_revalidate(flow, tmp_path, mode):  # pragma: no cov
         read_adapter=adapter.read_adapter,
         revalidate_fn=lambda a, p: revalidate_approved_action(
             a, p, OWNER_CTX, plane(), now=LATER, required_role=review.required_roles_by_action[a.action_id],
-            review_expires_at=review.expires_at, requester_member_id=REQUESTERS[a.action_id]),
+            review_expires_at=review.expires_at, requester_member_id=REQUESTERS[a.action_id],
+            review_request_id=review.review_request_id, current_review=review),
         fingerprint_fn=compute_work_item_fingerprint)
     assert outcome.action_id == action.action_id and outcome.revision == action.revision
     if mode == 'success':

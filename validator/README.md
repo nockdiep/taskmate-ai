@@ -66,7 +66,9 @@ request_fingerprint(body: ReviewDecisionInput) -> str
 # validator.revalidate
 revalidate_approved_action(action: ProposedAction, approval: Approval, actor_ctx, snapshot, *, now: datetime,
                            required_role: ApproverRole, review_expires_at: datetime,
-                           requester_member_id: str | None = None, trace_ctx=None, store=None) -> ValidationResult
+                           requester_member_id: str | None = None, review_request_id: str | None = None,
+                           current_review: ReviewRequest | None = None,   # BẮT BUỘC về hành vi; None → APPROVAL-001
+                           trace_ctx=None, store=None) -> ValidationResult
 ```
 
 ## policy_rule_id → ErrorCode → khi nào xảy ra
@@ -96,6 +98,7 @@ resp, approvals, resume, actions = process_review_decisions(
     existing_approvals=approvals_of_review, meeting_sources=meeting_texts)
 # Lưu trong MỘT transaction: approvals (mới + bản bị invalidated_at), actions (status/revision mới),
 # review (payload_hashes / required_roles_by_action / status đã cập nhật tại chỗ).
+# ALREADY_PROCESSED (replay): approvals == [], resume is None, actions == actions_by_id → KHÔNG có gì để lưu/resume.
 return resp.as_response()        # đúng ReviewDecisionResponse File 02; resp.errors để trace/log
 if resume is not None and resume.resume_ready:
     graph.resume(thread_id=resume.thread_id, value=resume.model_dump(mode='json'))
@@ -117,7 +120,9 @@ def f07_revalidate(action, approval):         # truyền làm revalidate_fn cho 
     return revalidate_approved_action(
         action, approval, approver_ctx_from_current_session, fresh_plane_snapshot, now=utcnow(),
         required_role=review.required_roles_by_action[action.action_id],
-        review_expires_at=review.expires_at, requester_member_id=requester_of[action.action_id])
+        review_expires_at=review.expires_at, requester_member_id=requester_of[action.action_id],
+        review_request_id=review.review_request_id,
+        current_review=review_store.load(approval.review_request_id))   # nạp LẠI từ DB backend ngay lúc này
 
 execute_approved_action(action, approval, store=..., write_adapter=..., read_adapter=...,
                         revalidate_fn=f07_revalidate, fingerprint_fn=compute_work_item_fingerprint)
@@ -259,6 +264,17 @@ Các điểm đặc tả chưa nói rõ; đã chọn phương án an toàn nhấ
 40. **`revalidate_approved_action(..., review_request_id=...)`**: F08 NÊN truyền review đang thực thi; approval thuộc
     review khác → `F07-APPROVAL-001`. Tham số tùy chọn để không vỡ caller cũ; không truyền thì ràng buộc này không được
     kiểm.
+41. **`revalidate_approved_action(..., current_review=...)`** (Codex PR #5 P1): ReviewRequest HIỆN TẠI do backend nạp
+    từ store tin cậy ngay trước F08 (không lấy từ client, không lấy từ response replay). Kiểm: status PENDING/COMPLETED,
+    `review_request_id` khớp approval (và tham số `review_request_id` nếu có), `payload_hashes[action_id]` ==
+    `action.payload_hash` == `approval.reviewed_payload_hash` (hash gồm revision → chặn revision cũ sau EDIT dù caller
+    giữ action/approval cũ chưa invalidated). `required_role` / `review_expires_at` lấy mức chặt hơn giữa tham số và
+    review. Chữ ký tương thích (keyword mặc định None) nhưng **None hoặc review không parse được → `F07-APPROVAL-001`
+    (fail-closed)**: caller F08 cũ chưa truyền sẽ bị chặn cho tới khi tích hợp.
+42. **`get_work_item` với bản ghi trùng ID** (Codex PR #5 P2): ≥2 `WorkItemSummary` cùng `work_item_id` → so bằng
+    `compute_work_item_fingerprint` (toàn schema, id list sắp xếp, không phụ thuộc thứ tự). Khác bất kỳ field nào
+    (title, priority, assignee, cycle, project, updated_at…) → `UNKNOWN` → `F07-READ-001` ở validate/revalidate. Giống
+    hệt → FOUND. Adapter thật nên áp dụng cùng quy tắc.
 29. **`review` được cập nhật tại chỗ** (`payload_hashes`, `required_roles_by_action`; `status=COMPLETED` khi
     resume_ready) vì chữ ký trả về không có review; `actions` đầu vào không bị sửa.
 30. **Không thuộc project / review hết hạn / review không PENDING / review_request_id lệch / actor không còn là member
@@ -268,9 +284,15 @@ Các điểm đặc tả chưa nói rõ; đã chọn phương án an toàn nhấ
 31. **Trạng thái submission**: `ACCEPTED` khi ≥1 quyết định được áp dụng; tất cả đều lỗi → `REJECTED` (vẫn lưu để
     idempotent). Body không parse được → `REJECTED`, KHÔNG lưu (chưa có fingerprint); `submission_id` trong response
     lấy từ body nếu là chuỗi, ngược lại `"invalid"`.
-32. **Idempotency**: khóa là `submission_id`; khớp khi cùng actor_id + project_id + fingerprint. Lần gửi lại trả đúng
-    Approval/ResumePayload đã lưu (cùng approval_id) với status `ALREADY_PROCESSED`. `SubmissionStore.put` phải là
-    insert UNIQUE (trả False nếu đã có) — bản SQLite nên dùng UNIQUE(submission_id).
+32. **Idempotency**: khóa là `submission_id`; khớp khi cùng actor_id + project_id + fingerprint. `SubmissionStore.put`
+    phải là insert UNIQUE (trả False nếu đã có) — bản SQLite nên dùng UNIQUE(submission_id).
+    **Sửa sau Codex PR #5 P1:** lần gửi lại (`ALREADY_PROCESSED`, kể cả thua race) là kết quả LỊCH SỬ: response giữ
+    `submission_id` / `action_results` / `resume_status` của lần gốc, nhưng trả `approvals=[]`, `resume=None` và
+    `actions` = đúng bản caller truyền vào. Trước đây trả lại `prev.actions` + snapshot Approval cũ → caller upsert sẽ
+    đè revision mới (sau EDIT) bằng revision cũ và xóa `invalidated_at`/`consumed_at` → hồi sinh approval.
+    Approval/ResumePayload gốc chỉ đọc qua `submission_store.get(submission_id)` để audit/hiển thị, KHÔNG persist lại.
+    **Giới hạn:** nếu caller chết sau `put()` nhưng trước khi lưu approvals/actions, retry không khôi phục được —
+    bản lưu bền phải gộp `put` + lưu state trong MỘT transaction (#39).
 33. **ResumePayload.decisions** gồm mọi action của review đã có quyết định cuối (APPROVED/REJECTED) cộng các EDIT của
     submission này; `approval_id=None` cho quyết định từ submission trước (caller tra Approval theo
     action_id + revision). `resume_ready` = mọi action của review đã APPROVED hoặc REJECTED (EDIT đưa action về

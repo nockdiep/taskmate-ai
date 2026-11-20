@@ -74,7 +74,7 @@ def test_concurrent_same_submission_returns_stored_result_not_second_approval():
     review, acts = batch()
     resp, aprs, resume, out = run(body(item(acts['act-1'])), HA, review, acts, RaceStore(winner))
     assert resp.status == 'ALREADY_PROCESSED'
-    assert [a.approval_id for a in aprs] == [a.approval_id for a in winner.approvals]  # cùng approval, không sinh mới
+    assert aprs == [] and resume is None and out == acts  # không sinh approval mới, không trả state cũ (PR #5 P1)
 
 
 def test_concurrent_submission_with_different_content_is_conflict_and_review_untouched():
@@ -134,7 +134,7 @@ def test_revalidate_rejects_approval_from_another_review_when_review_id_given():
     review, acts = batch()
     _, [apr], _, out = run(body(item(acts['act-1'])), HA, review, acts)
     kw = dict(now=NOW + timedelta(minutes=1), required_role=review.required_roles_by_action['act-1'],
-              review_expires_at=review.expires_at, requester_member_id='m-ha')
+              review_expires_at=review.expires_at, requester_member_id='m-ha', current_review=review)
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         good = revalidate_approved_action(out['act-1'], apr, HA, snapshot(), review_request_id=review.review_request_id,

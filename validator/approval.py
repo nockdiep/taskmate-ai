@@ -8,8 +8,9 @@ DETERMINISTIC: không gọi Plane, không gọi executor, không LLM; không ph�
 1. Body parse bằng ReviewDecisionInput (extra=forbid). actor_id / approved / user_id / role … → F07-SCHEMA-001
    (VALIDATION_FAILED), details.fields liệt kê field. Người duyệt CHỈ lấy từ actor_ctx (server session).
 2. Idempotency (D25): request_fingerprint = SHA-256(JCS{review_request_id, decisions sắp theo action_id}) — bỏ
-   submission_id, submitted_at. Cùng submission_id + cùng actor/project + cùng fingerprint → trả kết quả cũ với
-   status ALREADY_PROCESSED. Khác → CONFLICT, không áp dụng gì.
+   submission_id, submitted_at. Cùng submission_id + cùng actor/project + cùng fingerprint → response LỊCH SỬ với
+   status ALREADY_PROCESSED, KHÔNG kèm state để persist (approvals=[], resume=None, actions = bản caller truyền
+   vào). Khác → CONFLICT, không áp dụng gì.
 3. Review phải PENDING, chưa hết hạn (now < expires_at), mọi action của review thuộc project của actor_ctx, actor là
    member active; mỗi action được quyết định phải thuộc review. Sai → cả submission REJECTED.
 4. Mỗi decision xử lý ĐỘC LẬP (§6.3): revision + reviewed_payload_hash khớp action VÀ review.payload_hashes;
@@ -347,12 +348,19 @@ def _lost_race(submissions: SubmissionStore, body: ReviewDecisionInput, actor_ct
 
 def _from_previous(prev: SubmissionRecord, body: ReviewDecisionInput, actor_ctx: AuthenticatedActorContext, fp: str,
                    review: ReviewRequest, actions_out: dict[str, ProposedAction]):
-    """Gửi lại cùng submission_id: cùng actor/project/nội dung → kết quả cũ (ALREADY_PROCESSED, cùng approval_id);
-    khác → CONFLICT, không áp dụng gì."""
+    """Gửi lại cùng submission_id: cùng actor/project/nội dung → ALREADY_PROCESSED; khác → CONFLICT.
+
+    Replay là kết quả LỊCH SỬ, không phải quyết định mới (Codex PR #5 P1): response giữ submission_id /
+    action_results / resume_status của lần xử lý gốc, NHƯNG
+      - approvals = []        : không trả snapshot Approval cũ để caller upsert (sẽ xóa invalidated_at/consumed_at
+                                 đã đặt sau lần gốc → hồi sinh approval);
+      - resume = None         : không phát hành lại ResumePayload (tránh resume / WRITE lần hai);
+      - actions = actions_out : bản HIỆN TẠI caller truyền vào, không đè bằng prev.actions (revision cũ).
+    Approval/ResumePayload gốc vẫn tra được qua submissions.get(submission_id) (chỉ để audit/hiển thị)."""
     same = (prev.actor_id, prev.project_id, prev.request_fingerprint) == (actor_ctx.actor_id, actor_ctx.project_id, fp)
     if same:
         resp = prev.response.model_copy(update={'status': 'ALREADY_PROCESSED'})
-        return resp, list(prev.approvals), prev.resume, {**actions_out, **prev.actions}
+        return resp, [], None, actions_out
     resp = _response(body.submission_id, review, 'CONFLICT', [], 'WAITING',
                      [rule_error(A, 'submission_conflict', field='submission_id')])
     return resp, [], None, actions_out

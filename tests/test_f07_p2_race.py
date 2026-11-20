@@ -67,9 +67,10 @@ def _race(loser_body, winner_body):
 def test_loser_with_same_fingerprint_does_not_roll_back_winner_review_status():
     review, store, (w_resp, w_aprs, w_resume, _), (l_resp, l_aprs, l_resume, _) = _race(approve_all, approve_all)
     assert w_resp.status == 'ACCEPTED' and w_resp.resume_status == 'RESUMED' and w_resume.resume_ready
-    # loser: thua race → trả đúng kết quả đã lưu, không sinh approval mới
-    assert l_resp.status == 'ALREADY_PROCESSED'
-    assert [a.approval_id for a in l_aprs] == [a.approval_id for a in w_aprs]
+    # loser: thua race → response lịch sử của bản đã lưu, không sinh approval mới, không trả state để persist /
+    # không resume lần hai (PR #5 P1)
+    assert l_resp.status == 'ALREADY_PROCESSED' and l_resp.action_results == w_resp.action_results
+    assert l_aprs == [] and l_resume is None
     assert store.puts == [True, False]
     # Trạng thái review dùng chung khớp submission đã commit (Codex: trước đây bị kéo về PENDING)
     assert review.status == 'COMPLETED'
@@ -130,8 +131,10 @@ def test_real_threads_same_submission_yield_one_accept_one_already_processed():
     for t in threads:
         t.join(5)
     assert sorted(r[0].status for r in out) == ['ACCEPTED', 'ALREADY_PROCESSED']
-    ids = [tuple(sorted(a.approval_id for a in r[1])) for r in out]
-    assert ids[0] == ids[1] and len(ids[0]) == 3
+    # đúng MỘT bộ approval (3 cái) được phát hành; bản replay không trả approval nào (PR #5 P1)
+    assert sorted(len(r[1]) for r in out) == [0, 3]
+    assert sorted(r[2] is None for r in out) == [False, True]
+    assert {a.approval_id for a in store.get('sub-1').approvals} == {a.approval_id for r in out for a in r[1]}
     assert review.status == 'COMPLETED'
 
 
@@ -150,7 +153,7 @@ def test_p4_cross_review_binding_still_enforced():
     review, acts = batch()
     _, [apr], _, out = run(body(item(acts['act-1'])), HA, review, acts)
     kw = dict(now=NOW + timedelta(minutes=1), required_role=review.required_roles_by_action['act-1'],
-              review_expires_at=review.expires_at, requester_member_id='m-ha')
+              review_expires_at=review.expires_at, requester_member_id='m-ha', current_review=review)
     assert revalidate_approved_action(out['act-1'], apr, HA, snapshot(), review_request_id='rr-1', **kw).passed
     bad = revalidate_approved_action(out['act-1'], apr, HA, snapshot(), review_request_id='rr-x', **kw)
     assert not bad.passed and APPROVAL in bad.policy_rule_ids

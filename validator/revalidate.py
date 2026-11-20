@@ -3,7 +3,9 @@
     res = revalidate_approved_action(action, approval, actor_ctx, snapshot, now=now,
                                      required_role=review.required_roles_by_action[action.action_id],
                                      review_expires_at=review.expires_at,
-                                     requester_member_id=<người đề xuất, backend lưu>)
+                                     requester_member_id=<người đề xuất, backend lưu>,
+                                     review_request_id=review.review_request_id,
+                                     current_review=<ReviewRequest nạp lại từ store backend ngay lúc này>)
     if not res.passed:
         # Caller BẮT BUỘC: action → INVALIDATED, approval.invalidated_at = now, ghi audit; KHÔNG gọi F08.
         # Muốn thực thi tiếp phải tạo revision/approval mới qua F06.
@@ -12,7 +14,9 @@ DETERMINISTIC, chỉ đọc snapshot (dữ liệu Plane đọc lại tại thờ
   - F07-APPROVAL-001: decision APPROVE; approval khớp action_id, revision, project_id, operation;
     reviewed_payload_hash == action.payload_hash; expires_at có, > now và ≤ review_expires_at (D20);
     consumed_at / invalidated_at là None; approval.actor_id == permission_snapshot.actor_id == actor_ctx.actor_id;
-    action.status == APPROVED.
+    action.status == APPROVED; current_review (backend trusted) bắt buộc, còn PENDING/COMPLETED, cùng
+    review_request_id với approval và review.payload_hashes[action_id] == action.payload_hash ==
+    approval.reviewed_payload_hash (chống replay revision cũ sau EDIT — Codex PR #5 P1).
   - F07-SCHEMA-001: action parse lại được và payload_hash vẫn khớp nội dung; thiếu before_state_fingerprint.
   - F07-ROLE-001: check_approver với quyền HIỆN TẠI (actor_ctx mới từ session + vai trò Plane đọc lại trong
     snapshot); permission_snapshot lúc duyệt không cho phép hoặc yêu cầu thấp hơn required_role.
@@ -41,6 +45,7 @@ from shared.models import (
     Operation,
     ProposedAction,
     ReviewDecision,
+    ReviewRequest,
     ValidationResult,
 )
 from observability import TraceContext, current_context, emit
@@ -147,10 +152,43 @@ def _check_stale(action: ProposedAction, snapshot: PlaneReadSnapshot, col: _Col)
             col.add_rule(ST, 'stale_duplicate', field='payload.title')
 
 
+def _parse_review(review: Any) -> ReviewRequest | None:
+    """Không tin object dựng sẵn (model_construct bỏ qua validator): dump rồi parse lại. Lỗi → None (fail-closed)."""
+    if review is None:
+        return None
+    try:
+        data = review.model_dump(mode='json', warnings=False) if isinstance(review, ReviewRequest) else review
+        return ReviewRequest.model_validate(data)
+    except Exception:  # noqa: BLE001 — mọi lỗi đều là review không xác minh được
+        return None
+
+
+def _check_current_review(action: ProposedAction, ap: Approval | None, review: ReviewRequest | None,
+                          review_request_id: str | None, col: _Col) -> None:
+    """Ràng buộc với ReviewRequest HIỆN TẠI do backend nạp từ store tin cậy (Codex PR #5 P1).
+
+    payload_hash đã gồm revision, nên so hash = so cả revision. Thiếu review / không xác minh được → fail-closed.
+    `review` ở đây đã qua _parse_review (None = thiếu hoặc không parse được)."""
+    if review is None:
+        col.add_rule(A, 'approval_mismatch', field='review')
+        return
+    if review.status not in ('PENDING', 'COMPLETED'):
+        col.add_rule(A, 'review_not_pending', field='review.status')
+    if review_request_id is not None and review.review_request_id != review_request_id:
+        col.add_rule(A, 'approval_mismatch', field='review.review_request_id')
+    if ap is not None and ap.review_request_id != review.review_request_id:
+        col.add_rule(A, 'approval_mismatch', field='approval.review_request_id')
+    current_hash = review.payload_hashes.get(action.action_id) if action.action_id in review.action_ids else None
+    if current_hash is None or current_hash != action.payload_hash \
+            or (ap is not None and current_hash != ap.reviewed_payload_hash):
+        col.add_rule(A, 'approval_mismatch', field='review.payload_hashes')
+
+
 def revalidate_approved_action(action: ProposedAction, approval: Approval, actor_ctx: AuthenticatedActorContext,
                                snapshot: PlaneReadSnapshot, *, now: datetime, required_role: ApproverRole,
                                review_expires_at: datetime, requester_member_id: str | None = None,
                                review_request_id: str | None = None,
+                               current_review: ReviewRequest | None = None,
                                trace_ctx: TraceContext | None = None,
                                store: TraceStore | None = None) -> ValidationResult:
     """Kiểm tra lại action đã APPROVED ngay trước F08. passed=False → caller đặt action INVALIDATED và
@@ -162,7 +200,11 @@ def revalidate_approved_action(action: ProposedAction, approval: Approval, actor
     - review_expires_at: ReviewRequest.expires_at (D20: approval không được sống lâu hơn review).
     - requester_member_id: Plane member ID người đề xuất (để MEMBER chỉ duyệt việc của chính mình).
     - review_request_id: ReviewRequest mà F06 đang thực thi. NÊN truyền: approval phải thuộc đúng review này (chống
-      dùng lại approval của một review/lô khác cho cùng action). None → không kiểm được ràng buộc này."""
+      dùng lại approval của một review/lô khác cho cùng action). None → không kiểm được ràng buộc này.
+    - current_review: ReviewRequest HIỆN TẠI backend nạp từ store tin cậy ngay trước F08 (KHÔNG lấy từ client / từ
+      response replay). BẮT BUỘC: review.payload_hashes[action_id] phải bằng action.payload_hash và
+      approval.reviewed_payload_hash; review_request_id khớp approval; status PENDING/COMPLETED; required_role và
+      expires_at lấy chặt hơn giữa tham số và review. None → F07-APPROVAL-001 (fail-closed)."""
     if not isinstance(actor_ctx, AuthenticatedActorContext):
         raise TypeError('actor_ctx phải là AuthenticatedActorContext do backend tạo từ server session')
     if snapshot.project_id != actor_ctx.project_id:
@@ -170,6 +212,13 @@ def revalidate_approved_action(action: ProposedAction, approval: Approval, actor
     _aware('now', now)
     _aware('review_expires_at', review_expires_at)
     required = ApproverRole(required_role)
+    cur_review = _parse_review(current_review)
+    if cur_review is not None:
+        # Lấy giá trị chặt hơn giữa tham số caller và review đã lưu (không để tham số nới lỏng review).
+        rid = action.get('action_id') if isinstance(action, dict) else getattr(action, 'action_id', None)
+        if rid in cur_review.required_roles_by_action:
+            required = stricter(required, cur_review.required_roles_by_action[rid])
+        review_expires_at = min(review_expires_at, cur_review.expires_at)
 
     col = _Col()
     raw = _to_raw(action)
@@ -185,6 +234,7 @@ def revalidate_approved_action(action: ProposedAction, approval: Approval, actor
             _check_approval(parsed, ap, actor_ctx, now, review_expires_at, required, col)
             if review_request_id is not None and ap.review_request_id != review_request_id:
                 col.add_rule(A, 'approval_mismatch', field='approval.review_request_id')
+        _check_current_review(parsed, ap, cur_review, review_request_id, col)
         if parsed.project_id != actor_ctx.project_id:
             col.add_rule(S, 'project_mismatch', field='project_id')
         view = LegacySnapshotView(snapshot)

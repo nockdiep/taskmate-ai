@@ -5,13 +5,19 @@
 - `reconcile_unknown(action, ...)`                 đối soát một lần ghi không rõ kết quả bằng read-back (thuần đọc).
 - `reconcile_attempt(store, attempt_id, ...)`      chạy lại đối soát cho attempt UNKNOWN_RESULT (sau crash / kiểm lại).
 
-Quy tắc an toàn (SPEC §9, File 02 §9, D3, D18):
-1. Ghép luồng F06/F07: action/approval chưa có trong store → tự `save_action`/`save_approval`. Store là nguồn sự thật:
-   F07 revalidate chạy trên bản ĐÃ LƯU (status, consumed_at thật), không trên object trong memory.
-2. `revalidate_fn` cắm được (mặc định `default_revalidate`) — cắm `revalidate_approved_action` của F07 mà không sửa
-   ruột executor: `execute_approved_action(..., revalidate_fn=lambda a, p: revalidate_approved_action(a, p, ...))`.
-   Revalidate fail, hoặc action/approval truyền vào lệch bản đã lưu (sửa sau duyệt — A13) → revision đã lưu đang
-   APPROVED chuyển INVALIDATED (approval hết hạn → EXPIRED); chưa claim, không ghi gì.
+Quy tắc an toàn (SPEC §6.1, §7.2, §8, §9; Contracts §7; D20, D25) — fail-closed (L-1):
+1. Dependency contract với F06: F06 backend (nguồn Approval đáng tin) PHẢI lưu action (status APPROVED) và Approval
+   vào trusted store bằng `ExecutorStore.save_action` / `save_approval` TRƯỚC khi gọi F08, từ chính process backend.
+   F08 chỉ ĐỌC store: action/approval chưa có → REJECTED; object caller đưa vào chỉ dùng để tra cứu và so khớp,
+   lệch bản đã lưu → REJECTED (A13 → INVALIDATED). Mọi bước sau dùng bản ĐÃ LƯU.
+2. Dependency contract với F07: `revalidate_fn` BẮT BUỘC = F07 production revalidation, đã bind actor từ server
+   session, review và snapshot Plane đọc lại do backend cung cấp, vd.
+   `revalidate_fn=lambda a, p: revalidate_approved_action(a, p, actor_ctx, snapshot, now=..., required_role=...,
+   review_expires_at=..., requester_member_id=...)`. Thiếu, ném lỗi, hoặc trả kết quả sai dạng/sai action → REJECTED,
+   không đổi trạng thái, không ghi. F08 không nhận actor/role/review_id/ValidationResult do caller tự khai.
+   `baseline_approval_checks` luôn chạy trước F07 (phòng thủ nhiều lớp), KHÔNG thay được F07.
+   Baseline hoặc F07 trả passed=False → revision đã lưu đang APPROVED chuyển INVALIDATED (hết hạn → EXPIRED);
+   chưa claim, không ghi gì.
 3. Pre-write guard qua `PlaneReadAdapter` (CHỈ đọc), chạy TRƯỚC claim:
    - dữ liệu/quyền ĐÃ ĐỔI chắc chắn → action INVALIDATED, dừng (approval không bị consume).
    - KHÔNG đọc được (timeout/INCOMPLETE/...) → BLOCKED: không ghi, không đổi trạng thái, có thể chạy lại sau.
@@ -157,8 +163,13 @@ def _rule_error(rule: PolicyRuleId, message: str) -> ContractError:
                          retryable=default_retryable(code, is_write=True))
 
 
-def default_revalidate(action: ProposedAction, approval: Approval, *, now: datetime | None = None) -> ValidationResult:
-    """Kiểm tra sau-duyệt tối thiểu của F07 (thay bằng `revalidate_approved_action` khi F07 sẵn sàng)."""
+def baseline_approval_checks(action: ProposedAction, approval: Approval, *,
+                             now: datetime | None = None) -> ValidationResult:
+    """Kiểm tra tính nhất quán tối thiểu của approval ĐÃ LƯU (phòng thủ nhiều lớp, luôn chạy trong F08).
+
+    KHÔNG phải security gate thay F07: không kiểm tra actor server session, required role, review_request hay quyền
+    Plane hiện tại. `execute_approved_action` bắt buộc thêm `revalidate_fn` = F07 production revalidation và từ chối
+    nếu caller truyền chính hàm này làm revalidate_fn."""
     now = now or _utcnow()
     A = PolicyRuleId.APPROVAL_001
     errors: list[ContractError] = []
@@ -294,13 +305,19 @@ def read_back(action: ProposedAction, plane_work_item_id: str, *, read_adapter: 
               clock: Clock | None = None) -> tuple[ReadbackResult, ExecutionStep]:
     """Đọc lại item sau khi ghi → (ReadbackResult, step READBACK). Lệch/không đọc được → step UNKNOWN."""
     payload = _readback_payload(action.payload, partial=partial)
-    with _open_reader(read_adapter) as reader:
-        read = reader.get_work_item(project_id=action.project_id, work_item_id=plane_work_item_id,
-                                    timeout_s=timeout_s)
-    if read.status != 'SUCCESS' or read.data is None:
+    try:
+        with _open_reader(read_adapter) as reader:
+            read = reader.get_work_item(project_id=action.project_id, work_item_id=plane_work_item_id,
+                                        timeout_s=timeout_s)
+    except Exception as exc:  # noqa: BLE001 — WRITE đã gửi: lỗi đọc không được làm mất kết quả/attempt kẹt EXECUTING
+        logger.warning('F08 read-back ném %s → UNKNOWN', type(exc).__name__)
+        read = None
+    if read is None or read.status != 'SUCCESS' or read.data is None:
         rb = ReadbackResult(confirmed=None, plane_work_item_id=plane_work_item_id, checked_at=_now_from(clock))
         return rb, ExecutionStep(step='READBACK', status='UNKNOWN', error_code=ErrorCode.UNKNOWN_WRITE_RESULT)
     bad = readback_mismatches(read.data, payload)
+    if read.data.work_item_id != plane_work_item_id:
+        bad.append('work_item_id')  # đọc lại phải đúng object vừa ghi, không chỉ "nội dung giống"
     if bad:
         logger.warning('F08 read-back lệch trường: %s', ', '.join(bad))
     rb = ReadbackResult(confirmed=not bad, plane_work_item_id=plane_work_item_id,
@@ -356,7 +373,7 @@ def reconcile_unknown(action: ProposedAction, *, read_adapter: ReadAdapterSource
         wid = plane_work_item_id or _target_work_item_id(payload)
         read = reader.get_work_item(project_id=action.project_id, work_item_id=wid, timeout_s=timeout_s)
 
-    if read.status != 'SUCCESS' or read.data is None:
+    if read.status != 'SUCCESS' or read.data is None or read.data.work_item_id != wid:
         return result('NEEDS_MANUAL_CHECK', None, wid)
     fp = fingerprint_fn(read.data)
     if not readback_mismatches(read.data, payload):
@@ -439,32 +456,51 @@ def _safe_write(adapter: WriteAdapter, action: ProposedAction, timeout_s: float)
         safe_message='write adapter lỗi bất ngờ — không rõ kết quả ghi, cần đối soát', provenance=SERVICE_PROVENANCE)
 
 
-def _ensure_persisted(store: ExecutorStore, action: ProposedAction,
-                      approval: Approval) -> tuple[ProposedAction, Approval]:
-    """Lưu action/approval nếu chưa có; trả bản ĐÃ LƯU (status/consumed_at thật). Lệch nội dung → StoreError."""
-    store.save_action(action)  # idempotent; khác nội dung cùng revision → StoreError
-    stored = store.get_approval(approval.approval_id)
-    if stored is None:
-        store.save_approval(approval)
-        stored = store.get_approval(approval.approval_id)
-    else:
-        ignore = {'consumed_at', 'invalidated_at'}
-        if stored.model_dump(mode='json', exclude=ignore) != approval.model_dump(mode='json', exclude=ignore):
-            raise StoreError(ErrorCode.APPROVAL_INVALID, 'approval_id đã tồn tại với nội dung khác',
-                             policy_rule_id=PolicyRuleId.APPROVAL_001.value)
+class TrustedStateMissing(StoreError):
+    """Action/approval chưa được F06 backend lưu vào trusted store → F08 không có căn cứ để ghi."""
+
+
+def _load_trusted(store: ExecutorStore, action: ProposedAction,
+                  approval: Approval) -> tuple[ProposedAction, Approval]:
+    """CHỈ ĐỌC trusted store (L-1). Không bao giờ lưu object do caller đưa vào.
+
+    - Action (action_id, revision) hoặc approval_id chưa có → TrustedStateMissing (fail-closed, không đổi gì).
+    - Có nhưng caller gửi nội dung khác bản đã lưu → StoreError (A13: sửa sau duyệt).
+    Trả bản ĐÃ LƯU (status/consumed_at/invalidated_at thật); mọi bước sau chỉ dùng bản này."""
     stored_action = store.get_action(action.action_id, action.revision)
-    assert stored_action is not None and stored is not None
-    return stored_action, stored
+    stored_approval = store.get_approval(approval.approval_id)
+    if stored_action is None or stored_approval is None:
+        raise TrustedStateMissing(ErrorCode.APPROVAL_INVALID,
+                                  'action/approval chưa được F06 backend lưu — F08 không tự lưu approval của caller',
+                                  policy_rule_id=PolicyRuleId.APPROVAL_001.value)
+    # status lấy từ store (caller không quyết định được); mọi trường khác phải y hệt bản F06 đã lưu
+    if (not action.hash_is_valid() or stored_action.model_dump(mode='json', exclude={'status'})
+            != action.model_dump(mode='json', exclude={'status'})):
+        raise StoreError(ErrorCode.VALIDATION_FAILED, 'action lệch bản đã lưu (sửa sau duyệt)',
+                         policy_rule_id=PolicyRuleId.APPROVAL_001.value)
+    ignore = {'consumed_at', 'invalidated_at'}
+    if stored_approval.model_dump(mode='json', exclude=ignore) != approval.model_dump(mode='json', exclude=ignore):
+        raise StoreError(ErrorCode.APPROVAL_INVALID, 'approval lệch bản đã lưu',
+                         policy_rule_id=PolicyRuleId.APPROVAL_001.value)
+    return stored_action, stored_approval
+
+
+def _check_f07_result(result: Any, action: ProposedAction) -> ContractError | None:
+    """Kết quả F07 phải là ValidationResult của ĐÚNG action/revision này. Sai dạng = lỗi nối dây → fail-closed."""
+    if not isinstance(result, ValidationResult):
+        return _rule_error(PolicyRuleId.APPROVAL_001, 'F07 revalidation trả kết quả không hợp lệ')
+    if (result.action_id, result.revision) != (action.action_id, action.revision):
+        return _rule_error(PolicyRuleId.APPROVAL_001, 'F07 revalidation trả kết quả của action/revision khác')
+    if result.passed is True and result.errors:
+        return _rule_error(PolicyRuleId.APPROVAL_001, 'F07 revalidation passed nhưng có lỗi')
+    return None
 
 
 def _invalidate_if_approved(store: ExecutorStore, action_id: str, revision: int,
                             status: ActionStatus) -> ActionStatus | None:
-    """Revision ĐÃ LƯU đang APPROVED và chưa claim → `status` (INVALIDATED/EXPIRED). Không đụng attempt đang chạy."""
-    current = store.get_action(action_id, revision)
-    if current is None or current.status != ActionStatus.APPROVED or store.get_claim(action_id, revision) is not None:
-        return None
-    store.set_action_status(action_id, revision, status)
-    return status
+    """Revision ĐÃ LƯU đang APPROVED và chưa claim → `status` (INVALIDATED/EXPIRED), kiểm tra + đổi trong MỘT
+    transaction. Không đụng attempt đang chạy/đã xong của request khác."""
+    return store.invalidate_if_unclaimed(action_id, revision, status)
 
 
 def _status_of(store: ExecutorStore, action_id: str, revision: int) -> ActionStatus | None:
@@ -504,9 +540,17 @@ def execute_approved_action(
     def outcome(kind: OutcomeKind, **kw: Any) -> ExecutionOutcome:
         return ExecutionOutcome(kind=kind, action_id=aid, revision=rev, action_status=_status_of(store, aid, rev), **kw)
 
-    # 0. ghép luồng F06/F07: tự lưu nếu chưa có; từ đây chỉ dùng bản đã lưu
+    # 0. F07 production revalidation là BẮT BUỘC (L-1). Thiếu / cắm nhầm baseline nội bộ → fail-closed, chưa đọc
+    #    hay ghi gì. baseline_approval_checks không phải security gate thay thế F07.
+    if not callable(revalidate_fn) or revalidate_fn is baseline_approval_checks:
+        return outcome('REJECTED', errors=(_rule_error(
+            PolicyRuleId.APPROVAL_001, 'thiếu F07 revalidation trên đường thực thi — không ghi'),))
+
+    # 1. Trusted state (L-1): action + approval PHẢI do F06 backend lưu trước; F08 chỉ đọc, không tự lưu
     try:
-        stored_action, stored_approval = _ensure_persisted(store, action, approval)
+        stored_action, stored_approval = _load_trusted(store, action, approval)
+    except TrustedStateMissing as exc:
+        return outcome('REJECTED', errors=(exc.to_contract_error(),))
     except StoreError as exc:
         # A13: payload/approval bị sửa sau duyệt (lệch bản đã lưu) → revision đã lưu không còn tin được
         _invalidate_if_approved(store, aid, rev, ActionStatus.INVALIDATED)
@@ -515,10 +559,22 @@ def execute_approved_action(
         return outcome('DUPLICATE', errors=(_rule_error(
             PolicyRuleId.APPROVAL_001, '(action_id, revision) đã được thực thi — chặn ghi đúp'),))
 
-    # 1. F07 revalidate (cắm được)
+    # 2. baseline nội bộ (luôn chạy, không thay được) rồi F07 production revalidation (bắt buộc)
     now = clock()
-    revalidate = revalidate_fn or (lambda a, p: default_revalidate(a, p, now=now))
-    validation = revalidate(stored_action, stored_approval)
+    validation = baseline_approval_checks(stored_action, stored_approval, now=now)
+    if validation.passed:
+        try:
+            f07_result = revalidate_fn(stored_action, stored_approval)
+        except Exception as exc:  # noqa: BLE001 — F07 lỗi: không có kết luận hợp lệ → không ghi, không đổi trạng thái
+            logger.error('F08: F07 revalidation ném %s → REJECTED (fail-closed)', type(exc).__name__)
+            _trace(store, ctx, stored_action, 'REVALIDATION_ERROR', clock, {'exception': type(exc).__name__})
+            return outcome('REJECTED', errors=(_rule_error(
+                PolicyRuleId.APPROVAL_001, 'F07 revalidation lỗi — không ghi'),))
+        wiring_error = _check_f07_result(f07_result, stored_action)
+        if wiring_error is not None:
+            _trace(store, ctx, stored_action, 'REVALIDATION_ERROR', clock, {'errors': _errors_json([wiring_error])})
+            return outcome('REJECTED', errors=(wiring_error,))
+        validation = f07_result
     if not validation.passed:
         expired = stored_approval.expires_at is not None and now >= stored_approval.expires_at
         new_status = _invalidate_if_approved(store, aid, rev,
@@ -528,20 +584,26 @@ def execute_approved_action(
                 'new_status': new_status.value if new_status else None})
         return outcome('REJECTED', validation=validation, errors=tuple(validation.errors))
 
-    # 2. pre-write guard (chỉ đọc), trước khi consume approval
+    # 3. pre-write guard (chỉ đọc), trước khi consume approval
     with _open_reader(read_adapter) as reader:
         guard = check_pre_write(stored_action, stored_approval, reader, timeout_s=read_timeout_s,
                                 fingerprint_fn=fingerprint_fn, verify_membership=verify_membership)
     if guard.kind == 'INVALIDATED':
-        store.set_action_status(aid, rev, ActionStatus.INVALIDATED)
+        # Request khác có thể đã claim + ghi giữa lúc ta đọc (khi đó item "đổi" chính vì lần ghi đó):
+        # chỉ invalidate revision CHƯA claim, không bao giờ ghi đè EXECUTING/SUCCESS.
+        new_status = _invalidate_if_approved(store, aid, rev, ActionStatus.INVALIDATED)
+        if new_status is None and store.get_claim(aid, rev) is not None:
+            return outcome('DUPLICATE', validation=validation, errors=(_rule_error(
+                PolicyRuleId.APPROVAL_001, '(action_id, revision) đã được thực thi — chặn ghi đúp'),))
         _trace(store, ctx, stored_action, 'PRECHECK_INVALIDATED', clock,
-               {'errors': _errors_json(guard.errors), 'observed_fingerprint': guard.observed_fingerprint})
+               {'errors': _errors_json(guard.errors), 'observed_fingerprint': guard.observed_fingerprint,
+                'new_status': new_status.value if new_status else None})
         return outcome('INVALIDATED', validation=validation, errors=guard.errors)
     if guard.kind == 'BLOCKED':
         _trace(store, ctx, stored_action, 'PRECHECK_BLOCKED', clock, {'errors': _errors_json(guard.errors)})
         return outcome('BLOCKED', validation=validation, errors=guard.errors)
 
-    # 3. claim nguyên tử: khóa (action_id, revision) + consume approval + audit
+    # 4. claim nguyên tử: khóa (action_id, revision) + consume approval + audit
     try:
         claim = store.claim_execution(action_id=aid, revision=rev, approval_id=stored_approval.approval_id, ctx=ctx)
     except DuplicateExecutionError as exc:
@@ -549,10 +611,10 @@ def execute_approved_action(
     except ClaimRejectedError as exc:
         return outcome('REJECTED', validation=validation, errors=(exc.to_contract_error(),))
 
-    # 4. WRITE — đúng 1 lần
+    # 5. WRITE — đúng 1 lần
     write = _safe_write(write_adapter, claim.action, write_timeout_s)
 
-    # 5. read-back
+    # 6. read-back
     steps = list(write.steps)
     status, error_code, wid = write.status, write.error_code, write.plane_work_item_id
     readback: ReadbackResult | None = None
@@ -575,15 +637,20 @@ def execute_approved_action(
                                        plane_work_item_id=wid, error_code=error_code, readback=readback,
                                        safe_message=write.safe_message)
 
-    # 6. reconcile
+    # 7. reconcile
     if status == ExecutionAttemptStatus.UNKNOWN_RESULT:
-        execution = reconcile_attempt(store, claim.attempt_id, read_adapter=read_adapter, ctx=ctx,
-                                      fingerprint_fn=fingerprint_fn, timeout_s=read_timeout_s, clock=clock)
+        try:
+            execution = reconcile_attempt(store, claim.attempt_id, read_adapter=read_adapter, ctx=ctx,
+                                          fingerprint_fn=fingerprint_fn, timeout_s=read_timeout_s, clock=clock)
+        except Exception as exc:  # noqa: BLE001 — WRITE đã gửi: giữ kết quả thật UNKNOWN_RESULT, đối soát lại sau
+            logger.error('F08 đối soát sau ghi lỗi (%s) — giữ UNKNOWN_RESULT, gọi lại reconcile_attempt',
+                         type(exc).__name__)
     elif partial and readback is not None and readback.confirmed is not True:
         # item đã tạo nhưng đọc lại không khớp phần đã ghi → cần người kiểm tra; KHÔNG tạo lại
         execution = store.record_reconciliation(
             claim.attempt_id, ctx=ctx,
-            readback=readback.model_copy(update={'reconciliation_status': 'NEEDS_MANUAL_CHECK'}))
+            readback=readback.model_copy(update={'reconciliation_status': 'NEEDS_MANUAL_CHECK'}),
+            expect_action_status=ActionStatus.PARTIAL_SUCCESS)
 
     return outcome('EXECUTED', execution=execution, write_result=write, validation=validation)
 
@@ -593,31 +660,55 @@ def reconcile_attempt(store: ExecutorStore, attempt_id: str, *, read_adapter: Re
                       fingerprint_fn: FingerprintFn = compute_work_item_fingerprint,
                       timeout_s: float = DEFAULT_READ_TIMEOUT_S, clock: Clock | None = None,
                       clock_skew: timedelta = DEFAULT_CLOCK_SKEW) -> Execution:
-    """UNKNOWN_RESULT → RECONCILING → reconcile_unknown → record_reconciliation. Gọi lại được (sau crash, hoặc kiểm
-    lại NEEDS_MANUAL_CHECK); mỗi lần là một sự kiện RECONCILED mới."""
+    """UNKNOWN_RESULT → RECONCILING → reconcile_unknown (CHỈ đọc) → record_reconciliation. Gọi lại được (sau crash,
+    hoặc kiểm lại NEEDS_MANUAL_CHECK); mỗi lần là một sự kiện RECONCILED mới. Không bao giờ ghi Plane.
+
+    Exception safety:
+    - Chuyển RECONCILING + trace RECONCILING là MỘT transaction (`_begin_reconciliation`): lỗi → rollback, ném lỗi.
+    - Đọc Plane lỗi → kết luận NEEDS_MANUAL_CHECK (không suy SUCCESS).
+    - `record_reconciliation` (attempt + action + trace + audit, một transaction) lỗi → rollback; action được hoàn
+      CÓ ĐIỀU KIỆN về trạng thái trước đó (UNKNOWN_RESULT/NEEDS_MANUAL_CHECK), rồi ném lỗi để caller biết.
+    - Fencing (R8): `_begin_reconciliation` cấp token của vòng TRƯỚC khi đọc Plane; commit và hoàn trạng thái đều kiểm
+      tra token còn là vòng hiện tại (cùng transaction). Worker vòng cũ không ghi/hoàn được gì vào vòng mới.
+    - Recovery contract: nếu process chết giữa begin và record (hoặc chính việc hoàn trạng thái lỗi), action ở
+      RECONCILING vẫn hợp lệ để gọi lại `reconcile_attempt`: lần gọi đó THAM GIA vòng hiện tại (cùng token) và commit
+      được — không cần worker riêng."""
     clock = clock or _utcnow
     ctx = ctx or new_trace_context()
-    execution = store.get_execution(attempt_id)
-    if execution is None:
+    if store.get_execution(attempt_id) is None:
         raise StoreError(ErrorCode.NOT_FOUND, 'không tìm thấy attempt')
-    if execution.status != ExecutionAttemptStatus.UNKNOWN_RESULT:
-        raise StoreError(ErrorCode.VALIDATION_FAILED, 'chỉ đối soát attempt UNKNOWN_RESULT')
-    action = store.get_action(execution.action_id, execution.revision)
-    assert action is not None
-    if action.status not in (ActionStatus.UNKNOWN_RESULT, ActionStatus.RECONCILING, ActionStatus.NEEDS_MANUAL_CHECK):
-        raise StoreError(ErrorCode.VALIDATION_FAILED, f'action đã ở trạng thái {action.status.value}, không đối soát lại')
-    if action.status != ActionStatus.RECONCILING:
-        store.set_action_status(action.action_id, action.revision, ActionStatus.RECONCILING)
-    _trace(store, ctx, action, 'RECONCILING', clock, {'attempt_id': attempt_id})
-    rb = reconcile_unknown(action, read_adapter=read_adapter, started_at=execution.started_at,
-                           plane_work_item_id=execution.plane_work_item_id, write_steps=execution.steps,
-                           timeout_s=timeout_s, fingerprint_fn=fingerprint_fn, clock=clock, clock_skew=clock_skew)
-    return store.record_reconciliation(attempt_id, readback=rb, ctx=ctx)
+    # BẤT BIẾN R9 (ranh giới được hỗ trợ): token `rnd` được cấp NGAY trong transaction mở vòng, TRƯỚC lần đọc Plane
+    # duy nhất bên dưới; `rb` chỉ đến từ lần đọc đó; commit/hoàn trạng thái chỉ dùng đúng `rnd`. Hàm không nhận token
+    # hay read-back từ caller, và không bao giờ lấy token mới sau khi đọc → không ghép được read-back cũ với token mới.
+    execution, before, rnd = store._begin_reconciliation(attempt_id, ctx=ctx)
+    try:
+        try:
+            rb = reconcile_unknown(before, read_adapter=read_adapter, started_at=execution.started_at,
+                                   plane_work_item_id=execution.plane_work_item_id, write_steps=execution.steps,
+                                   timeout_s=timeout_s, fingerprint_fn=fingerprint_fn, clock=clock,
+                                   clock_skew=clock_skew)
+        except Exception as exc:  # noqa: BLE001 — đọc lỗi bất ngờ: không kết luận được → NEEDS_MANUAL_CHECK
+            logger.warning('F08 đối soát ném %s → NEEDS_MANUAL_CHECK', type(exc).__name__)
+            rb = ReadbackResult(confirmed=None, plane_work_item_id=execution.plane_work_item_id, checked_at=clock(),
+                                reconciliation_status='NEEDS_MANUAL_CHECK')
+        # CAS + fencing: chỉ ghi nếu action VẪN RECONCILING VÀ vòng của mình vẫn là vòng hiện tại; ngược lại nhận
+        # Execution ĐÃ LƯU (của bên thắng / của vòng mới), không ghi gì
+        return store._record_reconciliation(attempt_id, readback=rb, ctx=ctx,
+                                            expect_action_status=ActionStatus.RECONCILING, round=rnd)
+    except BaseException:
+        if before.status != ActionStatus.RECONCILING:
+            try:
+                store._restore_status_if(before.action_id, before.revision, expected=ActionStatus.RECONCILING,
+                                         restore_to=before.status, round=rnd)
+            except Exception as exc:  # noqa: BLE001 — RECONCILING vẫn đối soát lại được (recovery contract)
+                logger.error('F08 không hoàn được trạng thái sau lỗi đối soát (%s)', type(exc).__name__)
+        raise
 
 
 __all__ = [
     'PlaneReadAdapter', 'WriteAdapter', 'ReadAdapterSource', 'RevalidateFn', 'FingerprintFn', 'ReconciliationStatus',
-    'OutcomeKind', 'ExecutionOutcome', 'GuardResult', 'compute_work_item_fingerprint', 'default_revalidate',
+    'OutcomeKind', 'ExecutionOutcome', 'GuardResult', 'TrustedStateMissing', 'compute_work_item_fingerprint',
+    'baseline_approval_checks',
     'check_pre_write', 'read_back', 'reconcile_unknown', 'reconcile_attempt', 'execute_approved_action',
     'new_trace_context', 'DEFAULT_WRITE_TIMEOUT_S', 'DEFAULT_READ_TIMEOUT_S',
 ]

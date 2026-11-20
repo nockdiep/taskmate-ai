@@ -28,7 +28,7 @@ from executor import (
     reconcile_attempt,
     reconcile_unknown,
 )
-from executor.store import ClaimRejectedError, StoreError
+from executor.store import ClaimRejectedError, ReconcileRound, StoreError
 from plane import READ_TOOL_ALLOWLIST, AllowlistedSession, PlaneMCPReadAdapter, ToolNotAllowedError
 from plane.mock_adapter import load_fixture
 from shared.hashing import compute_payload_hash
@@ -42,6 +42,7 @@ from shared.models import (
     ExecutionAttemptStatus,
     PermissionSnapshot,
     ProposedAction,
+    ReadbackResult,
     ReviewDecision,
     UpdateWorkItemPayload,
     ValidationResult,
@@ -104,9 +105,26 @@ def item_fp(w: MockPlaneWriteAdapter, work_item_id: str = ITEM) -> str:
     return compute_work_item_fingerprint(res.data)
 
 
-def run(store, w, action, approval, **kw):
+def fake_f07_revalidate(a: ProposedAction, p: Approval) -> ValidationResult:
+    """Test double cho F07 production revalidation (backend tin cậy đã bind actor session/review/snapshot)."""
+    return ValidationResult(action_id=a.action_id, revision=a.revision, passed=True, checked_at=NOW)
+
+
+def f06_persist(store, action: ProposedAction, approval: Approval) -> None:
+    """Fake trusted F06 backend: ghi action + approval vào trusted store (như F06 sau khi xác thực quyết định).
+    Bản đã có thì giữ nguyên — object caller gửi sau đó chỉ được F08 so khớp, không ghi đè."""
+    if store.get_action(action.action_id, action.revision) is None:
+        store.save_action(action)
+    if store.get_approval(approval.approval_id) is None:
+        store.save_approval(approval)
+
+
+def run(store, w, action, approval, *, persist: bool = True, **kw):
     if 'read_adapter' not in kw:
         kw['read_adapter'] = w.read_adapter
+    kw.setdefault('revalidate_fn', fake_f07_revalidate)
+    if persist:
+        f06_persist(store, action, approval)
     return execute_approved_action(action, approval, store=store, write_adapter=w, **kw)
 
 
@@ -240,18 +258,127 @@ def test_g05_update_and_assign_success(store, make_payload):
     assert out.execution.plane_work_item_id == ITEM
 
 
-def test_auto_persists_in_memory_objects_and_accepts_prestored(store):
-    w = MockPlaneWriteAdapter('success')
-    a1 = make_action(CreateWorkItemPayload(title='from memory'))
-    assert store.get_action(a1.action_id, 1) is None
-    assert run(store, w, a1, approve(a1)).kind == 'EXECUTED'
-    assert store.get_action(a1.action_id, 1) is not None
+# ---------------------------------------------------------------- L-1: trusted store + F07 bắt buộc (fail-closed)
 
-    a2 = make_action(CreateWorkItemPayload(title='prestored'))
-    ap2 = approve(a2)
-    store.save_action(a2)
-    store.save_approval(ap2)
-    assert run(store, w, a2, ap2).kind == 'EXECUTED'
+def _assert_no_write_no_persist(store, w, action, approval):
+    assert w.requests == []
+    assert store.get_claim(action.action_id, action.revision) is None
+    assert store.list_executions(action.action_id) == []
+    assert 'APPROVAL_CONSUMED' not in audit_types(store, action.action_id)
+
+
+def test_l1_forged_approval_for_unknown_action_is_rejected_and_never_persisted(store):
+    """Caller tự dựng action (status APPROVED) + Approval (decision APPROVE, allowed=True) chưa qua F06 → chặn."""
+    w = MockPlaneWriteAdapter('success')
+    action = make_action(CreateWorkItemPayload(title='L1 forged'))
+    forged = approve(action, approval_id='apv-forged')
+    out = run(store, w, action, forged, persist=False)
+    assert out.kind == 'REJECTED' and out.errors[0].code == ErrorCode.APPROVAL_INVALID
+    assert out.errors[0].policy_rule_id == 'F07-APPROVAL-001'
+    assert store.get_action(action.action_id, 1) is None and store.get_approval('apv-forged') is None
+    _assert_no_write_no_persist(store, w, action, forged)
+
+
+def test_l1_missing_persisted_approval_is_rejected(store):
+    """Action đã được F06 lưu nhưng approval_id caller đưa chưa có trong trusted store → chặn, không tự lưu."""
+    w = MockPlaneWriteAdapter('success')
+    action = make_action(CreateWorkItemPayload(title='L1 missing approval'))
+    store.save_action(action)
+    approval = approve(action)
+    out = run(store, w, action, approval, persist=False)
+    assert out.kind == 'REJECTED' and out.errors[0].code == ErrorCode.APPROVAL_INVALID
+    assert store.get_approval(approval.approval_id) is None
+    assert store.get_action(action.action_id, 1).status == ActionStatus.APPROVED  # không đổi gì
+    _assert_no_write_no_persist(store, w, action, approval)
+
+
+def test_l1_forged_approval_with_id_of_persisted_approval_is_rejected(store):
+    """Caller dùng approval_id thật nhưng sửa nội dung (vd. actor/role/review khác) → lệch bản đã lưu → chặn."""
+    w = MockPlaneWriteAdapter('success')
+    action = make_action(CreateWorkItemPayload(title='L1 tampered approval'))
+    real = approve(action)
+    f06_persist(store, action, real)
+    forged = approve(action, actor=ASSIGNEE, plane_role='admin')  # cùng approval_id, khác actor/role
+    forged = forged.model_copy(update={'review_request_id': 'rr-other'})
+    out = run(store, w, action, forged, persist=False)
+    assert out.kind == 'REJECTED' and out.errors[0].code == ErrorCode.APPROVAL_INVALID
+    _assert_no_write_no_persist(store, w, action, real)
+    assert store.get_approval(real.approval_id).actor_id == ACTOR
+
+
+def test_l1_caller_cannot_upgrade_status_of_persisted_action(store):
+    """Caller gửi status=APPROVED cho action F06 lưu ở PENDING_REVIEW → F08 dùng status đã lưu → chặn."""
+    w = MockPlaneWriteAdapter('success')
+    pending = make_action(CreateWorkItemPayload(title='L1 pending'), status=ActionStatus.PENDING_REVIEW)
+    approval = approve(pending)
+    store.save_action(pending)
+    store.save_approval(approval)
+    claimed_approved = pending.model_copy(update={'status': ActionStatus.APPROVED})
+    out = run(store, w, claimed_approved, approval, persist=False)
+    assert out.kind == 'REJECTED'
+    assert store.get_action(pending.action_id, 1).status == ActionStatus.PENDING_REVIEW
+    _assert_no_write_no_persist(store, w, pending, approval)
+
+
+@pytest.mark.parametrize('revalidate', [None, 'baseline', 'not-callable'])
+def test_l1_missing_f07_revalidation_is_rejected_before_any_read_or_write(store, revalidate):
+    from executor import baseline_approval_checks
+    fn = {None: None, 'baseline': baseline_approval_checks, 'not-callable': 'yes'}[revalidate]
+    w = MockPlaneWriteAdapter('success')
+    action = make_action(CreateWorkItemPayload(title=f'L1 no f07 {revalidate}'))
+    approval = approve(action)
+    f06_persist(store, action, approval)
+
+    def no_reads():
+        raise AssertionError('không được đọc Plane khi thiếu F07')
+
+    out = execute_approved_action(action, approval, store=store, write_adapter=w, read_adapter=no_reads,
+                                  revalidate_fn=fn)
+    assert out.kind == 'REJECTED' and out.errors[0].code == ErrorCode.APPROVAL_INVALID
+    assert store.get_action(action.action_id, 1).status == ActionStatus.APPROVED
+    assert store.get_approval(approval.approval_id).consumed_at is None
+    _assert_no_write_no_persist(store, w, action, approval)
+
+
+def _raise(a, p):
+    raise RuntimeError('F07 backend down')
+
+
+@pytest.mark.parametrize('bad_f07', [
+    _raise,
+    lambda a, p: {'passed': True},                                                          # sai kiểu: dict tự khai
+    lambda a, p: ValidationResult(action_id='act-other', revision=a.revision, passed=True, checked_at=NOW),
+    lambda a, p: ValidationResult(action_id=a.action_id, revision=a.revision + 1, passed=True, checked_at=NOW),
+], ids=['raises', 'not-validation-result', 'other-action', 'other-revision'])
+def test_l1_invalid_f07_result_fails_closed(store, bad_f07):
+    w = MockPlaneWriteAdapter('success')
+    action = make_action(CreateWorkItemPayload(title='L1 bad f07'))
+    approval = approve(action)
+    out = run(store, w, action, approval, revalidate_fn=bad_f07)
+    assert out.kind == 'REJECTED'
+    assert store.get_action(action.action_id, 1).status == ActionStatus.APPROVED  # lỗi nối dây: không đổi trạng thái
+    assert trace_phases(store, action.action_id) == ['REVALIDATION_ERROR']
+    _assert_no_write_no_persist(store, w, action, approval)
+
+
+def test_l1_valid_persisted_approval_and_trusted_f07_executes(store):
+    """Đường hợp lệ: F06 lưu action + approval, F07 (fake tin cậy) pass → ghi đúng 1 lần, approval được consume.
+    F07 nhận đúng bản ĐÃ LƯU."""
+    w = MockPlaneWriteAdapter('success')
+    action = make_action(CreateWorkItemPayload(title='L1 valid'))
+    approval = approve(action)
+    f06_persist(store, action, approval)
+    seen = []
+
+    def trusted_f07(a, p):
+        seen.append((a.status, p.consumed_at, p.approval_id))
+        return fake_f07_revalidate(a, p)
+
+    out = run(store, w, action, approval, persist=False, revalidate_fn=trusted_f07)
+    assert out.kind == 'EXECUTED' and out.action_status == ActionStatus.SUCCESS
+    assert seen == [(ActionStatus.APPROVED, None, approval.approval_id)]
+    assert len(create_requests(w)) == 1
+    assert store.get_approval(approval.approval_id).consumed_at is not None
 
 
 def test_pluggable_revalidate_fn_is_used(store):
@@ -374,6 +501,8 @@ def test_concurrent_execute_on_sqlite_file_writes_once(tmp_path):
     w = MockPlaneWriteAdapter('success')
     action = make_action(CreateWorkItemPayload(title='race execute'))
     approval = approve(action)
+    with ExecutorStore(db) as setup:
+        f06_persist(setup, action, approval)
     n = 6
     barrier = threading.Barrier(n)
     kinds: list[str] = []
@@ -385,7 +514,7 @@ def test_concurrent_execute_on_sqlite_file_writes_once(tmp_path):
             with ExecutorStore(db, busy_timeout_s=30) as s:
                 barrier.wait(timeout=60)
                 out = execute_approved_action(action, approval, store=s, write_adapter=w,
-                                              read_adapter=w.read_adapter)
+                                              read_adapter=w.read_adapter, revalidate_fn=fake_f07_revalidate)
             with lock:
                 kinds.append(out.kind)
         except BaseException as exc:  # noqa: BLE001
@@ -654,18 +783,22 @@ def test_a14_invalid_approval_blocks_write(store, kw, status):
 
 @pytest.mark.parametrize('kw, _status', A14_CASES, ids=A14_IDS)
 def test_a14_store_claim_rejects_even_if_revalidate_is_bypassed(store, kw, _status):
-    """Phòng thủ nhiều lớp: revalidate_fn cắm sai (luôn pass) thì claim_execution vẫn chặn."""
+    """Phòng thủ nhiều lớp: revalidate_fn cắm sai (luôn pass) thì baseline nội bộ chặn, và claim_execution
+    (lớp cuối, gọi trực tiếp) vẫn chặn."""
     w = MockPlaneWriteAdapter('success')
     action = make_action(CreateWorkItemPayload(title='a14 bypass'))
     approval = approve(action, **kw)
     always_pass = lambda a, p: ValidationResult(action_id=a.action_id, revision=a.revision, passed=True,
                                                 checked_at=NOW)
-    out = run(store, w, action, approval, revalidate_fn=always_pass)
-    assert out.kind == 'REJECTED' and out.errors[0].code == ErrorCode.APPROVAL_INVALID
-    assert_nothing_written(store, w, action, approval)
+    f06_persist(store, action, approval)
+    # lớp cuối: claim trực tiếp khi action còn APPROVED → chính kiểm tra approval của store chặn
     with pytest.raises(ClaimRejectedError):
         store.claim_execution(action_id=action.action_id, revision=1, approval_id=approval.approval_id,
                               ctx=TraceContext(trace_id='t', run_id='r'))
+    assert store.get_action(action.action_id, 1).status == ActionStatus.APPROVED
+    out = run(store, w, action, approval, revalidate_fn=always_pass)
+    assert out.kind == 'REJECTED' and out.errors[0].code in (ErrorCode.APPROVAL_INVALID, ErrorCode.FORBIDDEN)
+    assert_nothing_written(store, w, action, approval)
 
 
 # ============================================================================ A16 — timeout → đối soát, không blind retry
@@ -746,8 +879,7 @@ def test_a16_real_rest_adapter_timeout_after_send_is_unknown_and_sent_once(store
                                transport=transport)
     plane_state = MockPlaneWriteAdapter('success')  # chỉ dùng làm "Plane" để đọc lại (item chưa được tạo)
     action = make_action(CreateWorkItemPayload(title='A16 rest'))
-    out = execute_approved_action(action, approve(action), store=store, write_adapter=writer,
-                                  read_adapter=plane_state.read_adapter)
+    out = run(store, writer, action, approve(action), read_adapter=plane_state.read_adapter)
     _assert_reconciled(store, out, 'RETRY_ALLOWED')
     assert len(transport.calls) == 1 and transport.calls[0][0] == 'POST'
     assert out.write_result.retryable is False
@@ -831,3 +963,767 @@ def test_a17_partial_success_with_readback_mismatch_needs_manual_check(store):
     assert out.reconciliation_status == 'NEEDS_MANUAL_CHECK'
     assert out.action_status == ActionStatus.NEEDS_MANUAL_CHECK
     assert len(create_requests(w)) == 1
+
+
+# ============================================================================ WI-14 review — hồi quy
+
+class _ProxyReader:
+    """Read adapter đọc snapshot MỚI NHẤT của mock mỗi lần gọi; hook tùy chọn cho get_work_item."""
+
+    def __init__(self, w: MockPlaneWriteAdapter, on_get=None):
+        self.w, self.on_get = w, on_get
+
+    def get_work_item(self, **kw):
+        if self.on_get is not None:
+            return self.on_get(**kw)
+        return self.w.read_adapter().get_work_item(**kw)
+
+    def search_work_items(self, **kw):
+        return self.w.read_adapter().search_work_items(**kw)
+
+    def list_members(self, **kw):
+        return self.w.read_adapter().list_members(**kw)
+
+
+def test_r1_guard_of_racing_request_never_overrides_success(store):
+    """R1: request B đang pre-write guard thì request A claim + ghi xong → item "đổi" vì chính lần ghi của A.
+    B không được đè action SUCCESS thành INVALIDATED."""
+    w = MockPlaneWriteAdapter('success')
+    action = make_action(UpdateWorkItemPayload(work_item_id=ITEM, title='R1 race'), fp=item_fp(w))
+    approval = approve(action)
+    store.save_action(action)
+    store.save_approval(approval)
+    first: dict = {}
+
+    def on_get(**kw):
+        if not first:
+            first['a'] = run(store, w, action, approval)
+        return w.read_adapter().get_work_item(**kw)
+
+    out_b = run(store, w, action, approval, read_adapter=_ProxyReader(w, on_get))
+    assert first['a'].kind == 'EXECUTED' and first['a'].execution.status == ExecutionAttemptStatus.SUCCESS
+    assert out_b.kind == 'DUPLICATE'
+    assert store.get_action(action.action_id, 1).status == ActionStatus.SUCCESS
+    assert [e.status for e in store.list_executions(action.action_id)] == [ExecutionAttemptStatus.SUCCESS]
+    assert len([r for r in w.requests if r['step'] == 'UPDATE']) == 1
+
+
+def test_r2_readback_exception_after_write_keeps_plane_id_and_never_stuck_executing(store):
+    """R2: CREATE đã thành công, read-back NÉM lỗi → không mất plane_work_item_id, attempt không kẹt EXECUTING,
+    đối soát được và không tạo lại."""
+    w = MockPlaneWriteAdapter('success')
+    action = make_action(CreateWorkItemPayload(title='R2 readback raises'))
+
+    def boom(**kw):
+        raise ConnectionError('MCP transport closed')
+
+    out = run(store, w, action, approve(action), read_adapter=_ProxyReader(w, boom))
+    [created] = items_titled(w, 'R2 readback raises')
+    ex = out.execution
+    assert out.kind == 'EXECUTED'
+    assert ex.status == ExecutionAttemptStatus.UNKNOWN_RESULT and ex.plane_work_item_id == created['id']
+    assert ('READBACK', 'UNKNOWN') in [(s.step, s.status) for s in ex.steps]
+    assert out.action_status == ActionStatus.NEEDS_MANUAL_CHECK  # đối soát cũng ném → không kẹt RECONCILING
+    assert out.reconciliation_status == 'NEEDS_MANUAL_CHECK'
+
+    again = reconcile_attempt(store, ex.attempt_id, read_adapter=w.read_adapter)
+    assert again.readback.reconciliation_status == 'SUCCESS' and again.plane_work_item_id == created['id']
+    assert store.get_action(action.action_id, 1).status == ActionStatus.SUCCESS
+    assert len(create_requests(w)) == 1
+
+
+def test_r3_invalidation_marks_approval_invalidated_at(store):
+    """R3 (D20): pre-write guard INVALIDATED → approvals.invalidated_at được đặt, approval không consume."""
+    w = MockPlaneWriteAdapter('success')
+    action = make_action(UpdateWorkItemPayload(work_item_id=ITEM, title='R3 stale'), fp='0' * 64)
+    approval = approve(action)
+    out = run(store, w, action, approval)
+    assert out.kind == 'INVALIDATED' and out.action_status == ActionStatus.INVALIDATED
+    stored = store.get_approval(approval.approval_id)
+    assert stored.invalidated_at is not None and stored.consumed_at is None
+    assert_nothing_written(store, w, action, approval)
+
+
+def test_r3_invalidate_if_unclaimed_never_touches_claimed_revision(store):
+    action = make_action(CreateWorkItemPayload(title='R3 claimed'))
+    approval = approve(action)
+    store.save_action(action)
+    store.save_approval(approval)
+    store.claim_execution(action_id=action.action_id, revision=1, approval_id=approval.approval_id,
+                          ctx=TraceContext(trace_id='t', run_id='r'))
+    assert store.invalidate_if_unclaimed(action.action_id, 1, ActionStatus.INVALIDATED) is None
+    assert store.get_action(action.action_id, 1).status == ActionStatus.EXECUTING
+    with pytest.raises(ValueError):
+        store.invalidate_if_unclaimed(action.action_id, 1, ActionStatus.SUCCESS)
+
+
+@pytest.mark.parametrize('mode, first_status', [('success', ActionStatus.SUCCESS),
+                                                ('partial', ActionStatus.PARTIAL_SUCCESS)])
+def test_r4_other_revision_of_executed_action_is_blocked(store, mode, first_status):
+    """R4 (SPEC §8 action_id là khóa nghiệp vụ): rev1 đã ghi → rev2 cùng action_id KHÔNG được ghi lần nữa."""
+    w = MockPlaneWriteAdapter(mode)
+    kw = {'cycle_id': CYCLE} if mode == 'partial' else {}
+    rev1 = make_action(CreateWorkItemPayload(title='R4 rev1', **kw), action_id=f'act-r4-{mode}')
+    rev2 = make_action(CreateWorkItemPayload(title='R4 rev2', **kw), action_id=rev1.action_id, revision=2)
+    assert run(store, w, rev1, approve(rev1)).action_status == first_status
+    approval2 = approve(rev2)
+    out = run(store, w, rev2, approval2)
+    assert out.kind == 'DUPLICATE' and out.errors[0].code == ErrorCode.APPROVAL_INVALID
+    assert len(create_requests(w)) == 1
+    assert store.get_claim(rev1.action_id, 2) is None
+    assert store.get_approval(approval2.approval_id).consumed_at is None
+
+
+def test_r4_new_revision_allowed_after_retry_allowed(store):
+    """R4: RETRY_ALLOWED (đối soát chứng minh chưa ghi) → revision mới + approval mới được thực thi."""
+    w = MockPlaneWriteAdapter('unknown', unknown_applied=False)
+    rev1 = make_action(CreateWorkItemPayload(title='R4 retry'), action_id='act-r4-retry')
+    assert run(store, w, rev1, approve(rev1)).action_status == ActionStatus.RETRY_ALLOWED
+    w2 = MockPlaneWriteAdapter('success', snapshot=w.snapshot)
+    rev2 = make_action(CreateWorkItemPayload(title='R4 retry'), action_id=rev1.action_id, revision=2)
+    out = run(store, w2, rev2, approve(rev2))
+    assert out.kind == 'EXECUTED' and out.action_status == ActionStatus.SUCCESS
+    assert len(items_titled(w2, 'R4 retry')) == 1
+
+
+def test_r4_concurrent_revisions_of_same_action_write_once(tmp_path):
+    """R4: rev1 và rev2 cùng action_id cùng APPROVED, claim đồng thời trên file SQLite → đúng MỘT claim."""
+    db = tmp_path / 'revs.db'
+    revs = [make_action(CreateWorkItemPayload(title=f'R4 conc {r}'), action_id='act-r4-conc', revision=r)
+            for r in (1, 2)]
+    apvs = [approve(a) for a in revs]
+    with ExecutorStore(db) as setup:
+        for a, p in zip(revs, apvs):
+            setup.save_action(a)
+            setup.save_approval(p)
+    barrier = threading.Barrier(2)
+    results: list[str] = []
+    lock = threading.Lock()
+
+    def worker(i):
+        with ExecutorStore(db, busy_timeout_s=30) as s:
+            barrier.wait(timeout=60)
+            try:
+                s.claim_execution(action_id='act-r4-conc', revision=i + 1, approval_id=apvs[i].approval_id,
+                                  ctx=TraceContext(trace_id=f't{i}', run_id=f'r{i}'))
+                r = 'claimed'
+            except DuplicateExecutionError:
+                r = 'duplicate'
+            with lock:
+                results.append(r)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert sorted(results) == ['claimed', 'duplicate']
+
+
+def test_r5_readback_of_a_different_object_is_not_confirmed(store):
+    """R5: read-back phải xác minh ĐÚNG object vừa tạo; object khác id (dù nội dung giống) → không SUCCESS."""
+    w = MockPlaneWriteAdapter('success')
+    action = make_action(CreateWorkItemPayload(title='R5 wrong object'))
+
+    def other_object(**kw):
+        res = w.read_adapter().get_work_item(**kw)
+        return res.model_copy(update={'data': res.data.model_copy(update={'work_item_id': ITEM})})
+
+    out = run(store, w, action, approve(action), read_adapter=_ProxyReader(w, other_object))
+    assert out.execution.status == ExecutionAttemptStatus.UNKNOWN_RESULT
+    assert out.action_status == ActionStatus.NEEDS_MANUAL_CHECK
+    assert len(create_requests(w)) == 1
+
+
+# ---------------------------------------------------------------- R6: lỗi trace khi đối soát không làm kẹt RECONCILING
+
+def _fail_trace(monkeypatch, phase: str):
+    """Trace store ném OSError cho đúng sự kiện `phase` ('reconciling' | 'reconciled')."""
+    orig = ExecutorStore._insert_trace
+
+    def bad(db, event):
+        if f':{phase}' in event.event_id:
+            raise OSError('trace store unavailable')
+        return orig(db, event)
+
+    monkeypatch.setattr(ExecutorStore, '_insert_trace', staticmethod(bad))
+
+
+def _unknown_attempt(store, w, prior: ActionStatus):
+    """CREATE đã ghi thật, read-back + đối soát đầu lỗi đọc → attempt UNKNOWN_RESULT, action NEEDS_MANUAL_CHECK;
+    prior=UNKNOWN_RESULT mô phỏng process chết giữa finish_execution và đối soát."""
+    action = make_action(CreateWorkItemPayload(title=f'R6 {prior.value}'))
+
+    def boom(**kw):
+        raise ConnectionError('read down')
+
+    out = run(store, w, action, approve(action), read_adapter=_ProxyReader(w, boom))
+    assert out.action_status == ActionStatus.NEEDS_MANUAL_CHECK
+    if prior != ActionStatus.NEEDS_MANUAL_CHECK:
+        store.set_action_status(action.action_id, 1, prior)
+    return action, out.execution.attempt_id
+
+
+@pytest.mark.parametrize('prior', [ActionStatus.NEEDS_MANUAL_CHECK, ActionStatus.UNKNOWN_RESULT])
+@pytest.mark.parametrize('phase', ['reconciling', 'reconciled'])
+def test_r6_trace_failure_during_reconcile_never_leaves_reconciling(store, monkeypatch, phase, prior):
+    w = MockPlaneWriteAdapter('success')
+    action, attempt_id = _unknown_attempt(store, w, prior)
+    before_exec = store.get_execution(attempt_id)
+    traces_before = len(store.list_trace_events(action.action_id))
+    audits_before = audit_types(store, action.action_id)
+    requests_before = list(w.requests)
+
+    _fail_trace(monkeypatch, phase)
+    with pytest.raises(OSError):
+        reconcile_attempt(store, attempt_id, read_adapter=w.read_adapter)
+    monkeypatch.undo()
+
+    # không kẹt RECONCILING, không SUCCESS giả; attempt/audit/trace nhất quán (transaction lỗi đã rollback)
+    assert store.get_action(action.action_id, 1).status == prior
+    assert store.get_execution(attempt_id) == before_exec
+    assert audit_types(store, action.action_id) == audits_before
+    new_phases = trace_phases(store, action.action_id)[traces_before:]
+    # 'reconciling' lỗi → transaction begin rollback, không trace; 'reconciled' lỗi → chỉ còn trace RECONCILING
+    # (append-only, ghi nhận lần bắt đầu), KHÔNG có RECONCILED/audit cho kết quả chưa ghi được
+    assert new_phases == ([] if phase == 'reconciling' else ['RECONCILING'])
+    assert w.requests == requests_before  # không có Plane WRITE mới
+
+    # vẫn đối soát lại được, và đối soát hợp lệ vẫn hoạt động
+    ex = reconcile_attempt(store, attempt_id, read_adapter=w.read_adapter)
+    [created] = items_titled(w, f'R6 {prior.value}')
+    assert ex.readback.reconciliation_status == 'SUCCESS' and ex.readback.confirmed is True
+    assert ex.plane_work_item_id == created['id'] and ex.status == ExecutionAttemptStatus.UNKNOWN_RESULT
+    assert store.get_action(action.action_id, 1).status == ActionStatus.SUCCESS
+    assert audit_types(store, action.action_id)[-1] == 'RECONCILED'
+    assert trace_phases(store, action.action_id)[-2:] == ['RECONCILING', 'RECONCILED']
+    assert len(create_requests(w)) == 1
+
+
+def test_r6_trace_failure_in_auto_reconcile_keeps_honest_unknown_result(store, monkeypatch):
+    """execute_approved_action: ghi xong (UNKNOWN) rồi đối soát tự động gặp lỗi trace → outcome EXECUTED với
+    UNKNOWN_RESULT thật (không ném mất kết quả, không SUCCESS giả); đối soát lại sau đó thành công."""
+    w = MockPlaneWriteAdapter('unknown', unknown_applied=True)
+    action = make_action(CreateWorkItemPayload(title='R6 auto'))
+    _fail_trace(monkeypatch, 'reconciling')
+    out = run(store, w, action, approve(action))
+    monkeypatch.undo()
+    assert out.kind == 'EXECUTED'
+    assert out.execution.status == ExecutionAttemptStatus.UNKNOWN_RESULT and out.reconciliation_status is None
+    assert out.action_status == ActionStatus.UNKNOWN_RESULT
+    assert len(create_requests(w)) == 1
+
+    ex = reconcile_attempt(store, out.execution.attempt_id, read_adapter=w.read_adapter)
+    assert ex.readback.reconciliation_status == 'SUCCESS'
+    assert store.get_action(action.action_id, 1).status == ActionStatus.SUCCESS
+    assert len(create_requests(w)) == 1
+
+
+def test_r6_restore_status_is_conditional(store):
+    action = make_action(CreateWorkItemPayload(title='R6 restore'))
+    store.save_action(action)
+    rnd = ReconcileRound(action.action_id, 1, 1, 'rr-forged', 'att-x')
+    assert store._restore_status_if(action.action_id, 1, expected=ActionStatus.RECONCILING,
+                                   restore_to=ActionStatus.UNKNOWN_RESULT, round=rnd) is False
+    assert store.get_action(action.action_id, 1).status == ActionStatus.APPROVED
+
+
+# ---------------------------------------------------------------- R7: hai worker đối soát cùng attempt (CAS)
+
+def _two_stores(tmp_path):
+    db = tmp_path / 'recon-race.db'
+    return ExecutorStore(db, busy_timeout_s=30), ExecutorStore(db, busy_timeout_s=30)
+
+
+def _snapshot(store, action, attempt_id):
+    return (store.get_action(action.action_id, 1).status, store.get_execution(attempt_id),
+            [(a.event_type, a.result) for a in store.list_audit_events(action.action_id)],
+            [e.event_id for e in store.list_trace_events(action.action_id)
+             if e.payload.get('phase') == 'RECONCILED'])
+
+
+def _mismatch(w):
+    def read(**kw):
+        res = w.read_adapter().get_work_item(**kw)
+        return res.model_copy(update={'data': res.data.model_copy(update={'work_item_id': ITEM})})
+    return read
+
+
+@pytest.mark.parametrize('loser_read', ['connection-error', 'success', 'mismatch'])
+def test_r7_stale_reconciliation_never_overwrites_committed_success(tmp_path, loser_read):
+    """A bắt đầu và đang ĐỌC Plane; B (connection khác) đối soát xong, commit SUCCESS; A đọc xong (lỗi / thành công /
+    sai object) → A không ghi đè gì và trả đúng trạng thái đã lưu."""
+    sa, sb = _two_stores(tmp_path)
+    w = MockPlaneWriteAdapter('success')
+    action, att = _unknown_attempt(sa, w, ActionStatus.NEEDS_MANUAL_CHECK)
+    writes_before = list(w.requests)
+    winner: dict = {}
+
+    def a_read(**kw):
+        winner['exec'] = reconcile_attempt(sb, att, read_adapter=w.read_adapter)  # B chạy trọn trong lúc A đọc
+        winner['state'] = _snapshot(sb, action, att)
+        if loser_read == 'connection-error':
+            raise ConnectionError('A read lost')
+        if loser_read == 'mismatch':
+            return _mismatch(w)(**kw)
+        return w.read_adapter().get_work_item(**kw)
+
+    got = reconcile_attempt(sa, att, read_adapter=_ProxyReader(w, a_read))
+
+    assert winner['exec'].readback.reconciliation_status == 'SUCCESS'
+    after = _snapshot(sa, action, att)
+    assert after == winner['state']                       # attempt, action, audit, trace của bên thắng nguyên vẹn
+    assert after[0] == ActionStatus.SUCCESS
+    assert got == sa.get_execution(att) == winner['exec']  # bên thua trả đúng persisted state
+    assert got.readback.reconciliation_status == 'SUCCESS'
+    assert w.requests == writes_before and len(create_requests(w)) == 1
+    sa.close(), sb.close()
+
+
+def test_r7_loser_with_success_evidence_reports_persisted_manual_check_and_can_retry(tmp_path):
+    """Đảo vai: B đọc sai object → commit NEEDS_MANUAL_CHECK trước; A (đọc đúng) thua race → KHÔNG tự báo SUCCESS,
+    trả NEEDS_MANUAL_CHECK đã lưu. Retry READ-only sau đó vẫn đạt SUCCESS."""
+    sa, sb = _two_stores(tmp_path)
+    w = MockPlaneWriteAdapter('success')
+    action, att = _unknown_attempt(sa, w, ActionStatus.UNKNOWN_RESULT)
+
+    def a_read(**kw):
+        reconcile_attempt(sb, att, read_adapter=_ProxyReader(w, _mismatch(w)))
+        return w.read_adapter().get_work_item(**kw)
+
+    got = reconcile_attempt(sa, att, read_adapter=_ProxyReader(w, a_read))
+    assert got.readback.reconciliation_status == 'NEEDS_MANUAL_CHECK'
+    assert sa.get_action(action.action_id, 1).status == ActionStatus.NEEDS_MANUAL_CHECK
+    assert [e.result for e in sa.list_audit_events(action.action_id)
+            if e.event_type == 'RECONCILED'][-1] == 'NEEDS_MANUAL_CHECK'
+
+    retry = reconcile_attempt(sa, att, read_adapter=w.read_adapter)
+    assert retry.readback.reconciliation_status == 'SUCCESS'
+    assert sa.get_action(action.action_id, 1).status == ActionStatus.SUCCESS
+    assert len(create_requests(w)) == 1
+    sa.close(), sb.close()
+
+
+@pytest.mark.parametrize('who_fails', ['late-worker', 'loser'])
+def test_r7_trace_exception_in_one_worker_keeps_consistent_state(tmp_path, monkeypatch, who_fails):
+    """Một worker gặp OSError khi ghi trace RECONCILED:
+    - late-worker: B vào sau (A đã đặt RECONCILING), ghi trace lỗi → B rollback và KHÔNG hoàn trạng thái của A;
+      A sau đó ghi SUCCESS bình thường.
+    - loser: B commit SUCCESS, rồi trace của A bị cài lỗi → A thua CAS trước khi ghi trace: không lỗi, không ghi đè."""
+    sa, sb = _two_stores(tmp_path)
+    w = MockPlaneWriteAdapter('success')
+    action, att = _unknown_attempt(sa, w, ActionStatus.NEEDS_MANUAL_CHECK)
+    orig = ExecutorStore._insert_trace
+    armed = {'on': False}
+
+    def flaky(db, event):
+        if armed['on'] and ':reconciled:' in event.event_id:
+            armed['on'] = False
+            raise OSError('trace store unavailable')
+        return orig(db, event)
+
+    monkeypatch.setattr(ExecutorStore, '_insert_trace', staticmethod(flaky))
+    b_error: list = []
+
+    def a_read(**kw):
+        if who_fails == 'late-worker':
+            armed['on'] = True
+            with pytest.raises(OSError):
+                reconcile_attempt(sb, att, read_adapter=w.read_adapter)
+            b_error.append('raised')
+            assert sb.get_action(action.action_id, 1).status == ActionStatus.RECONCILING  # A vẫn đang đối soát
+        else:
+            reconcile_attempt(sb, att, read_adapter=w.read_adapter)
+            armed['on'] = True
+        return w.read_adapter().get_work_item(**kw)
+
+    got = reconcile_attempt(sa, att, read_adapter=_ProxyReader(w, a_read))
+    monkeypatch.undo()
+    assert got.readback.reconciliation_status == 'SUCCESS'
+    assert sa.get_action(action.action_id, 1).status == ActionStatus.SUCCESS
+    assert got == sa.get_execution(att)
+    succ = [e for e in sa.list_audit_events(action.action_id) if e.event_type == 'RECONCILED' and e.result == 'SUCCESS']
+    assert len(succ) == 1
+    assert b_error == (['raised'] if who_fails == 'late-worker' else [])
+    assert len(create_requests(w)) == 1
+    sa.close(), sb.close()
+
+
+def test_r7_threads_two_connections_controlled_interleaving(tmp_path):
+    """Hai thread thật, hai connection SQLite; thứ tự ép bằng Event (không sleep): A vào bước đọc → B đối soát xong
+    SUCCESS → A đọc lỗi. Kết quả cuối vẫn SUCCESS, A trả persisted state."""
+    sa, sb = _two_stores(tmp_path)
+    w = MockPlaneWriteAdapter('success')
+    action, att = _unknown_attempt(sa, w, ActionStatus.NEEDS_MANUAL_CHECK)
+    a_reading, b_done = threading.Event(), threading.Event()
+    result: dict = {}
+
+    def a_read(**kw):
+        a_reading.set()
+        assert b_done.wait(60)
+        raise ConnectionError('A read lost')
+
+    def worker_a():
+        try:
+            result['a'] = reconcile_attempt(sa, att, read_adapter=_ProxyReader(w, a_read))
+        except BaseException as exc:  # noqa: BLE001
+            result['a_err'] = exc
+
+    t = threading.Thread(target=worker_a)
+    t.start()
+    assert a_reading.wait(60)
+    result['b'] = reconcile_attempt(sb, att, read_adapter=w.read_adapter)
+    b_done.set()
+    t.join(60)
+    assert 'a_err' not in result
+    assert result['b'].readback.reconciliation_status == 'SUCCESS'
+    assert result['a'] == sa.get_execution(att) == result['b']
+    assert sa.get_action(action.action_id, 1).status == ActionStatus.SUCCESS
+    assert len(create_requests(w)) == 1
+    sa.close(), sb.close()
+
+
+def test_r7_record_reconciliation_cas_is_enforced_in_store(store):
+    """Gọi thẳng store: action không ở expect_action_status → không ghi gì, trả Execution đã lưu."""
+    w = MockPlaneWriteAdapter('success')
+    action, att = _unknown_attempt(store, w, ActionStatus.NEEDS_MANUAL_CHECK)
+    ctx = TraceContext(trace_id='t', run_id='r')
+    _, _, rnd = store._begin_reconciliation(att, ctx=ctx)
+    store.set_action_status(action.action_id, 1, ActionStatus.NEEDS_MANUAL_CHECK)  # bên khác đã kết luận
+    before = _snapshot(store, action, att)
+    rb = ReadbackResult(confirmed=None, checked_at=NOW, reconciliation_status='RETRY_ALLOWED')
+    got = store._record_reconciliation(att, readback=rb, ctx=ctx, expect_action_status=ActionStatus.RECONCILING,
+                                      round=rnd)
+    assert got == store.get_execution(att)
+    assert _snapshot(store, action, att) == before
+    with pytest.raises(ValueError):  # RECONCILING bắt buộc có token
+        store.record_reconciliation(att, readback=rb, ctx=ctx, expect_action_status=ActionStatus.RECONCILING)
+
+
+# ---------------------------------------------------------------- R8: ABA giữa các vòng đối soát (fencing token)
+
+def _reconciled_audits(store, action):
+    return [e.result for e in store.list_audit_events(action.action_id) if e.event_type == 'RECONCILED']
+
+
+def _aba(tmp_path, monkeypatch, a_result: str, c_result: str, *, a_trace_fails: bool = False):
+    """Ba connection SQLite, thứ tự ép bằng Event (không sleep):
+    A (vòng cũ) bắt đầu, đọc xong → [B cùng vòng kết thúc vòng bằng NEEDS_MANUAL_CHECK] → [C mở vòng MỚI, đang đọc]
+    → A cố ghi kết quả vòng cũ → C ghi kết quả của mình."""
+    db = tmp_path / 'aba.db'
+    sa, sb, sc = (ExecutorStore(db, busy_timeout_s=30) for _ in range(3))
+    w = MockPlaneWriteAdapter('success')
+    action, att = _unknown_attempt(sa, w, ActionStatus.NEEDS_MANUAL_CHECK)
+    audits_before = _reconciled_audits(sa, action)
+    c_reading, a_done = threading.Event(), threading.Event()
+    out: dict = {}
+    orig = ExecutorStore._insert_trace
+    armed = {'on': False}
+
+    def flaky(db_, event):  # chỉ connection của A (worker vòng cũ) gặp lỗi trace
+        if armed['on'] and db_ is sa._conn and ':reconciled:' in event.event_id:
+            armed['on'] = False
+            raise OSError('trace store unavailable')
+        return orig(db_, event)
+
+    monkeypatch.setattr(ExecutorStore, '_insert_trace', staticmethod(flaky))
+
+    def read_as(kind, **kw):
+        if kind == 'success':
+            return w.read_adapter().get_work_item(**kw)
+        raise ConnectionError('read lost')
+
+    def c_read(**kw):
+        c_reading.set()
+        assert a_done.wait(60)
+        return read_as(c_result, **kw)
+
+    def worker_c():
+        try:
+            out['c'] = reconcile_attempt(sc, att, read_adapter=_ProxyReader(w, c_read))
+        except BaseException as exc:  # noqa: BLE001
+            out['c_err'] = exc
+
+    tc = threading.Thread(target=worker_c)
+
+    def a_read(**kw):
+        res = read_as('success', **kw) if a_result == 'success' else None   # A đã tính xong read-back
+        out['b'] = reconcile_attempt(sb, att, read_adapter=_ProxyReader(w, lambda **k: read_as('error', **k)))
+        tc.start()
+        assert c_reading.wait(60)                                           # C đã mở vòng mới và đang đọc
+        armed['on'] = a_trace_fails
+        if res is None:
+            raise ConnectionError('A read lost')
+        return res
+
+    try:
+        out['a'] = reconcile_attempt(sa, att, read_adapter=_ProxyReader(w, a_read))
+    except BaseException as exc:  # noqa: BLE001
+        out['a_err'] = exc
+    a_done.set()
+    tc.join(60)
+    monkeypatch.undo()
+    return sa, sb, sc, w, action, att, audits_before, out
+
+
+@pytest.mark.parametrize('a_result, c_result, a_trace_fails', [
+    ('success', 'error', False),     # probe A: A cũ SUCCESS, vòng mới NEEDS_MANUAL_CHECK
+    ('error', 'success', False),     # probe B: A cũ NEEDS_MANUAL_CHECK, vòng mới SUCCESS
+    ('success', 'success', True),    # probe C: A cũ lỗi trace rồi cố hoàn trạng thái của vòng mới
+    ('error', 'error', True),
+], ids=['old-success-new-manual', 'old-manual-new-success', 'old-trace-fail-new-success', 'old-trace-fail-new-manual'])
+def test_r8_old_round_worker_is_fenced_from_new_round(tmp_path, monkeypatch, a_result, c_result, a_trace_fails):
+    sa, sb, sc, w, action, att, audits_before, out = _aba(tmp_path, monkeypatch, a_result, c_result,
+                                                          a_trace_fails=a_trace_fails)
+    expect_c = 'SUCCESS' if c_result == 'success' else 'NEEDS_MANUAL_CHECK'
+    assert 'c_err' not in out
+    assert out['b'].readback.reconciliation_status == 'NEEDS_MANUAL_CHECK'
+    # vòng mới (C) commit được kết quả CỦA MÌNH, caller C nhận đúng persisted state
+    assert out['c'].readback.reconciliation_status == expect_c
+    assert out['c'] == sa.get_execution(att)
+    assert sa.get_action(action.action_id, 1).status == ActionStatus(expect_c)
+    # A (vòng cũ) không ghi gì: chỉ có RECONCILED của B và C
+    assert _reconciled_audits(sa, action) == audits_before + ['NEEDS_MANUAL_CHECK', expect_c]
+    reconciled_traces = [e for e in sa.list_trace_events(action.action_id) if e.payload.get('phase') == 'RECONCILED']
+    assert len(reconciled_traces) == len(audits_before) + 2
+    # A không tự báo kết quả cũ là kết quả đã commit
+    if 'a' in out:
+        assert out['a'].readback.reconciliation_status == 'NEEDS_MANUAL_CHECK'  # persisted lúc A trả về (của B)
+    else:
+        assert isinstance(out['a_err'], OSError)
+    assert len(create_requests(w)) == 1
+    for s in (sa, sb, sc):
+        s.close()
+
+
+def _rounds(store, action):
+    with store._lock:
+        rows = store._conn.execute('SELECT generation, round_id FROM reconciliation_rounds WHERE action_id=?'
+                                   ' ORDER BY generation', (action.action_id,)).fetchall()
+    return [(r['generation'], r['round_id']) for r in rows]
+
+
+def test_r8_same_round_workers_share_token_and_compete_by_cas(tmp_path):
+    """Worker vào khi action đã RECONCILING THAM GIA vòng hiện tại (cùng token); bên commit trước thắng bằng CAS."""
+    sa, sb = _two_stores(tmp_path)
+    w = MockPlaneWriteAdapter('success')
+    action, att = _unknown_attempt(sa, w, ActionStatus.NEEDS_MANUAL_CHECK)
+    ctx = TraceContext(trace_id='t', run_id='r')
+    _, _, ra = sa._begin_reconciliation(att, ctx=ctx)
+    _, before_b, rb_ = sb._begin_reconciliation(att, ctx=ctx)
+    assert ra == rb_ and before_b.status == ActionStatus.RECONCILING
+    ok = ReadbackResult(confirmed=True, checked_at=NOW, reconciliation_status='SUCCESS')
+    manual = ReadbackResult(confirmed=None, checked_at=NOW, reconciliation_status='NEEDS_MANUAL_CHECK')
+    won = sb._record_reconciliation(att, readback=ok, ctx=ctx, expect_action_status=ActionStatus.RECONCILING, round=rb_)
+    lost = sa._record_reconciliation(att, readback=manual, ctx=ctx, expect_action_status=ActionStatus.RECONCILING,
+                                    round=ra)
+    assert won.readback.reconciliation_status == 'SUCCESS' and lost == won == sa.get_execution(att)
+    assert sa.get_action(action.action_id, 1).status == ActionStatus.SUCCESS
+    sa.close(), sb.close()
+
+
+def test_r8_token_never_reused_across_rounds_and_forged_token_is_fenced(store):
+    """NEEDS_MANUAL_CHECK → RECONCILING nhiều lần: mỗi lần một generation mới, round_id khác; token cũ/giả bị fence."""
+    w = MockPlaneWriteAdapter('success')
+    action, att = _unknown_attempt(store, w, ActionStatus.NEEDS_MANUAL_CHECK)
+    ctx = TraceContext(trace_id='t', run_id='r')
+    manual = ReadbackResult(confirmed=None, checked_at=NOW, reconciliation_status='NEEDS_MANUAL_CHECK')
+    tokens = []
+    for _ in range(3):
+        _, _, rnd = store._begin_reconciliation(att, ctx=ctx)
+        tokens.append(rnd)
+        store._record_reconciliation(att, readback=manual, ctx=ctx, expect_action_status=ActionStatus.RECONCILING,
+                                    round=rnd)
+    gens = [t.generation for t in tokens]
+    assert gens == sorted(set(gens)) and len({t.round_id for t in tokens}) == 3
+    assert [g for g, _ in _rounds(store, action)][-3:] == gens
+
+    _, _, current = store._begin_reconciliation(att, ctx=ctx)
+    before = _snapshot(store, action, att)
+    ok = ReadbackResult(confirmed=True, checked_at=NOW, reconciliation_status='SUCCESS')
+    forged = [tokens[-1],                                                            # token vòng cũ
+              ReconcileRound(current.action_id, 1, current.generation, 'rr-forged', att),  # đúng generation, sai id
+              ReconcileRound(current.action_id, 1, current.generation + 1, 'rr-future', att)]
+    for bad in forged:
+        got = store._record_reconciliation(att, readback=ok, ctx=ctx, expect_action_status=ActionStatus.RECONCILING,
+                                          round=bad)
+        assert got == store.get_execution(att)
+        assert store._restore_status_if(action.action_id, 1, expected=ActionStatus.RECONCILING,
+                                       restore_to=ActionStatus.NEEDS_MANUAL_CHECK, round=bad) is False
+        assert _snapshot(store, action, att) == before
+    assert store.get_action(action.action_id, 1).status == ActionStatus.RECONCILING
+    with pytest.raises(Exception, match='append-only'):  # bảng round append-only (trigger)
+        with store.transaction() as db:
+            db.execute('DELETE FROM reconciliation_rounds')
+
+
+def test_r8_begin_rollback_issues_no_token(store, monkeypatch):
+    """Trace RECONCILING lỗi → transaction mở vòng rollback: không có round mới, trạng thái không đổi."""
+    w = MockPlaneWriteAdapter('success')
+    action, att = _unknown_attempt(store, w, ActionStatus.NEEDS_MANUAL_CHECK)
+    rounds_before = _rounds(store, action)
+    _fail_trace(monkeypatch, 'reconciling')
+    with pytest.raises(OSError):
+        reconcile_attempt(store, att, read_adapter=w.read_adapter)
+    monkeypatch.undo()
+    assert _rounds(store, action) == rounds_before
+    assert store.get_action(action.action_id, 1).status == ActionStatus.NEEDS_MANUAL_CHECK
+
+
+def test_r8_retry_after_crash_joins_current_round_and_commits(store):
+    """Worker mở vòng rồi chết (không record) → action RECONCILING. reconcile_attempt sau đó tham gia ĐÚNG vòng hiện
+    tại và commit được; không mở vòng mới, không ghi Plane."""
+    w = MockPlaneWriteAdapter('success')
+    action, att = _unknown_attempt(store, w, ActionStatus.NEEDS_MANUAL_CHECK)
+    _, _, crashed = store._begin_reconciliation(att, ctx=TraceContext(trace_id='t', run_id='crashed'))
+    assert store.get_action(action.action_id, 1).status == ActionStatus.RECONCILING
+
+    ex = reconcile_attempt(store, att, read_adapter=w.read_adapter)
+    assert ex.readback.reconciliation_status == 'SUCCESS'
+    assert store.get_action(action.action_id, 1).status == ActionStatus.SUCCESS
+    assert _rounds(store, action)[-1] == (crashed.generation, crashed.round_id)
+    assert len(create_requests(w)) == 1
+
+
+def test_r8_migrates_v1_database_without_losing_data(tmp_path):
+    """DB v1 (chưa có reconciliation_rounds), action đang RECONCILING dở → mở lại bằng code mới: bảng được tạo,
+    schema_version = 2, dữ liệu cũ nguyên vẹn, đối soát chạy được với vòng generation 1."""
+    from executor.store import DB_SCHEMA_VERSION
+    db = tmp_path / 'legacy.db'
+    w = MockPlaneWriteAdapter('success')
+    with ExecutorStore(db) as s:
+        action, att = _unknown_attempt(s, w, ActionStatus.NEEDS_MANUAL_CHECK)
+        s.set_action_status(action.action_id, 1, ActionStatus.RECONCILING)  # crash giữa vòng dưới code v1
+        with s._lock:  # hạ về đúng hình dạng v1
+            s._conn.executescript("DROP TABLE reconciliation_rounds;"
+                                  " UPDATE schema_meta SET value='1' WHERE key='db_schema_version';")
+        legacy = (s.get_execution(att), [a.audit_id for a in s.list_audit_events(action.action_id)],
+                  [e.event_id for e in s.list_trace_events(action.action_id)])
+
+    with ExecutorStore(db) as s:
+        with s._lock:
+            tables = {r[0] for r in s._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            version = s._conn.execute("SELECT value FROM schema_meta WHERE key='db_schema_version'").fetchone()[0]
+        assert 'reconciliation_rounds' in tables and version == str(DB_SCHEMA_VERSION) == '2'
+        assert (s.get_execution(att), [a.audit_id for a in s.list_audit_events(action.action_id)]) == legacy[:2]
+        assert [e.event_id for e in s.list_trace_events(action.action_id)] == legacy[2]
+        assert s.get_action(action.action_id, 1).status == ActionStatus.RECONCILING
+
+        ex = reconcile_attempt(s, att, read_adapter=w.read_adapter)
+        assert ex.readback.reconciliation_status == 'SUCCESS'
+        assert [g for g, _ in _rounds(s, action)] == [1]
+    with ExecutorStore(db) as s:  # mở lại lần nữa: idempotent, không hạ version
+        with s._lock:
+            assert s._conn.execute("SELECT value FROM schema_meta WHERE key='db_schema_version'").fetchone()[0] == '2'
+    assert len(create_requests(w)) == 1
+
+
+# ---------------------------------------------------------------- R9: gắn read-back với vòng (ranh giới bảo đảm)
+# Phạm vi bảo đảm:
+#   SERVICE (ranh giới được hỗ trợ — reconcile_attempt): GUARANTEED — token cấp trước lần đọc duy nhất, read-back chỉ từ
+#     lần đọc đó, commit đúng token đó; không nhận token/read-back từ caller.
+#   STORE công khai: không có API mở vòng / commit kết quả vòng; record_reconciliation từ chối expect RECONCILING.
+#   STORE nội bộ (_begin/_record/_restore): NOT GUARANTEED về nguồn gốc read-back — chỉ fence token; caller là code
+#     backend tin cậy của executor (test bên dưới ghi nhận rõ giới hạn này).
+
+def test_r9_public_store_api_cannot_commit_round_results(store):
+    w = MockPlaneWriteAdapter('success')
+    action, att = _unknown_attempt(store, w, ActionStatus.NEEDS_MANUAL_CHECK)
+    before = _snapshot(store, action, att)
+    for name in ('begin_reconciliation', 'restore_status_if'):
+        assert not hasattr(store, name)
+    ok = ReadbackResult(confirmed=True, checked_at=NOW, reconciliation_status='SUCCESS')
+    with pytest.raises(ValueError, match='reconcile_attempt'):
+        store.record_reconciliation(att, readback=ok, ctx=TraceContext(trace_id='t', run_id='r'),
+                                    expect_action_status=ActionStatus.RECONCILING)
+    assert _snapshot(store, action, att) == before
+    import executor
+    assert 'ReconcileRound' not in executor.store.__all__ and not hasattr(executor, 'ReconcileRound')
+
+
+def test_r9_supported_worker_path_takes_no_token_or_readback_from_caller():
+    import inspect
+    params = set(inspect.signature(reconcile_attempt).parameters)
+    assert not params & {'round', 'rnd', 'token', 'readback', 'rb', 'generation'}
+
+
+def test_r9_codex_probe_through_service_old_success_is_never_committed_with_new_token(tmp_path):
+    """Kịch bản Codex qua ranh giới được hỗ trợ: A đọc SUCCESS ở gen N rồi bị bỏ lại; B kết thúc vòng bằng
+    NEEDS_MANUAL_CHECK; C mở gen N+1. Cách DUY NHẤT để A có token mới là gọi lại reconcile_attempt — lời gọi đó ĐỌC LẠI
+    Plane dưới token mới (giờ lỗi) → commit NEEDS_MANUAL_CHECK, KHÔNG phải SUCCESS cũ; không có audit SUCCESS giả."""
+    sa, sb, sc = (ExecutorStore(tmp_path / 'r9.db', busy_timeout_s=30) for _ in range(3))
+    w = MockPlaneWriteAdapter('success')
+    action, att = _unknown_attempt(sa, w, ActionStatus.NEEDS_MANUAL_CHECK)
+    audits_before = _reconciled_audits(sa, action)
+    gens_at_read: list[int] = []
+
+    def down(**kw):
+        raise ConnectionError('Plane down')
+
+    def a_first(**kw):
+        stale = w.read_adapter().get_work_item(**kw)           # A có read-back SUCCESS của vòng cũ
+        reconcile_attempt(sb, att, read_adapter=_ProxyReader(w, down))      # B: vòng cũ kết thúc NEEDS_MANUAL
+        sc._begin_reconciliation(att, ctx=TraceContext(trace_id='c', run_id='c'))  # C mở vòng mới (rồi chết)
+        return stale
+
+    first = reconcile_attempt(sa, att, read_adapter=_ProxyReader(w, a_first))
+    assert first.readback.reconciliation_status == 'NEEDS_MANUAL_CHECK'     # A bị fence, trả persisted của B
+    assert sa.get_action(action.action_id, 1).status == ActionStatus.RECONCILING  # vòng của C đang mở
+
+    def a_again(**kw):
+        gens_at_read.append(_rounds(sa, action)[-1][0])
+        return down(**kw)
+
+    again = reconcile_attempt(sa, att, read_adapter=_ProxyReader(w, a_again))   # A tham gia vòng C, đọc LẠI
+    assert again.readback.reconciliation_status == 'NEEDS_MANUAL_CHECK'
+    assert sa.get_action(action.action_id, 1).status == ActionStatus.NEEDS_MANUAL_CHECK
+    assert _reconciled_audits(sa, action) == audits_before + ['NEEDS_MANUAL_CHECK', 'NEEDS_MANUAL_CHECK']
+    last = [e for e in sa.list_trace_events(action.action_id) if e.payload.get('phase') == 'RECONCILED'][-1]
+    assert gens_at_read == [last.payload['round_generation']]               # commit đúng vòng của lần đọc
+    assert len(create_requests(w)) == 1
+    for s in (sa, sb, sc):
+        s.close()
+
+
+def test_r9_every_service_commit_is_bound_to_a_read_made_under_that_round(store):
+    """Qua nhiều vòng: mỗi RECONCILED do reconcile_attempt ghi mang round_generation == vòng hiện hành TẠI lúc đọc."""
+    w = MockPlaneWriteAdapter('success')
+    action, att = _unknown_attempt(store, w, ActionStatus.NEEDS_MANUAL_CHECK)
+    seen: list[int] = []
+
+    def reader(kind):
+        def read(**kw):
+            assert store.get_action(action.action_id, 1).status == ActionStatus.RECONCILING
+            seen.append(_rounds(store, action)[-1][0])
+            if kind == 'down':
+                raise ConnectionError('down')
+            return w.read_adapter().get_work_item(**kw)
+        return read
+
+    n_before = len([e for e in store.list_trace_events(action.action_id) if e.payload.get('phase') == 'RECONCILED'])
+    for kind in ('down', 'down', 'ok'):
+        reconcile_attempt(store, att, read_adapter=_ProxyReader(w, reader(kind)))
+    committed = [e.payload['round_generation'] for e in store.list_trace_events(action.action_id)
+                 if e.payload.get('phase') == 'RECONCILED'][n_before:]
+    assert committed == seen and len(set(seen)) == 3
+    assert store.get_action(action.action_id, 1).status == ActionStatus.SUCCESS
+    assert len(create_requests(w)) == 1
+
+
+def test_r9_trusted_backend_assumption_internal_primitive_cannot_prove_provenance(store):
+    """GIỚI HẠN ĐÃ BIẾT (không phải bảo đảm): primitive NỘI BỘ chỉ fence token — nếu code backend tự ghép read-back cũ với
+    token mới hợp lệ (đúng probe Codex ở tầng store), store không thể phân biệt. Ranh giới được hỗ trợ là
+    reconcile_attempt (các test R9 ở trên). Test này khóa giả định để thay đổi sau này phải xem lại có chủ đích."""
+    w = MockPlaneWriteAdapter('success')
+    action, att = _unknown_attempt(store, w, ActionStatus.NEEDS_MANUAL_CHECK)
+    ctx = TraceContext(trace_id='t', run_id='r')
+    _, _, old = store._begin_reconciliation(att, ctx=ctx)
+    stale = ReadbackResult(confirmed=True, checked_at=NOW, reconciliation_status='SUCCESS')   # đọc ở vòng `old`
+    store._record_reconciliation(att, readback=ReadbackResult(confirmed=None, checked_at=NOW,
+                                 reconciliation_status='NEEDS_MANUAL_CHECK'), ctx=ctx,
+                                 expect_action_status=ActionStatus.RECONCILING, round=old)
+    _, _, new = store._begin_reconciliation(att, ctx=ctx)
+    assert new.generation == old.generation + 1
+    got = store._record_reconciliation(att, readback=stale, ctx=ctx, expect_action_status=ActionStatus.RECONCILING,
+                                       round=new)
+    assert got.readback.reconciliation_status == 'SUCCESS'  # được chấp nhận: trách nhiệm của caller nội bộ tin cậy

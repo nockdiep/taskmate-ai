@@ -45,7 +45,7 @@ from shared.models import (
     ReviewDecision,
 )
 
-DB_SCHEMA_VERSION = 1
+DB_SCHEMA_VERSION = 2  # v2: reconciliation_rounds (fencing token, WI-14 R8)
 DEFAULT_ACTOR_REF = 'system:f08-executor'
 
 SCHEMA_SQL = """
@@ -140,6 +140,23 @@ CREATE TABLE IF NOT EXISTS audit_events (
 );
 CREATE INDEX IF NOT EXISTS ix_audit_action ON audit_events (action_id, revision, occurred_at);
 
+-- v2 (WI-14 R8): fencing token cho vòng đối soát. Append-only; vòng hiện tại = generation lớn nhất của
+-- (action_id, revision). PRIMARY KEY + generation đơn điệu → token không bao giờ tái sử dụng.
+CREATE TABLE IF NOT EXISTS reconciliation_rounds (
+    action_id  TEXT    NOT NULL,
+    revision   INTEGER NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation >= 1),
+    round_id   TEXT    NOT NULL UNIQUE,
+    attempt_id TEXT    NOT NULL REFERENCES executions (attempt_id),
+    started_at TEXT    NOT NULL,
+    PRIMARY KEY (action_id, revision, generation),
+    FOREIGN KEY (action_id, revision) REFERENCES actions (action_id, revision)
+);
+CREATE TRIGGER IF NOT EXISTS trg_rounds_no_update BEFORE UPDATE ON reconciliation_rounds
+BEGIN SELECT RAISE(ABORT, 'reconciliation_rounds is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS trg_rounds_no_delete BEFORE DELETE ON reconciliation_rounds
+BEGIN SELECT RAISE(ABORT, 'reconciliation_rounds is append-only'); END;
+
 CREATE TRIGGER IF NOT EXISTS trg_approvals_consume_once
 BEFORE UPDATE OF consumed_at ON approvals
 WHEN OLD.consumed_at IS NOT NULL
@@ -173,6 +190,10 @@ _FINAL_TO_ACTION_STATUS = {
     ExecutionAttemptStatus.UNKNOWN_RESULT: ActionStatus.UNKNOWN_RESULT,
     ExecutionAttemptStatus.FAILED: ActionStatus.FAILED,
 }
+_REOPENABLE_ACTION_STATUSES = frozenset({ActionStatus.RETRY_ALLOWED.value, ActionStatus.FAILED.value})
+"""Trạng thái của một revision ĐÃ claim cho phép revision mới cùng action_id được claim: chứng minh chưa ghi gì."""
+_RECONCILABLE_ACTION_STATUSES = frozenset({ActionStatus.UNKNOWN_RESULT, ActionStatus.RECONCILING,
+                                           ActionStatus.NEEDS_MANUAL_CHECK})
 _RECONCILE_TO_ACTION_STATUS = {
     'SUCCESS': ActionStatus.SUCCESS,
     'RETRY_ALLOWED': ActionStatus.RETRY_ALLOWED,
@@ -220,6 +241,18 @@ class TraceContext:
     run_id: str
     actor_ref: str = DEFAULT_ACTOR_REF
     thread_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ReconcileRound:
+    """Fencing token của MỘT vòng đối soát, do `_begin_reconciliation` cấp trong transaction mở vòng. NỘI BỘ executor.
+    Hợp lệ khi và chỉ khi trùng nguyên bộ (kể cả round_id ngẫu nhiên) với vòng hiện tại trong DB."""
+
+    action_id: str
+    revision: int
+    generation: int
+    round_id: str
+    attempt_id: str
 
 
 @dataclass(frozen=True)
@@ -292,10 +325,14 @@ class ExecutorStore:
         return cls(path, **kwargs)
 
     def init_schema(self) -> None:
+        """Tạo schema / migrate DB cũ. Migration chỉ CỘNG thêm (v1 → v2: bảng reconciliation_rounds + trigger,
+        tạo bằng IF NOT EXISTS) — không ALTER/DROP, không đụng dữ liệu cũ; chạy lại nhiều lần an toàn."""
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
-            self._conn.execute('INSERT OR IGNORE INTO schema_meta (key, value) VALUES (?, ?)',
-                               ('db_schema_version', str(DB_SCHEMA_VERSION)))
+            self._conn.execute(
+                'INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value'
+                ' WHERE CAST(schema_meta.value AS INTEGER) < CAST(excluded.value AS INTEGER)',
+                ('db_schema_version', str(DB_SCHEMA_VERSION)))
 
     def close(self) -> None:
         with self._lock:
@@ -357,6 +394,28 @@ class ExecutorStore:
                          (ActionStatus(status).value, _ts(self._now()), action_id, revision))
         if cur.rowcount != 1:
             raise StoreError(ErrorCode.NOT_FOUND, 'không tìm thấy action/revision')
+
+    def invalidate_if_unclaimed(self, action_id: str, revision: int, status: ActionStatus) -> ActionStatus | None:
+        """NGUYÊN TỬ: revision đang APPROVED và chưa claim → `status` (INVALIDATED/EXPIRED); INVALIDATED còn đặt
+        approvals.invalidated_at (D20) cho approval chưa dùng. Đã claim / không còn APPROVED → None, không đổi gì
+        (không bao giờ ghi đè EXECUTING/SUCCESS của một request khác đang hoặc đã thực thi)."""
+        status = ActionStatus(status)
+        if status not in (ActionStatus.INVALIDATED, ActionStatus.EXPIRED):
+            raise ValueError('chỉ chuyển sang INVALIDATED hoặc EXPIRED')
+        now_s = _ts(self._now())
+        with self.transaction() as db:
+            row = db.execute('SELECT status FROM actions WHERE action_id=? AND revision=?',
+                             (action_id, revision)).fetchone()
+            if row is None or row['status'] != ActionStatus.APPROVED.value:
+                return None
+            if db.execute('SELECT 1 FROM execution_claims WHERE action_id=? AND revision=?',
+                          (action_id, revision)).fetchone():
+                return None
+            self._set_action_status(db, action_id, revision, status)
+            if status == ActionStatus.INVALIDATED:
+                db.execute('UPDATE approvals SET invalidated_at=? WHERE action_id=? AND revision=?'
+                           ' AND consumed_at IS NULL AND invalidated_at IS NULL', (now_s, action_id, revision))
+        return status
 
     def get_action(self, action_id: str, revision: int) -> ProposedAction | None:
         with self._lock:
@@ -430,6 +489,15 @@ class ExecutorStore:
                     raise _reject(f'action không ở trạng thái APPROVED ({action.status.value})')
                 if not action.hash_is_valid():
                     raise _reject('payload_hash của action không khớp nội dung')
+                # action_id là khóa nghiệp vụ (SPEC §8): revision khác chỉ được thực thi khi mọi revision đã claim
+                # trước đó kết thúc mà CHẮC CHẮN chưa ghi gì (RETRY_ALLOWED sau đối soát, hoặc FAILED dứt khoát).
+                for other in db.execute(
+                        'SELECT a.revision, a.status FROM execution_claims c JOIN actions a'
+                        ' ON a.action_id = c.action_id AND a.revision = c.revision'
+                        ' WHERE c.action_id=? AND c.revision<>?', (action_id, revision)).fetchall():
+                    if other['status'] not in _REOPENABLE_ACTION_STATUSES:
+                        raise _duplicate(f'revision {other["revision"]} của action này đã/đang thực thi '
+                                         f'({other["status"]}) — chặn ghi đúp')
 
                 prow = db.execute('SELECT data, consumed_at, invalidated_at FROM approvals WHERE approval_id=?',
                                   (approval_id,)).fetchone()
@@ -581,26 +649,123 @@ class ExecutorStore:
                 occurred_at=now))
         return finished
 
-    def record_reconciliation(self, attempt_id: str, *, readback: ReadbackResult, ctx: TraceContext) -> Execution:
-        """Ghi kết quả đối soát cho attempt ĐÃ kết thúc (thường UNKNOWN_RESULT/PARTIAL_SUCCESS).
+    @staticmethod
+    def _current_round(db: sqlite3.Connection, action_id: str, revision: int) -> ReconcileRound | None:
+        row = db.execute('SELECT action_id, revision, generation, round_id, attempt_id FROM reconciliation_rounds'
+                         ' WHERE action_id=? AND revision=? ORDER BY generation DESC LIMIT 1',
+                         (action_id, revision)).fetchone()
+        return None if row is None else ReconcileRound(row['action_id'], row['revision'], row['generation'],
+                                                       row['round_id'], row['attempt_id'])
+
+    @classmethod
+    def _holds_current_round(cls, db: sqlite3.Connection, rnd: ReconcileRound) -> bool:
+        return cls._current_round(db, rnd.action_id, rnd.revision) == rnd
+
+    def _begin_reconciliation(self, attempt_id: str, *,
+                             ctx: TraceContext) -> tuple[Execution, ProposedAction, ReconcileRound]:
+        """NGUYÊN TỬ (một BEGIN IMMEDIATE): kiểm tra attempt UNKNOWN_RESULT + action ∈ {UNKNOWN_RESULT, RECONCILING,
+        NEEDS_MANUAL_CHECK}; cấp/nhận fencing token của VÒNG đối soát; chuyển action → RECONCILING; ghi trace. Lỗi bất
+        kỳ → rollback (không cấp token, không đổi trạng thái).
+
+        Vòng (fencing token = ReconcileRound):
+        - action UNKNOWN_RESULT / NEEDS_MANUAL_CHECK → RECONCILING: MỞ VÒNG MỚI, generation = max + 1 (đơn điệu, không
+          bao giờ tái sử dụng; round_id ngẫu nhiên). Mọi worker của vòng trước bị fence.
+        - action đã RECONCILING và có vòng hiện tại: THAM GIA vòng đó (cùng token) — worker cùng vòng cạnh tranh commit
+          bằng CAS; đây cũng là đường retry sau crash (worker chết giữa vòng).
+        - action RECONCILING nhưng chưa có vòng (DB cũ trước migration): mở vòng mới.
+        Trả (attempt, action TRƯỚC khi chuyển, token). Token chỉ do store cấp; caller không tự tạo được token hợp lệ."""
+        now = self._now()
+        with self.transaction() as db:
+            execution = self._load_execution(db, attempt_id)
+            if execution.status != ExecutionAttemptStatus.UNKNOWN_RESULT:
+                raise StoreError(ErrorCode.VALIDATION_FAILED, 'chỉ đối soát attempt UNKNOWN_RESULT')
+            action = self._load_action(db, execution.action_id, execution.revision)
+            if action.status not in _RECONCILABLE_ACTION_STATUSES:
+                raise StoreError(ErrorCode.VALIDATION_FAILED,
+                                 f'action đã ở trạng thái {action.status.value}, không đối soát lại')
+            rnd = self._current_round(db, action.action_id, action.revision)
+            joined = action.status == ActionStatus.RECONCILING and rnd is not None
+            if not joined:
+                rnd = ReconcileRound(action.action_id, action.revision, (rnd.generation if rnd else 0) + 1,
+                                     f'rr-{uuid.uuid4().hex}', attempt_id)
+                db.execute('INSERT INTO reconciliation_rounds (action_id, revision, generation, round_id, attempt_id,'
+                           ' started_at) VALUES (?,?,?,?,?,?)',
+                           (rnd.action_id, rnd.revision, rnd.generation, rnd.round_id, attempt_id, _ts(now)))
+            if action.status != ActionStatus.RECONCILING:
+                self._set_action_status(db, action.action_id, action.revision, ActionStatus.RECONCILING)
+            assert rnd is not None
+            self._insert_trace(db, self._event(
+                f'f08:{action.action_id}:r{action.revision}:reconciling:{uuid.uuid4().hex}', now, ctx, action,
+                {'phase': 'RECONCILING', 'revision': action.revision, 'attempt_id': attempt_id,
+                 'previous_status': action.status.value, 'round_generation': rnd.generation,
+                 'round_joined': joined}))
+        return execution, action, rnd
+
+    def _restore_status_if(self, action_id: str, revision: int, *, expected: ActionStatus,
+                          restore_to: ActionStatus, round: ReconcileRound) -> bool:
+        """Hoàn trạng thái CÓ ĐIỀU KIỆN: action vẫn đang `expected` VÀ `round` vẫn là vòng hiện tại (fencing) — worker
+        vòng cũ không thể hoàn trạng thái của vòng mới. Không ghi trace (đường trace có thể chính là thứ đang lỗi)."""
+        if (round.action_id, round.revision) != (action_id, revision):
+            raise ValueError('round không thuộc action/revision này')
+        with self.transaction() as db:
+            if not self._holds_current_round(db, round):
+                return False
+            cur = db.execute('UPDATE actions SET status=?, updated_at=? WHERE action_id=? AND revision=? AND status=?',
+                             (ActionStatus(restore_to).value, _ts(self._now()), action_id, revision,
+                              ActionStatus(expected).value))
+            return cur.rowcount == 1
+
+    def record_reconciliation(self, attempt_id: str, *, readback: ReadbackResult, ctx: TraceContext,
+                              expect_action_status: ActionStatus) -> Execution:
+        """API công khai: ghi kết quả đối soát NGOÀI vòng (vd. PARTIAL_SUCCESS có read-back lệch, ngay sau WRITE trong
+        cùng execute_approved_action). Kết quả của một vòng đối soát (expect RECONCILING) KHÔNG được ghi qua đây — chỉ qua
+        `executor.service.reconcile_attempt`, nơi token và read-back được sinh trong cùng một lời gọi (R9)."""
+        if ActionStatus(expect_action_status) == ActionStatus.RECONCILING:
+            raise ValueError('kết quả vòng đối soát chỉ được ghi qua executor.service.reconcile_attempt')
+        return self._record_reconciliation(attempt_id, readback=readback, ctx=ctx,
+                                           expect_action_status=expect_action_status, round=None)
+
+    def _record_reconciliation(self, attempt_id: str, *, readback: ReadbackResult, ctx: TraceContext,
+                               expect_action_status: ActionStatus, round: ReconcileRound | None) -> Execution:
+        """NỘI BỘ. Ghi kết quả đối soát cho attempt ĐÃ kết thúc (thường UNKNOWN_RESULT/PARTIAL_SUCCESS).
 
         attempt.status giữ nguyên (lịch sử thật của lần ghi); action.status theo readback.reconciliation_status.
-        RETRY_ALLOWED không mở lại claim: retry cần revision + approval mới."""
+        RETRY_ALLOWED không mở lại claim: retry cần revision + approval mới.
+
+        CAS (một transaction BEGIN IMMEDIATE): action.status chỉ được chuyển nếu VẪN đang `expect_action_status`
+        (UPDATE ... WHERE status=?). Worker khác đã ghi kết quả trước (vd. SUCCESS) → KHÔNG ghi gì (attempt, action,
+        trace, audit giữ nguyên của bên thắng) và trả Execution ĐÃ LƯU — kết quả đọc cũ không bao giờ ghi đè.
+
+        Fencing: expect RECONCILING bắt buộc kèm `round` (token từ _begin_reconciliation) và token đó phải vẫn là vòng
+        hiện tại, kiểm tra trong CÙNG transaction với CAS. Worker vòng cũ → không ghi gì, trả Execution ĐÃ LƯU.
+
+        TRUST BOUNDARY (R9): store KHÔNG thể xác minh `readback` được đọc trong vòng `round` — read-back là dữ liệu tính
+        ngoài DB. Bất biến "token cấp TRƯỚC lần đọc và gắn với đúng kết quả đọc đó" chỉ được bảo đảm bởi luồng của
+        `reconcile_attempt`. Code backend gọi thẳng primitive nội bộ này được coi là tin cậy và tự chịu bất biến."""
         if readback.reconciliation_status is None:
             raise ValueError('readback.reconciliation_status bắt buộc khi đối soát')
+        expect_action_status = ActionStatus(expect_action_status)
+        if (expect_action_status == ActionStatus.RECONCILING) != (round is not None):
+            raise ValueError('expect RECONCILING phải kèm round token (và chỉ khi đó)')
         now = self._now()
         with self.transaction() as db:
             current = self._load_execution(db, attempt_id)
             if current.status == ExecutionAttemptStatus.EXECUTING:
                 raise StoreError(ErrorCode.VALIDATION_FAILED, 'attempt chưa kết thúc — gọi finish_execution trước')
+            action = self._load_action(db, current.action_id, current.revision)
+            if round is not None and ((round.action_id, round.revision) != (action.action_id, action.revision)
+                                      or not self._holds_current_round(db, round)):
+                return current  # vòng cũ bị fence: không ghi kết quả/trace/audit vào vòng mới
+            cas = db.execute('UPDATE actions SET status=?, updated_at=? WHERE action_id=? AND revision=? AND status=?',
+                             (_RECONCILE_TO_ACTION_STATUS[readback.reconciliation_status].value, _ts(now),
+                              action.action_id, action.revision, expect_action_status.value))
+            if cas.rowcount != 1:
+                return current  # thua race: trạng thái đã do worker khác quyết định → không ghi gì
             updated = Execution.model_validate({
                 **current.model_dump(), 'readback': readback.model_dump(),
                 'plane_work_item_id': current.plane_work_item_id or readback.plane_work_item_id,
             })
             self._update_execution(db, updated, expect_status=current.status.value)
-            action = self._load_action(db, current.action_id, current.revision)
-            self._set_action_status(db, action.action_id, action.revision,
-                                    _RECONCILE_TO_ACTION_STATUS[readback.reconciliation_status])
             seq = db.execute("SELECT COUNT(*) FROM trace_events WHERE event_id LIKE ?",
                              (f'f08:{attempt_id}:reconciled:%',)).fetchone()[0] + 1
             event = self._event(f'f08:{attempt_id}:reconciled:{seq}', now, ctx, action, {
@@ -608,6 +773,7 @@ class ExecutorStore:
                 'attempt_status': current.status.value, 'confirmed': readback.confirmed,
                 'reconciliation_status': readback.reconciliation_status,
                 'plane_work_item_id': updated.plane_work_item_id,
+                'round_generation': round.generation if round else None,
             })
             self._insert_trace(db, event)
             self._insert_audit(db, AuditEvent(

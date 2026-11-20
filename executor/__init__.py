@@ -16,7 +16,8 @@ from executor.service import (
     PlaneReadAdapter,
     check_pre_write,
     compute_work_item_fingerprint,
-    default_revalidate,
+    TrustedStateMissing,
+    baseline_approval_checks,
     execute_approved_action,
     new_trace_context,
     read_back,
@@ -37,6 +38,6 @@ __all__ = [
     'readback_mismatches', 'ClaimRejectedError', 'DuplicateExecutionError', 'ExecutionClaim', 'ExecutorStore',
     'StoreError', 'TraceContext',
     'ExecutionOutcome', 'GuardResult', 'PlaneReadAdapter', 'check_pre_write', 'compute_work_item_fingerprint',
-    'default_revalidate', 'execute_approved_action', 'new_trace_context', 'read_back', 'reconcile_attempt',
+    'TrustedStateMissing', 'baseline_approval_checks', 'execute_approved_action', 'new_trace_context', 'read_back', 'reconcile_attempt',
     'reconcile_unknown',
 ]

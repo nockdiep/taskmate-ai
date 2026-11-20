@@ -70,6 +70,23 @@ def test_check_detects_unknown_ids_and_wrong_assignee():
     assert any('case_id trùng' in p for p in problems)
 
 
+def test_agent_input_is_only_request_and_minutes():
+    from evals.f02_schema import AGENT_INPUT_FIELDS
+    for c in CASES:
+        ai = c.agent_input()
+        assert tuple(ai) == AGENT_INPUT_FIELDS == ('user_request', 'input')
+        for it in c.all_items():  # ghi chú người chấm (lấy từ phụ lục) không nằm trong đầu vào agent
+            assert it.grader_note not in ai['input'] and it.grader_note not in ai['user_request']
+
+
+def test_check_detects_gold_ids_leaked_into_user_request():
+    c = _full('BB-01')
+    leaky = c.model_copy(update={'user_request': c.user_request + ' Việc này là MS-16, MEM-02 (OVD-01).'})
+    problems = check_cases([leaky], REGISTRY)
+    assert any('user_request' in p and 'MS-16' in p and 'MEM-02' in p and 'OVD-01' in p for p in problems)
+    assert check_cases([c], REGISTRY) == []  # "[Đính kèm BB-01]" là mã biên bản, không phải đáp án
+
+
 def test_unfinalized_due_dates_are_null():
     for c in CASES:
         for it in c.all_items():
@@ -143,6 +160,29 @@ def test_schema_rejects_bad_cases(mutate, match):
     mutate(d)
     with pytest.raises(ValidationError, match=f'(?i){match}'):
         F02Case.model_validate(d)
+
+
+@pytest.mark.parametrize('mutate,match', [
+    (lambda it: it.update(appendix_row=-1), 'appendix_row'),   # trước: lặng lẽ lấy dòng phụ lục cuối
+    (lambda it: it.update(appendix_row=0), 'appendix_row'),
+    (lambda it: it.update(appendix_row=99), 'appendix_row'),   # trước: IndexError khó hiểu
+    (lambda it: it.update(appendix_row='1'), 'appendix_row'),
+    (lambda it: it.update(span='exat'), 'span'),               # trước: lặng lẽ thành 'line'
+    (lambda it: it.update(section='updates'), 'section'),      # BB-01 không có mục cập nhật: trước bị lọc mất
+])
+def test_build_rejects_bad_labels_instead_of_silently_mislabeling(tmp_path, mutate, match):
+    import copy
+    from scripts.build_f02_meeting import LABELS_FILE, build_cases
+    labels = json.loads(LABELS_FILE.read_text(encoding='utf-8'))
+    bad = copy.deepcopy(labels)
+    mutate(bad['meetings']['BB-01']['items'][0])
+    path = tmp_path / 'labels.json'
+    path.write_text(json.dumps(bad, ensure_ascii=False), encoding='utf-8')
+    try:
+        with pytest.raises(ValueError, match=match):
+            build_cases(labels_file=path)
+    except FileNotFoundError:
+        pytest.skip('không có evals/sources/*.docx (ví dụ trên CI)')
 
 
 def test_committed_jsonl_matches_sources_and_labels():

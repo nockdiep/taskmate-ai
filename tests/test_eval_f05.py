@@ -41,6 +41,27 @@ def test_check_detects_unknown_ids_and_duplicates():
     assert any('case_id trùng' in p for p in problems)
 
 
+def test_agent_input_is_only_chat_and_actor_and_leaks_no_gold_ids():
+    from evals.f05_schema import AGENT_INPUT_FIELDS
+    gold = set(REGISTRY['work_items']) | set(REGISTRY['logs']) | set(REGISTRY['edge_cases'])
+    for c in CASES:
+        ai = c.agent_input()
+        assert tuple(ai) == AGENT_INPUT_FIELDS == ('input', 'sender_member_id')
+        assert not any(g in ai['input'].split() for g in gold)
+        for label in [*c.duplicate_label.duplicate_of, *c.context_refs, *c.edge_case_codes]:
+            if label.split('-')[0] in ('MS', 'LOG') or label in REGISTRY['edge_cases']:
+                assert label not in ai['input'], (c.case_id, label)
+
+
+def test_check_detects_gold_ids_leaked_into_agent_input():
+    leaky = CASES[0].model_copy(update={'input': CASES[0].input + ' (xem MS-32, DUP-01)'})
+    problems = check_cases([leaky], REGISTRY)
+    assert any('đầu vào agent' in p and 'MS-32' in p and 'DUP-01' in p for p in problems)
+    # mã biên bản BB-xx không phải đáp án; chuỗi giống mã nhưng không có trong WI-03 cũng không bị coi là lộ
+    ok = CASES[0].model_copy(update={'input': CASES[0].input + ' [Đính kèm BB-02] MS-999'})
+    assert not any('đầu vào agent' in p for p in check_cases([ok], REGISTRY))
+
+
 def test_label_invariants():
     for c in CASES:
         assert c.label_status == 'draft'

@@ -83,6 +83,11 @@ CREATE TRIGGER IF NOT EXISTS trg_audit_events_no_update BEFORE UPDATE ON audit_e
 BEGIN SELECT RAISE(ABORT, 'audit_events chỉ được ghi thêm'); END;
 CREATE TRIGGER IF NOT EXISTS trg_audit_events_no_delete BEFORE DELETE ON audit_events
 BEGIN SELECT RAISE(ABORT, 'audit_events không được xóa'); END;
+-- INSERT OR REPLACE xóa dòng cũ mà KHÔNG kích hoạt trigger DELETE (recursive_triggers tắt mặc định) →
+-- chặn mọi INSERT trùng audit_id ngay từ đầu, kể cả từ kết nối/process khác.
+CREATE TRIGGER IF NOT EXISTS trg_audit_events_no_replace BEFORE INSERT ON audit_events
+WHEN EXISTS (SELECT 1 FROM audit_events WHERE audit_id = NEW.audit_id)
+BEGIN SELECT RAISE(ABORT, 'audit_events chỉ được ghi thêm: audit_id đã tồn tại'); END;
 """
 
 _TRACE_COLS = ('event_id, schema_version, event_type, occurred_at, trace_id, run_id, span_id, '
@@ -93,6 +98,10 @@ _AUDIT_COLS = ('audit_id, event_id, action_id, revision, actor_ref, event_type, 
 
 class AuditConflictError(RuntimeError):
     """audit_id đã tồn tại với nội dung khác — audit bất biến, không ghi đè và không bỏ qua im lặng."""
+
+
+class TraceConflictError(RuntimeError):
+    """event_id đã thuộc về một sự kiện logic KHÁC (khác event_type/trace/run/action) — không bỏ qua im lặng."""
 
 
 def _audit_event_id_is_unique(conn: sqlite3.Connection) -> bool:
@@ -152,14 +161,23 @@ class TraceStore:
         row = (ev.audit_id, ev.event_id, ev.action_id, ev.revision, ev.actor_ref, ev.event_type,
                ev.before_fingerprint, ev.after_fingerprint, ev.result, ts(ev.occurred_at), ts(now))
         with self._lock:
-            cur = self._conn.execute(
-                f'INSERT OR IGNORE INTO audit_events ({_AUDIT_COLS}, recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)', row)
-            if cur.rowcount == 1:
+            try:
+                self._conn.execute(
+                    f'INSERT INTO audit_events ({_AUDIT_COLS}, recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)', row)
                 return True
-            existing = self.audit_by_id(ev.audit_id)
+            except sqlite3.IntegrityError as e:  # trigger no_replace hoặc UNIQUE(audit_id): đã có bản ghi
+                error = e
+                existing = self.audit_by_id(ev.audit_id)
+        if existing is None:  # lỗi ràng buộc khác (không phải trùng audit_id) → ném nguyên lỗi
+            raise error
         if existing != ev:
             raise AuditConflictError(f'audit_id {ev.audit_id} đã tồn tại với nội dung khác')
         return False
+
+    def event_by_id(self, event_id: str) -> EventEnvelope | None:
+        with self._lock:
+            r = self._conn.execute(f'SELECT {_TRACE_COLS} FROM trace_events WHERE event_id = ?', (event_id,)).fetchone()
+        return _row_to_envelope(r) if r is not None else None
 
     def audit_by_id(self, audit_id: str) -> AuditEvent | None:
         with self._lock:

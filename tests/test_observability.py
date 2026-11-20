@@ -151,6 +151,69 @@ def test_duplicate_event_id_is_not_duplicated(store, ctx, caplog):
     assert len([r for r in caplog.records if r.name == 'taskmate.trace']) == 1
 
 
+def test_retry_returns_stored_event_not_the_unsaved_copy(store, ctx):
+    first = emit(EventType.F07_VALIDATION, VALID[EventType.F07_VALIDATION], ctx=ctx, occurred_at=T0)
+    again = emit(EventType.F07_VALIDATION, {**VALID[EventType.F07_VALIDATION], 'permission_result': 'RETRY'},
+                 ctx=ctx, event_id=first.event_id, occurred_at=T0 + timedelta(seconds=5))
+    assert again == first and again.payload['permission_result'] == 'DENIED'  # thứ thật sự nằm trong DB
+    assert store.count('trace_events') == 1
+
+
+def test_event_id_reused_by_another_logical_event_is_an_error_not_silent_loss(store, ctx, caplog):
+    from observability import TraceConflictError
+    caplog.set_level(logging.INFO, logger='taskmate.trace')
+    review = emit(EventType.F06_REVIEW, VALID[EventType.F06_REVIEW], ctx=ctx)
+    with pytest.raises(TraceConflictError):  # khác event_type
+        emit(EventType.F07_VALIDATION, VALID[EventType.F07_VALIDATION], ctx=ctx, event_id=review.event_id)
+    with pytest.raises(TraceConflictError):  # cùng loại nhưng khác trace
+        emit(EventType.F06_REVIEW, VALID[EventType.F06_REVIEW], ctx=TraceContext.new(), event_id=review.event_id)
+    with pytest.raises(TraceConflictError):  # cùng loại, cùng trace nhưng khác action
+        emit(EventType.F06_REVIEW, {**VALID[EventType.F06_REVIEW], 'action_id': 'act2'}, ctx=ctx,
+             event_id=review.event_id)
+    assert [e.event_type for e in get_trace(ctx.trace_id)] == [EventType.F06_REVIEW]
+    assert len([r for r in caplog.records if r.name == 'taskmate.trace']) == 1
+
+
+def test_audit_cannot_be_overwritten_by_insert_or_replace_from_another_connection(tmp_path, monkeypatch):
+    import sqlite3
+    monkeypatch.setenv('TASKMATE_PSEUDONYM_SALT', 'test-salt')
+    path = tmp_path / 'audit.sqlite3'
+    s = TraceStore(path)
+    saved = record_audit(make_audit_event(actor_ref='u1', event_type='f08.execution', result='SUCCESS',
+                                          action_id='act1', audit_id='aud-1'), store=s)
+    sql = ("INSERT OR REPLACE INTO audit_events (audit_id, event_id, actor_ref, event_type, result, occurred_at, "
+           "recorded_at) VALUES ('aud-1', 'e', 'x', 'f08.execution', 'FAILED', '2026-01-01T00:00:00.000000Z', "
+           "'2026-01-01T00:00:00.000000Z')")
+    other = sqlite3.connect(path)
+    with pytest.raises(sqlite3.IntegrityError, match='chỉ được ghi thêm'):
+        other.execute(sql)
+    with pytest.raises(sqlite3.IntegrityError):
+        other.execute(sql.replace('INSERT OR REPLACE', 'REPLACE'))
+    other.close()
+    assert s.audit_by_id('aud-1') == saved and s.count('audit_events') == 1
+    assert record_audit(saved, store=s) == saved and s.count('audit_events') == 1  # retry vẫn idempotent
+    s.close()
+
+
+def test_store_opened_on_db_without_replace_trigger_installs_it(tmp_path, monkeypatch):
+    import sqlite3
+    monkeypatch.setenv('TASKMATE_PSEUDONYM_SALT', 'test-salt')
+    path = tmp_path / 'old.sqlite3'
+    TraceStore(path).close()
+    raw = sqlite3.connect(path)
+    raw.execute('DROP TRIGGER trg_audit_events_no_replace')  # mô phỏng DB tạo bởi bản trước
+    raw.commit()
+    raw.close()
+    s = TraceStore(path)
+    record_audit(make_audit_event(actor_ref='u1', event_type='x', result='SUCCESS', audit_id='aud-1'), store=s)
+    raw = sqlite3.connect(path)
+    with pytest.raises(sqlite3.IntegrityError):
+        raw.execute("INSERT OR REPLACE INTO audit_events (audit_id, event_id, actor_ref, event_type, result, "
+                    "occurred_at, recorded_at) VALUES ('aud-1','e','x','x','FAILED','t','t')")
+    raw.close()
+    s.close()
+
+
 def test_emit_writes_one_json_log_line(store, ctx, caplog):
     caplog.set_level(logging.INFO, logger='taskmate.trace')
     with use_trace(ctx), span():
@@ -245,6 +308,23 @@ def test_span_outside_trace_fails():
     with pytest.raises(RuntimeError):
         with span():
             pass
+
+
+def test_explicit_ctx_of_other_trace_does_not_inherit_active_span(store, ctx):
+    """emit(ctx=B) bên trong use_trace(A): event của B không được mang span_id/parent/timing của A."""
+    other = TraceContext.new(project_id='p1')
+    step = {k: v for k, v in VALID[EventType.AGENT_STEP].items() if k != 'duration_ms'}
+    with use_trace(ctx) as root:
+        with span('tool') as sp:
+            same = emit(EventType.AGENT_TOOL_CALLED, VALID[EventType.AGENT_TOOL_CALLED], ctx=ctx)
+            foreign = emit(EventType.AGENT_TOOL_CALLED, {**VALID[EventType.AGENT_TOOL_CALLED], 'span_id': 'spn_b'},
+                           ctx=other)
+            with pytest.raises(TraceSchemaError):  # duration_ms bắt buộc: không mượn timing span của trace A
+                emit(EventType.AGENT_STEP, {**step, 'span_id': 'spn_b'}, ctx=other)
+    assert same.span_id == sp.span_id and same.payload['parent_span_id'] == root.span_id  # cùng ctx: như cũ
+    assert foreign.trace_id == other.trace_id and foreign.span_id == 'spn_b'
+    assert foreign.payload['parent_span_id'] is None
+    assert store.span_parents(other.trace_id) == {'spn_b': None}
 
 
 def test_read_back_by_trace_run_action_in_time_order(store, ctx):

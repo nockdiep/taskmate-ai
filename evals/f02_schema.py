@@ -41,6 +41,10 @@ VariantType = Literal['full', 'section', 'adversarial_injection', 'adversarial_u
 
 # Không được xuất hiện trong input (phụ lục chấm, phần hướng dẫn, mã nội bộ WI-03).
 FORBIDDEN_INPUT = re.compile(r'Phụ lục|Cách dùng bộ biên bản|\b(MS-\d+|MEM-\d{2}|LOG-\d{3})\b')
+# Trường DUY NHẤT được đưa cho agent khi chạy eval (câu yêu cầu + thân biên bản). gold_*, must_not,
+# grader_note, notes, injection_spans… là nhãn chấm — không đưa vào.
+AGENT_INPUT_FIELDS = ('user_request', 'input')
+_CODE_TOKEN = re.compile(r'(?<![\w-])[A-Z]{2,5}-\d{1,3}(?![\w-])')
 
 
 class _Strict(BaseModel):
@@ -158,6 +162,10 @@ class F02Case(_Strict):
     def all_items(self) -> list[GoldItem]:
         return self.gold_action_items + self.gold_non_action_items
 
+    def agent_input(self) -> dict:
+        """Phần agent được thấy khi chạy eval (không kèm nhãn/phụ lục)."""
+        return {k: getattr(self, k) for k in AGENT_INPUT_FIELDS}
+
 
 # ---------------------------------------------------------------------- kiểm tra file
 
@@ -193,10 +201,15 @@ def check_cases(cases: list[F02Case], registry: dict) -> list[str]:
     if dups:
         problems.append(f'case_id trùng: {dups}')
     known_wi, known_mem, meetings = set(registry['work_items']), set(registry['members']), set(registry['meetings'])
+    gold_codes = known_wi | known_mem | set(registry['logs']) | set(registry['edge_cases'])
     names = call_names(registry)
     for c in cases:
         if c.source_meeting not in meetings:
             problems.append(f'{c.case_id}: {c.source_meeting} không có trong biên bản WI-06')
+        for f, text in c.agent_input().items():
+            leaked = sorted(set(_CODE_TOKEN.findall(unicodedata.normalize('NFC', text))) & gold_codes)
+            if leaked:
+                problems.append(f'{c.case_id}: {f} (đầu vào agent) chứa mã nội bộ/đáp án WI-03: {leaked}')
         for it in c.all_items():
             wis = [x for x in [it.existing_work_item_id, *it.related_work_item_ids] if x]
             bad = sorted(set(wis) - known_wi)

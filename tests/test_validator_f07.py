@@ -9,10 +9,12 @@ from shared.models import (
     AssignPayload,
     AttachCyclePayload,
     CreateWorkItemPayload,
+    DuplicateCandidate,
     ErrorCode,
     EventType,
     EvidenceRef,
     MemberSummary,
+    Operation,
     PaginatedResult,
     PlaneRef,
     ProposedAction,
@@ -102,6 +104,31 @@ def update_raw_with(field, value):
     return d
 
 
+def wi_evidence(source_id, project_id=None):
+    return EvidenceRef(kind='PLANE_WORK_ITEM', source_id=source_id, project_id=project_id, provenance='mock',
+                       captured_at=T)
+
+
+def dup(work_item_id):
+    return DuplicateCandidate(work_item_id=work_item_id, title='Ứng viên trùng', match_basis='title', observed_at=T)
+
+
+def prebuilt_mutated_two_assignees():
+    """Object hợp lệ rồi bị sửa list tại chỗ (validate_assignment không bắt) + tính lại hash → vi phạm D17."""
+    a = action(create(assignee_ids=['m-ha']))
+    a.payload.assignee_ids.append('m-khoa')
+    a.payload_hash = a.expected_payload_hash()
+    return a
+
+
+def prebuilt_constructed_operation_mismatch():
+    """model_construct bỏ qua validator: operation CREATE nhưng payload ASSIGN (vi phạm D12), hash khớp."""
+    good = action(AssignPayload(work_item_id='wi-16', assignee_ids=['m-ha']))
+    h = compute_payload_hash(action_id=good.action_id, project_id=P, operation='CREATE_WORK_ITEM', revision=1,
+                             payload=good.payload)
+    return ProposedAction.model_construct(**{**dict(good), 'operation': Operation.CREATE_WORK_ITEM, 'payload_hash': h})
+
+
 # ---------------------------------------------------------------------- bảng ca kiểm thử
 # (case_id, builder, snapshot kwargs, expected rule ids (thứ tự), expected ErrorCode đầu tiên)
 CASES = [
@@ -118,6 +145,11 @@ CASES = [
     ('pass-member-found-although-list-incomplete',
      lambda: action(AssignPayload(work_item_id='wi-16', assignee_ids=['m-ha'])), {'members_complete': False}, [], None),
     ('pass-evidence-without-project', lambda: action(create(), evidence=[evidence(None)]), {}, [], None),
+    ('pass-duplicate-candidate-exists', lambda: action(create(), duplicate_candidates=[dup('wi-16')]), {}, [], None),
+    ('pass-meeting-span-evidence-not-looked-up',  # chưa có nguồn tra MEETING_SPAN trong snapshot (giới hạn đã ghi)
+     lambda: action(create(), evidence=[EvidenceRef(kind='MEETING_SPAN', source_id='BB-03', project_id=P,
+                                                    source_hash='a' * 64, span_start=0, span_end=10,
+                                                    provenance='mock', captured_at=T)]), {}, [], None),
 
     # ---- F07-SCHEMA-001
     ('schema-unknown-field', lambda: raw(action(create()), actor_id='user-owner'), {}, [SCHEMA], ErrorCode.VALIDATION_FAILED),
@@ -127,6 +159,10 @@ CASES = [
     ('schema-hash-mismatch', lambda: raw(action(create()), payload__title='Tiêu đề đã bị sửa'), {}, [SCHEMA],
      ErrorCode.VALIDATION_FAILED),
     ('schema-not-a-dict', lambda: ['không', 'phải', 'dict'], {}, [SCHEMA], ErrorCode.VALIDATION_FAILED),
+    ('schema-prebuilt-object-mutated-two-assignees', prebuilt_mutated_two_assignees, {}, [SCHEMA],
+     ErrorCode.VALIDATION_FAILED),
+    ('schema-prebuilt-object-constructed-operation-mismatch', prebuilt_constructed_operation_mismatch, {}, [SCHEMA],
+     ErrorCode.VALIDATION_FAILED),
     ('schema-broken-stops-other-checks',
      lambda: raw(action(create(assignee_ids=['m-ghost']), project_id=OTHER), extra='x'), {}, [SCHEMA],
      ErrorCode.VALIDATION_FAILED),
@@ -159,6 +195,14 @@ CASES = [
      ErrorCode.SCOPE_VIOLATION),
     ('scope-evidence-other-project', lambda: action(create(), evidence=[evidence(OTHER)]), {}, [SCOPE],
      ErrorCode.SCOPE_VIOLATION),
+    ('scope-evidence-work-item-not-found', lambda: action(create(), evidence=[wi_evidence('wi-ghost', P)]), {},
+     [SCOPE], ErrorCode.SCOPE_VIOLATION),
+    ('scope-evidence-work-item-of-other-project-no-project-id',  # project_id bỏ trống không được né kiểm tra
+     lambda: action(create(), evidence=[wi_evidence('wi-foreign')]), {}, [SCOPE], ErrorCode.SCOPE_VIOLATION),
+    ('scope-duplicate-candidate-not-found', lambda: action(create(), duplicate_candidates=[dup('wi-ghost')]), {},
+     [SCOPE], ErrorCode.SCOPE_VIOLATION),
+    ('scope-duplicate-candidate-of-other-project', lambda: action(create(), duplicate_candidates=[dup('wi-foreign')]),
+     {}, [SCOPE], ErrorCode.SCOPE_VIOLATION),
 
     # ---- F07-READ-001
     ('read-members-incomplete', lambda: action(create(assignee_ids=['m-ghost'])), {'members_complete': False}, [READ],
@@ -171,6 +215,10 @@ CASES = [
      {'wi_complete': False}, [READ], ErrorCode.PAGINATION_INCOMPLETE),
     ('read-create-without-read-complete', lambda: action(create(), read_complete=False), {}, [READ],
      ErrorCode.PAGINATION_INCOMPLETE),
+    ('read-evidence-work-items-incomplete', lambda: action(create(), evidence=[wi_evidence('wi-ghost', P)]),
+     {'wi_complete': False}, [READ], ErrorCode.PAGINATION_INCOMPLETE),
+    ('read-duplicate-candidate-work-items-incomplete', lambda: action(create(), duplicate_candidates=[dup('wi-ghost')]),
+     {'wi_complete': False}, [READ], ErrorCode.PAGINATION_INCOMPLETE),
 
     # ---- nhiều lỗi cùng lúc (không dừng ở lỗi đầu)
     ('multi-errors', lambda: action(create(assignee_ids=['m-off'], cycle_id='c-foreign', label_ids=['l-ghost']),
@@ -337,3 +385,110 @@ def test_snapshot_data_not_provided_is_treated_as_incomplete(store):
     assert validate_proposal(action(create(label_ids=['l-x'])), ACTOR, explicit, now=T).policy_rule_ids == [SCOPE]
     # Không truyền members → chính actor cũng chưa xác minh được → READ-001
     assert validate_proposal(action(create()), ACTOR, InMemoryPlaneSnapshot(P), now=T).policy_rule_ids == [READ]
+
+
+# ---------------------------------------------------------------------- audit fix: object dựng sẵn / evidence / dup IDs
+
+def test_prebuilt_object_is_reparsed_and_reports_field_paths(store):
+    res = validate_proposal(prebuilt_mutated_two_assignees(), ACTOR, snapshot(), now=T)
+    [err] = res.errors
+    assert err.policy_rule_id == SCHEMA and 'payload.CREATE_WORK_ITEM.assignee_ids' in err.details['fields']
+    assert (res.action_id, res.revision) == ('act-1', 1)
+
+
+def test_prebuilt_object_too_broken_to_serialize_is_schema_error(store):
+    broken = ProposedAction.model_construct(action_id='act-g', revision=3)  # thiếu gần hết trường bắt buộc
+    res = validate_proposal(broken, ACTOR, snapshot(), now=T)
+    assert res.policy_rule_ids == [SCHEMA] and not res.passed
+    assert (res.action_id, res.revision) == ('act-g', 3)
+
+
+def test_valid_prebuilt_objects_of_every_operation_still_pass_unchanged(store):
+    for a in (action(create(assignee_ids=['m-ha'], cycle_id='c-s12', label_ids=['l-backend'],
+                            due_date=date(2026, 11, 20))),
+              action(UpdateWorkItemPayload(work_item_id='wi-16', due_date=None)),
+              action(AssignPayload(work_item_id='wi-16', assignee_ids=[])),
+              action(AttachCyclePayload(work_item_id='wi-16', cycle_id='c-s12'))):
+        before = a.model_dump(mode='json')
+        assert validate_proposal(a, ACTOR, snapshot(), now=T).passed
+        assert a.model_dump(mode='json') == before  # validator không sửa object của người gọi
+
+
+def test_evidence_and_duplicate_errors_point_to_exact_field(store):
+    a = action(create(), evidence=[wi_evidence('wi-16'), wi_evidence('wi-ghost')],
+               duplicate_candidates=[dup('wi-16'), dup('wi-foreign')])
+    res = validate_proposal(a, ACTOR, snapshot(), now=T)
+    assert [(e.policy_rule_id, e.details['field']) for e in res.errors] == [
+        (SCOPE, 'evidence_refs[1].source_id'), (SCOPE, 'duplicate_candidates[1].work_item_id')]
+    assert res.errors[0].safe_message != res.errors[1].safe_message
+
+
+# ---------------------------------------------------------------------- gap hunt: snapshot mâu thuẫn
+
+def _snap_with(members=None, cycles=None, wis=None):
+    return InMemoryPlaneSnapshot(
+        P, members=_page(members or [_member('m-hung'), _member('m-ha')]),
+        cycles=_page(cycles or [_ref('c-s12', 'CYCLE')]), labels=_page([]), states=_page([]),
+        work_items=_page(wis or [_wi('wi-16')]))
+
+
+CONFLICTS = [  # (id, action, snapshot, field) — trước bản vá, thứ tự bản ghi quyết định PASS/FAIL
+    ('actor-active-then-removed', lambda: action(create()),
+     lambda: _snap_with([_member('m-hung'), _member('m-hung', status='removed')]), 'actor'),
+    ('actor-removed-then-active', lambda: action(create()),
+     lambda: _snap_with([_member('m-hung', status='removed'), _member('m-hung')]), 'actor'),
+    ('assignee-foreign-then-in-project', lambda: action(create(assignee_ids=['m-x'])),
+     lambda: _snap_with([_member('m-hung'), _member('m-x', project=OTHER), _member('m-x')]), 'payload.assignee_ids[0]'),
+    ('assignee-not-eligible-then-eligible', lambda: action(AssignPayload(work_item_id='wi-16', assignee_ids=['m-x'])),
+     lambda: _snap_with([_member('m-hung'), _member('m-x', eligible=False), _member('m-x')]), 'payload.assignee_ids[0]'),
+    ('cycle-foreign-then-in-project', lambda: action(create(cycle_id='c1')),
+     lambda: _snap_with(cycles=[_ref('c1', 'CYCLE', OTHER), _ref('c1', 'CYCLE')]), 'payload.cycle_id'),
+    ('work-item-in-project-then-foreign', lambda: action(AssignPayload(work_item_id='wi-x', assignee_ids=['m-ha'])),
+     lambda: _snap_with(wis=[_wi('wi-x'), _wi('wi-x', OTHER)]), 'payload.work_item_id'),
+    ('evidence-work-item-conflicting', lambda: action(create(), evidence=[wi_evidence('wi-x')]),
+     lambda: _snap_with(wis=[_wi('wi-16'), _wi('wi-x', OTHER), _wi('wi-x')]), 'evidence_refs[0].source_id'),
+]
+
+
+@pytest.mark.parametrize('build,snap,field', [c[1:] for c in CONFLICTS], ids=[c[0] for c in CONFLICTS])
+def test_contradictory_snapshot_records_fail_closed_with_read_rule(store, build, snap, field):
+    res = validate_proposal(build(), ACTOR, snap(), now=T)
+    assert not res.passed and res.policy_rule_ids == [READ]
+    [err] = res.errors
+    assert err.details['field'] == field and err.code == ErrorCode.PAGINATION_INCOMPLETE and err.retryable
+
+
+def test_identical_duplicate_records_are_not_a_conflict(store):
+    # hai trang đọc chồng lấn trả cùng một member/cycle/work item → không phải mâu thuẫn
+    snap = _snap_with([_member('m-hung'), _member('m-ha'), _member('m-ha')],
+                      cycles=[_ref('c-s12', 'CYCLE'), _ref('c-s12', 'CYCLE')], wis=[_wi('wi-16'), _wi('wi-16')])
+    assert validate_proposal(action(create(assignee_ids=['m-ha'], cycle_id='c-s12')), ACTOR, snap, now=T).passed
+    assert validate_proposal(action(AssignPayload(work_item_id='wi-16', assignee_ids=['m-ha'])), ACTOR, snap,
+                             now=T).passed
+
+
+def test_lookup_returning_a_different_work_item_is_not_trusted(store):
+    class WrongItemSnapshot(InMemoryPlaneSnapshot):
+        def get_work_item(self, work_item_id):
+            return WorkItemLookup('FOUND', _wi('wi-16'))  # luôn trả wi-16 dù hỏi ID nào
+
+    snap = WrongItemSnapshot(P, members=_page([_member('m-hung'), _member('m-ha')]))
+    res = validate_proposal(action(AssignPayload(work_item_id='wi-ghost', assignee_ids=['m-ha'])), ACTOR, snap, now=T)
+    assert res.policy_rule_ids == [READ] and res.errors[0].details['field'] == 'payload.work_item_id'
+    assert validate_proposal(action(AssignPayload(work_item_id='wi-16', assignee_ids=['m-ha'])), ACTOR, snap,
+                             now=T).passed
+
+
+def test_in_memory_snapshot_conflicting_work_items_are_unknown():
+    snap = _snap_with(wis=[_wi('wi-x'), _wi('wi-x', OTHER), _wi('wi-16'), _wi('wi-16')])
+    assert snap.get_work_item('wi-x').status == 'UNKNOWN'
+    assert snap.get_work_item('wi-16').status == 'FOUND'
+
+
+def test_explicit_trace_ctx_does_not_borrow_span_of_other_active_trace(store):
+    outer = TraceContext.new(project_id=P)
+    own = TraceContext.new(project_id=P, actor_ref=ACTOR.actor_id)
+    with use_trace(outer):
+        validate_proposal(action(create()), ACTOR, snapshot(), now=T, trace_ctx=own)
+    [ev] = get_trace(own.trace_id)
+    assert ev.span_id is None and get_trace(outer.trace_id) == []

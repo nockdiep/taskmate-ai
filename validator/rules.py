@@ -11,7 +11,8 @@ from typing import Any
 from shared.errors import RULE_ERROR_CODE, PolicyRuleId, default_retryable
 from shared.models import ContractError
 
-POLICY_VERSION = 'f07-2026.11-schema-id-scope'
+POLICY_VERSION = 'f07-2026.11-schema-id-scope-r3'  # r2: parse lại object dựng sẵn; kiểm evidence/duplicate IDs
+#                                                   r3: snapshot mâu thuẫn → READ-001 (fail-closed)
 
 # Mô tả để đối chiếu/trace; trạng thái cài đặt ở cột "implemented".
 RULES: dict[PolicyRuleId, dict[str, Any]] = {
@@ -23,10 +24,13 @@ RULES: dict[PolicyRuleId, dict[str, Any]] = {
     PolicyRuleId.SCOPE_001: {'implemented': True,
                              'condition': 'Actor không phải member active của project; project khác project của '
                                           'actor; member/cycle/label/state/work item/'
-                                          'evidence không thuộc project; member không eligible/active'},
+                                          'evidence không thuộc project; member không eligible/active; evidence '
+                                          'PLANE_WORK_ITEM hoặc duplicate_candidates trỏ tới work item không có '
+                                          'trong project'},
     PolicyRuleId.READ_001: {'implemented': True,
-                            'condition': 'Snapshot cần dùng chưa đọc đủ (complete=False / UNKNOWN), hoặc CREATE '
-                                         'với read_complete=False'},
+                            'condition': 'Snapshot cần dùng chưa đọc đủ (complete=False / UNKNOWN) hoặc mâu thuẫn '
+                                         '(cùng ID nhưng khác project/status/eligible; lookup trả item khác ID), '
+                                         'hoặc CREATE với read_complete=False'},
     # TODO(Nhánh 5, bước sau): các rule dưới chưa cài trong validate_proposal.
     PolicyRuleId.ROLE_001: {'implemented': False, 'condition': 'TODO: TaskMate policy ∩ quyền Plane (§6.2)'},
     PolicyRuleId.APPROVAL_001: {'implemented': False, 'condition': 'TODO: revalidate_approved_action — hash/revision/'
@@ -50,7 +54,9 @@ MESSAGES: dict[str, str] = {
     'ref_not_in_project': 'Cycle, nhãn hoặc trạng thái được chọn không thuộc dự án.',
     'work_item_not_in_project': 'Work item được tham chiếu không thuộc dự án.',
     'evidence_other_project': 'Bằng chứng đính kèm thuộc dự án khác.',
+    'evidence_not_in_project': 'Bằng chứng đính kèm trỏ tới work item không có trong dự án.',
     'read_incomplete': 'Chưa đọc đủ dữ liệu dự án để kiểm tra; vui lòng thử lại.',
+    'read_inconsistent': 'Dữ liệu dự án đọc được không nhất quán nên chưa thể kiểm tra; vui lòng đọc lại.',
     'create_read_incomplete': 'Chưa đọc đủ danh sách work item nên chưa thể kết luận không trùng lặp.',
 }
 

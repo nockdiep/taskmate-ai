@@ -10,6 +10,8 @@ Quy ước bắt buộc với adapter:
 - get_work_item: NOT_FOUND chỉ khi chắc chắn không có trong project (404 đã xác minh / danh sách đầy đủ);
   lỗi mạng, 429, timeout, đọc thiếu → UNKNOWN.
 - Adapter không ném exception cho lỗi đọc thông thường; trả complete=False / UNKNOWN.
+- Danh sách có ≥2 bản ghi cùng ID nhưng khác dữ kiện (project/status/eligible) → F07 coi là mâu thuẫn và
+  trả READ-001; get_work_item trả FOUND thì item.work_item_id PHẢI bằng ID đã hỏi.
 
 InMemoryPlaneSnapshot là bản cài đặt dùng cho mock/test và cho adapter nào đã đọc sẵn toàn bộ dữ liệu.
 """
@@ -86,7 +88,10 @@ class InMemoryPlaneSnapshot:
         return self._refs[kind]
 
     def get_work_item(self, work_item_id: str) -> WorkItemLookup:
-        for wi in self._work_items.items:
-            if wi.work_item_id == work_item_id:
-                return WorkItemLookup('FOUND', wi)
+        hits = [wi for wi in self._work_items.items if wi.work_item_id == work_item_id]
+        if hits:
+            # Nhiều bản ghi cùng ID nhưng khác project → dữ liệu mâu thuẫn, không chọn theo thứ tự.
+            if len({wi.project_id for wi in hits}) > 1:
+                return WorkItemLookup('UNKNOWN')
+            return WorkItemLookup('FOUND', hits[0])
         return WorkItemLookup('NOT_FOUND' if self._work_items.complete else 'UNKNOWN')

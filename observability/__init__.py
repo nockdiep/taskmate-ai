@@ -42,7 +42,14 @@ from observability.privacy import (
     truncate_text,
 )
 from observability.schema import EVENT_FIELDS, TraceSchemaError, required_fields, validate_payload
-from observability.store import TRACE_RETENTION, AuditConflictError, TraceStore, get_store, set_default_store
+from observability.store import (
+    TRACE_RETENTION,
+    AuditConflictError,
+    TraceConflictError,
+    TraceStore,
+    get_store,
+    set_default_store,
+)
 
 __all__ = [
     'TraceContext', 'Span', 'use_trace', 'span', 'current_context', 'current_span', 'new_id',
@@ -51,5 +58,5 @@ __all__ = [
     'redact', 'redact_text', 'register_secret', 'pseudonymize', 'text_fingerprint', 'truncate_text',
     'PSEUDONYM_SALT_ENV', 'PseudonymizationError',
     'EVENT_FIELDS', 'TraceSchemaError', 'validate_payload', 'required_fields',
-    'TraceStore', 'get_store', 'set_default_store', 'TRACE_RETENTION', 'AuditConflictError',
+    'TraceStore', 'get_store', 'set_default_store', 'TRACE_RETENTION', 'AuditConflictError', 'TraceConflictError',
 ]

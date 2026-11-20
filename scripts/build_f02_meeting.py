@@ -116,11 +116,20 @@ def locate(norm: str, evidence: str, mode: str) -> tuple[int, int]:
     return start, end
 
 
+SPAN_MODES = ('line', 'exact')
+
+
 def build_item(lab: dict, bb: str, appendix: list[list[str]], norm: str) -> dict:
     category, finalized, handling = DEFAULTS[lab['section']]
-    start, end = locate(norm, lab.get('evidence', lab['text']), lab.get('span', 'line'))
+    mode = lab.get('span', 'line')
+    if mode not in SPAN_MODES:  # gõ sai (vd 'exat') không được lặng lẽ thành 'line'
+        raise ValueError(f'{bb}: span phải thuộc {SPAN_MODES}, gặp {mode!r}: {lab["text"]!r}')
+    start, end = locate(norm, lab.get('evidence', lab['text']), mode)
     row = lab.get('appendix_row')
     note = lab.get('note')
+    if row is not None and (isinstance(row, bool) or not isinstance(row, int) or not 1 <= row <= len(appendix)):
+        # appendix[-1] của Python lấy dòng CUỐI → grader_note sai mà không báo lỗi
+        raise ValueError(f'{bb}: appendix_row phải là số 1..{len(appendix)}, gặp {row!r}: {lab["text"]!r}')
     if row:
         grader = f'Phụ lục {bb} #{row}: ' + ' | '.join(appendix[row - 1])
         if note:
@@ -161,6 +170,13 @@ def build_cases(sources_dir: Path = SOURCES_DIR, labels_file: Path = LABELS_FILE
     meetings = parse_meetings(docx)
     if sorted(meetings) != sorted(MEETINGS):
         raise ValueError(f'Biên bản tìm thấy {sorted(meetings)}, cần {sorted(MEETINGS)}')
+    # Nhãn gắn section không có trong biên bản sẽ bị lọc khỏi MỌI ca → mất gold item, sai mẫu số recall.
+    for bb, lab in labels['meetings'].items():
+        sections = {k for k, _, _ in meetings[bb]['sections']}
+        for it in lab['items']:
+            if it['section'] not in sections:
+                raise ValueError(f'{bb}: nhãn {it["text"]!r} có section {it["section"]!r} không có trong biên bản '
+                                 f'({sorted(sections)})')
 
     raw_cases: list[dict] = []
 

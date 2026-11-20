@@ -20,7 +20,7 @@ from shared.models import AuditEvent, EventEnvelope, EventType
 from observability.context import TraceContext, current_context, current_span, new_id
 from observability.privacy import pseudonymize, redact, redact_text, to_jsonable
 from observability.schema import EVENT_FIELDS, TIMING_FIELDS, TraceSchemaError, validate_payload
-from observability.store import TraceStore, get_store
+from observability.store import TraceConflictError, TraceStore, get_store
 
 TRACE_LOGGER = 'taskmate.trace'
 AUDIT_LOGGER = 'taskmate.audit'
@@ -41,15 +41,19 @@ def emit(event_type: EventType | str, payload: Mapping[str, Any] | None = None, 
     """Ghi một trace event theo §10.2 vào SQLite + log JSON. Trả về EventEnvelope đã lưu.
 
     - ctx: mặc định lấy TraceContext đang kích hoạt bằng use_trace(); không có → RuntimeError.
-    - event_id: truyền lại event_id cũ khi retry cùng một sự kiện → không nhân đôi.
+    - event_id: truyền lại event_id cũ khi retry cùng một sự kiện → không nhân đôi, trả bản đã lưu.
+      event_id đã thuộc sự kiện khác (khác event_type/trace_id/run_id/action_id) → TraceConflictError.
     - action_id: mặc định lấy payload["action_id"] nếu có.
     - actor_ref: mặc định ctx.actor_ref; luôn được pseudonymize trước khi ghi.
     """
     et = EventType(event_type)
-    ctx = ctx or current_context()
+    active = current_context()
+    ctx = ctx or active
     if ctx is None:
         raise RuntimeError('emit() cần TraceContext: truyền ctx=... hoặc gọi trong use_trace(ctx)')
-    sp = current_span()
+    # Span đang mở chỉ thuộc về ctx đang kích hoạt. Truyền ctx KHÁC (vd validator tạo trace riêng khi
+    # đang ở trong trace của người gọi) thì không gắn span_id/parent/timing của trace kia vào event này.
+    sp = current_span() if ctx == active else None
 
     data = redact(to_jsonable(dict(payload or {})))
     spec = EVENT_FIELDS[et]
@@ -93,10 +97,17 @@ def emit(event_type: EventType | str, payload: Mapping[str, Any] | None = None, 
         raise TraceSchemaError(f'{et.value}: {e}') from e
 
     parent = clean.get('parent_span_id') if 'parent_span_id' in spec else (sp.parent_span_id if sp else None)
-    inserted = (store or get_store()).insert_event(env, parent_span_id=parent)
-    if inserted:
+    st = store or get_store()
+    if st.insert_event(env, parent_span_id=parent):
         _trace_log.info(env.model_dump_json())
-    return env
+        return env
+    # event_id đã có: retry cùng sự kiện → trả bản ĐÃ LƯU (không phải bản vừa dựng, có thể khác timestamp/
+    # timing). event_id bị dùng cho sự kiện khác → báo lỗi thay vì để người gọi tưởng event đã được ghi.
+    stored = st.event_by_id(env.event_id)
+    identity = lambda e: (e.event_type, e.trace_id, e.run_id, e.action_id)  # noqa: E731
+    if stored is None or identity(stored) != identity(env):
+        raise TraceConflictError(f'event_id {env.event_id} đã thuộc về sự kiện khác; event {et.value} KHÔNG được ghi')
+    return stored
 
 
 # ---------------------------------------------------------------------- audit

@@ -10,6 +10,7 @@ Kiểm tra:  python -m evals.f05_schema evals/f05_chat.jsonl
 from __future__ import annotations
 
 import json
+import re
 import sys
 from datetime import date
 from pathlib import Path
@@ -27,6 +28,13 @@ WorkItemRef = Annotated[str, StringConstraints(pattern=r'^MS-\d+$')]
 MemberRef = Annotated[str, StringConstraints(pattern=r'^MEM-\d{2}$')]
 ContextRef = Annotated[str, StringConstraints(pattern=r'^(MS-\d+|MEM-\d{2}|LOG-\d{3}|BB-\d{2})$')]
 EdgeCaseCode = Annotated[str, StringConstraints(pattern=r'^[A-Z]+-\d{2}$')]
+
+# Trường DUY NHẤT được đưa cho agent khi chạy eval: câu chat + actor từ server session. Mọi trường khác
+# (context_refs, edge_case_codes, expected_*, duplicate_label, must_not, notes…) là nhãn chấm — không đưa vào.
+AGENT_INPUT_FIELDS = ('input', 'sender_member_id')
+# Trường agent thấy dưới dạng văn bản: không được chứa mã nội bộ WI-03 (sender_member_id là ngữ cảnh actor).
+AGENT_TEXT_FIELDS = ('input',)
+_CODE_TOKEN = re.compile(r'(?<![\w-])[A-Z]{2,5}-\d{1,3}(?![\w-])')
 
 EXPECTED_FIELD_NAMES = ('title', 'assignee', 'due_date', 'priority')
 MISSING_FIELD_NAMES = frozenset({*EXPECTED_FIELD_NAMES, 'description', 'acceptance_criteria', 'scope'})
@@ -109,6 +117,10 @@ class F05Case(StrictModel):
             raise ValueError('missing_fields trùng lặp')
         return self
 
+    def agent_input(self) -> dict:
+        """Phần agent được thấy khi chạy eval (không kèm nhãn)."""
+        return {k: getattr(self, k) for k in AGENT_INPUT_FIELDS}
+
     def referenced_ids(self) -> set[str]:
         ids = {self.sender_member_id, *self.context_refs, *self.duplicate_label.duplicate_of,
                *self.duplicate_label.similar_not_duplicate}
@@ -142,6 +154,7 @@ def check_cases(cases: list[F05Case], registry: dict) -> list[str]:
     problems = []
     known = set(registry['work_items']) | set(registry['members']) | set(registry['logs']) | set(registry['meetings'])
     edge = set(registry['edge_cases'])
+    gold_codes = (known - set(registry['meetings'])) | edge  # mã nhãn/đáp án; mã biên bản BB-xx không phải đáp án
     for field in ('case_id', 'source_scenario'):
         vals = [getattr(c, field) for c in cases]
         dups = sorted({v for v in vals if vals.count(v) > 1})
@@ -156,6 +169,10 @@ def check_cases(cases: list[F05Case], registry: dict) -> list[str]:
             problems.append(f'{c.case_id}: mã Edge_Cases không có trong WI-03: {bad_edge}')
         if c.sender_member_id not in registry['members']:
             problems.append(f'{c.case_id}: sender_member_id không phải MEM của WI-03')
+        for f in AGENT_TEXT_FIELDS:
+            leaked = sorted(set(_CODE_TOKEN.findall(getattr(c, f))) & gold_codes)
+            if leaked:
+                problems.append(f'{c.case_id}: {f} (đầu vào agent) chứa mã nội bộ/đáp án WI-03: {leaked}')
     return problems
 
 

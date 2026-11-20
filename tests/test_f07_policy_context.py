@@ -131,3 +131,13 @@ def test_legacy_view_maps_new_protocol():
     v = LegacySnapshotView(OnlyNew())
     assert v.project_id == P and not v.refs('LABEL').complete and v.members().complete
     assert v.get_work_item('wi-16').status == 'FOUND'
+
+
+def test_readme_rule_table_matches_shared_error_codes():
+    import pathlib
+    import re
+    text = pathlib.Path('validator/README.md').read_text(encoding='utf-8')
+    rows = dict(re.findall(r'^\| (F07-[A-Z0-9]+-\d{3}) \| ([A-Z_]+) \|', text, flags=re.M))
+    assert set(rows) == {r.value for r in PolicyRuleId}
+    for rule in PolicyRuleId:
+        assert rows[rule.value] == RULE_ERROR_CODE[rule].value, rule

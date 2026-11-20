@@ -93,6 +93,8 @@ def _check_approval(action: ProposedAction, ap: Approval, actor_ctx: Authenticat
                              ('operation', ap.operation, action.operation)):
         if got != want:
             col.add_rule(A, 'approval_mismatch', field=f'approval.{field}')
+    if ap.decided_at > now:
+        col.add_rule(A, 'approval_mismatch', field='approval.decided_at')  # duyệt "trong tương lai" = giả mạo/lệch giờ
     if ap.expires_at is None or ap.expires_at <= now or ap.expires_at > review_expires_at:
         col.add_rule(A, 'approval_expired', field='approval.expires_at')
     if ap.consumed_at is not None:

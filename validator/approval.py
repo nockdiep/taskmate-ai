@@ -63,7 +63,7 @@ from validator.policy import dedupe_errors, rule_error
 from validator.proposal import validate_proposal
 from validator.rbac import build_permission_snapshot, check_approver, required_role, stricter
 from validator.validate import ActorContext as _ScopeActor
-from validator.validate import _check_actor_access, _Collector
+from validator.validate import _check_actor_access, _Collector, _parse, _to_raw
 
 A, S, SC = PolicyRuleId.APPROVAL_001, PolicyRuleId.SCHEMA_001, PolicyRuleId.SCOPE_001
 FINAL_STATUSES = frozenset({ActionStatus.APPROVED, ActionStatus.REJECTED})
@@ -318,6 +318,10 @@ def _apply_one(d: ReviewDecisionItem, actor_ctx: AuthenticatedActorContext, revi
     action = actions.get(d.action_id)
     if d.action_id not in review.action_ids or action is None:
         col.add_rule(A, 'review_action_unknown', field='action_id')
+        return col.errors, None, None, []
+    # Không tin object dựng sẵn (model_construct / sửa list tại chỗ): dump rồi parse lại như validate_proposal.
+    action = _parse(_to_raw(action), col)
+    if action is None:
         return col.errors, None, None, []
     allowed = {ActionStatus.PENDING_REVIEW} | ({ActionStatus.APPROVED} if d.decision == ReviewDecision.EDIT else set())
     if action.status not in allowed:

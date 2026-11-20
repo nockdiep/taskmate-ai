@@ -239,8 +239,10 @@ def test_new_modules_do_not_import_llm_network_or_credentials():
     import pathlib
     banned = {'anthropic', 'openai', 'langchain', 'langgraph', 'executor', 'requests', 'httpx', 'urllib', 'socket',
               'aiohttp'}
-    for name in ('policy', 'context', 'rbac', 'proposal', 'recommendation'):
-        src = pathlib.Path('validator', f'{name}.py').read_text(encoding='utf-8')
+    files = sorted(pathlib.Path('validator').glob('*.py'))
+    assert {'approval.py', 'revalidate.py', 'fingerprint.py', 'proposal.py'} <= {f.name for f in files}
+    for path in files:
+        name, src = path.name, path.read_text(encoding='utf-8')
         tree = ast.parse(src)
         mods = [n.module or '' for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
         mods += [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]

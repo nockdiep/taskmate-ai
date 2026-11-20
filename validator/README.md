@@ -1,52 +1,160 @@
 # F07 Validator + RBAC + approval contract (WI-15)
 
-Deterministic: không LLM, không mạng, không Plane WRITE, không import credential (`tests/test_f07_proposal.py`
-quét import). Mọi lỗi là `ContractError` có `policy_rule_id` (`F07-*`), `code` theo `RULE_ERROR_CODE`,
-`retryable` theo `default_retryable`, `safe_message` tiếng Việt không chứa ID.
+F07 kiểm tra **deterministic**: không gọi LLM, không mạng, không Plane WRITE, không import credential/executor
+(`tests/test_f07_proposal.py` quét import mọi file `validator/*.py`). Mọi lỗi là `ContractError` có
+`policy_rule_id` (`F07-*`), `code` đúng `shared.errors.RULE_ERROR_CODE`, `retryable` theo `default_retryable`,
+`safe_message` tiếng Việt không chứa ID. Actor **chỉ** lấy từ `AuthenticatedActorContext` (server session) — không bao
+giờ từ body client.
 
-| Module | Nội dung | Rule |
-|---|---|---|
-| `policy.py` | `POLICY_VERSION="f07-v0.1"`, `POLICY_RULES` (mô tả/ErrorCode/retryable/module cài), `rule_error()`, `build_result()` | — |
-| `context.py` | `AuthenticatedActorContext` (frozen, chỉ từ server session), `PlaneReadSnapshot` (Protocol), `InMemoryPlaneSnapshot`, `LegacySnapshotView` | — |
-| `rbac.py` | `required_role()`, `check_approver()`, `stricter()`, `build_permission_snapshot()` | F07-ROLE-001 (+ SCOPE-001) |
-| `proposal.py` | `validate_proposal()` → `ProposalValidationResult` (là `ValidationResult` + `required_role`, `role_reasons`) | SCHEMA / UPDATE / SCOPE / READ-001 |
-| `recommendation.py` | `verify_recommendation()` theo §5.7 | F07-F03-001 (+ SCOPE / READ-001) |
-| `fingerprint.py` | `compute_work_item_fingerprint()` — before_state_fingerprint (D19), cùng công thức F08 | — |
-| `revalidate.py` | `revalidate_approved_action()` — kiểm lại ngay trước F08 | APPROVAL / STALE-001 (+ SCHEMA / ROLE / SCOPE / READ) |
-| `approval.py` | `process_review_decisions()` — POST /reviews/{id}/decisions: parse body, idempotency theo submission_id, quyết định từng action, EDIT → revision mới, `ResumePayload` | SCHEMA / APPROVAL / ROLE / SCOPE (+ lỗi của validate_proposal khi EDIT) |
-| `validate.py`, `rules.py`, `snapshot.py` | Bản schema/ID/scope trước đây — giữ nguyên để không vỡ `tests/test_validator_f07.py`; `proposal.py` dùng lại phần parse/ID/scope của nó | — |
+Luồng: Agent → `validate_proposal` → F06 tạo `ReviewRequest` → `process_review_decisions` → resume →
+`revalidate_approved_action` → F08 `execute_approved_action`.
 
-Chưa cài: F07-LIMIT-001 (Agent đếm qua `ToolBudget.record_validator_reject`).
+| Module | Nội dung |
+|---|---|
+| `policy.py` | `POLICY_VERSION="f07-v0.1"`, `POLICY_RULES`, `MESSAGES`, `rule_error()`, `build_result()` |
+| `context.py` | `AuthenticatedActorContext`, `PlaneReadSnapshot` (Protocol), `InMemoryPlaneSnapshot`, `normalize_plane_role()` |
+| `rbac.py` | `required_role()`, `check_approver()`, `stricter()`, `build_permission_snapshot()` |
+| `proposal.py` | `validate_proposal()` → `ProposalValidationResult` |
+| `recommendation.py` | `verify_recommendation()` (F03, §5.7) |
+| `fingerprint.py` | `compute_work_item_fingerprint()` (D19) |
+| `approval.py` | `process_review_decisions()`, `ResumePayload`, `SubmissionStore`, `InMemorySubmissionStore` |
+| `revalidate.py` | `revalidate_approved_action()` |
+| `validate.py`, `rules.py`, `snapshot.py` | Bản schema/ID/scope cũ, giữ để không vỡ `tests/test_validator_f07.py`; module mới dùng lại phần parse/ID/scope |
 
-## Cách dùng
+## API công khai
 
 ```python
-from validator.context import AuthenticatedActorContext
-from validator.proposal import validate_proposal
-from validator.rbac import check_approver, build_permission_snapshot, stricter
+# validator.context
+AuthenticatedActorContext.from_server_session(*, actor_id: str, project_id: str, plane_member_id: str,
+    taskmate_role: ApproverRole | str, plane_role: object, authenticated_at: datetime) -> AuthenticatedActorContext
+class PlaneReadSnapshot(Protocol):          # project_id; list_members/list_cycles/list_labels/list_states()
+    def get_work_item(self, work_item_id: str) -> WorkItemLookup: ...           # FOUND / NOT_FOUND / UNKNOWN
+    def search_work_items(self, query: str | None = None) -> PaginatedResult[WorkItemSummary]: ...
 
-actor = AuthenticatedActorContext.from_server_session(          # backend, sau khi xác thực session
-    actor_id=session.user_id, project_id=session.project_id, plane_member_id=session.plane_member_id,
-    taskmate_role=session.taskmate_role, plane_role=session.plane_role, authenticated_at=session.at)
+# validator.proposal
+validate_proposal(raw_or_action: ProposedAction | Mapping, actor_ctx: AuthenticatedActorContext,
+                  snapshot: PlaneReadSnapshot, *, now: datetime, meeting_sources: Mapping[str, str] | None = None,
+                  trace_ctx: TraceContext | None = None, store: TraceStore | None = None) -> ProposalValidationResult
+# ProposalValidationResult = ValidationResult + required_role: ApproverRole | None + role_reasons: list[str]
 
-res = validate_proposal(raw_action, actor, snapshot, now=now, meeting_sources={source_id: text})
-# res.passed / res.policy_rule_ids / res.errors / res.required_role → ReviewRequest.required_roles_by_action
+# validator.rbac
+required_role(action: ProposedAction, requester_member_id: str | None, now: datetime, *,
+              current: WorkItemSummary | None = None) -> tuple[ApproverRole, list[str]]
+check_approver(action, required: ApproverRole, actor_ctx, now, *, requester_member_id: str | None = None,
+               current: WorkItemSummary | None = None) -> list[ContractError]          # [] = được duyệt
+stricter(a: ApproverRole, b: ApproverRole) -> ApproverRole
+build_permission_snapshot(action, required, actor_ctx, now, *, requester_member_id=None, current=None,
+                          errors=None) -> PermissionSnapshot
 
-# F06, khi người duyệt bấm APPROVE (approver = AuthenticatedActorContext của người duyệt):
-errs = check_approver(action, res.required_role, approver, now, requester_member_id=<người đề xuất>)
-snap = build_permission_snapshot(action, res.required_role, approver, now,
-                                 requester_member_id=<người đề xuất>, errors=errs)
-# EDIT: new_required = stricter(old_required, validate_proposal(edited...).required_role)
+# validator.recommendation
+verify_recommendation(rec: Recommendation | Mapping, *, action_id: str, revision: int, snapshot: PlaneReadSnapshot,
+                      skill_profiles: Iterable[SkillProfile] | Mapping[str, SkillProfile],
+                      now: datetime) -> ValidationResult
 
-# Ngay trước F08 (snapshot = dữ liệu Plane vừa đọc lại; approver = session HIỆN TẠI của người duyệt):
-rv = revalidate_approved_action(action, approval, approver, snapshot, now=now,
-                                required_role=review.required_roles_by_action[action.action_id],
-                                review_expires_at=review.expires_at, requester_member_id=<người đề xuất>)
-if not rv.passed:   # action → INVALIDATED, approval.invalidated_at = now, ghi audit; KHÔNG gọi F08
-    ...
+# validator.fingerprint
+compute_work_item_fingerprint(item: WorkItemSummary) -> str          # 64 hex
+
+# validator.approval
+process_review_decisions(raw_body: Mapping, actor_ctx, review: ReviewRequest, actions: Mapping[str, ProposedAction],
+                         snapshot, submissions: SubmissionStore, *, now: datetime,
+                         requesters: Mapping[str, str] | None = None, existing_approvals: Iterable[Approval] = (),
+                         meeting_sources: Mapping[str, str] | None = None,
+                         ) -> tuple[ReviewProcessResponse, list[Approval], ResumePayload | None,
+                                    dict[str, ProposedAction]]
+request_fingerprint(body: ReviewDecisionInput) -> str
+
+# validator.revalidate
+revalidate_approved_action(action: ProposedAction, approval: Approval, actor_ctx, snapshot, *, now: datetime,
+                           required_role: ApproverRole, review_expires_at: datetime,
+                           requester_member_id: str | None = None, trace_ctx=None, store=None) -> ValidationResult
 ```
 
-`before_state_fingerprint` khi tạo UPDATE/ASSIGN/ATTACH_CYCLE: `compute_work_item_fingerprint(item_vừa_đọc)`.
+## policy_rule_id → ErrorCode → khi nào xảy ra
+
+| policy_rule_id | ErrorCode | retryable | Xảy ra khi | Ở đâu |
+|---|---|---|---|---|
+| F07-SCHEMA-001 | VALIDATION_FAILED | không | Field lạ (approved, actor_id, user_id, role…), sai kiểu, operation ≠ payload.operation, object dựng sẵn bằng `model_construct`; `payload_hash` ≠ nội dung; UPDATE/ASSIGN/ATTACH_CYCLE thiếu `before_state_fingerprint`; evidence thiếu provenance / `captured_at` tương lai; MEETING_SPAN sai hash/span/excerpt hoặc không tra được nguồn; body quyết định duyệt sai cấu trúc; EDIT đổi operation hoặc không đổi gì | proposal, approval, revalidate |
+| F07-UPDATE-001 | VALIDATION_FAILED | không | UPDATE_WORK_ITEM chứa `assignee_ids`/`cycle_id` (kiểm trên dict thô, D28) | proposal |
+| F07-SCOPE-001 | SCOPE_VIOLATION | không | project_id ≠ project của session; actor không còn là member active; assignee không active/eligible; cycle/label/work item/evidence không thuộc project; review thuộc project khác | proposal, rbac, approval, revalidate |
+| F07-ROLE-001 | FORBIDDEN | không | Plane guest/viewer/không rõ; MEMBER duyệt việc cần OWNER hoặc việc không phải của chính mình; quyền bị hạ sau khi duyệt; `permission_snapshot` không cho phép / yêu cầu thấp hơn | rbac, approval, revalidate |
+| F07-APPROVAL-001 | APPROVAL_INVALID | không | Không phải APPROVE; lệch action_id/revision/hash/project/operation; hết hạn, không có hạn, hạn vượt review, `decided_at` tương lai; đã consume/invalidate; actor lệch session; action không APPROVED; review không PENDING/hết hạn/sai id; action ngoài review hoặc đã có quyết định; `submission_id` dùng lại với nội dung khác | approval, revalidate |
+| F07-STALE-001 | STALE_STATE | không | Fingerprint work item hiện tại ≠ `before_state_fingerprint`; CREATE gặp work item trùng tiêu đề ngoài `duplicate_candidates` | revalidate |
+| F07-READ-001 | PAGINATION_INCOMPLETE | **có** | Cần kết luận "không tồn tại/không trùng" khi `complete=False` hoặc lookup UNKNOWN; dữ liệu mâu thuẫn; CREATE `read_complete=False` không có ứng viên trùng | proposal, recommendation, revalidate |
+| F07-F03-001 | VALIDATION_FAILED | không | Recommendation sai §5.7: eligible không thật/bị loại bớt, evaluated ≠ eligible khi data_complete, rank sai, evidence không tồn tại/không giao cho candidate, skill ref sai member/project, kỹ năng tự khai không nêu limitation | recommendation |
+| F07-LIMIT-001 | VALIDATION_FAILED | không | **Chưa cài trong validator** — Agent đếm qua `ToolBudget.record_validator_reject` | — |
+
+## F06 (Ngân) gọi process_review_decisions
+
+```python
+from validator.approval import process_review_decisions
+
+# Trong handler POST /reviews/{review_request_id}/decisions
+actor = AuthenticatedActorContext.from_server_session(...)      # từ session, KHÔNG từ request.json()
+resp, approvals, resume, actions = process_review_decisions(
+    request.json(), actor, review, actions_by_id, snapshot, submission_store, now=utcnow(),
+    requesters={aid: a_requester_member_id for aid in review.action_ids},   # người đề xuất, backend lưu lúc tạo
+    existing_approvals=approvals_of_review, meeting_sources=meeting_texts)
+# Lưu trong MỘT transaction: approvals (mới + bản bị invalidated_at), actions (status/revision mới),
+# review (payload_hashes / required_roles_by_action / status đã cập nhật tại chỗ).
+return resp.as_response()        # đúng ReviewDecisionResponse File 02; resp.errors để trace/log
+if resume is not None and resume.resume_ready:
+    graph.resume(thread_id=resume.thread_id, value=resume.model_dump(mode='json'))
+```
+
+- `resp.status`: ACCEPTED (≥1 quyết định áp dụng) / ALREADY_PROCESSED (gửi lại đúng nội dung) / CONFLICT (cùng
+  submission_id, nội dung hoặc actor khác) / REJECTED (body sai, review hết hạn/không PENDING/khác project, hoặc mọi
+  quyết định đều lỗi).
+- Mỗi `action_results[i]`: `APPROVED` / `REJECTED` / `EDITED` / `FAILED` + `safe_error_code`.
+- `resume_status`: RESUMED khi mọi action đã APPROVED/REJECTED; WAITING; BLOCKED khi review hết hạn/không PENDING.
+- `submission_store` bản thật: bảng SQLite UNIQUE(submission_id), `put()` trả False nếu đã có.
+
+## F08 (Diệp) nhận kết quả revalidate
+
+```python
+from validator.revalidate import revalidate_approved_action
+
+def f07_revalidate(action, approval):         # truyền làm revalidate_fn cho execute_approved_action
+    return revalidate_approved_action(
+        action, approval, approver_ctx_from_current_session, fresh_plane_snapshot, now=utcnow(),
+        required_role=review.required_roles_by_action[action.action_id],
+        review_expires_at=review.expires_at, requester_member_id=requester_of[action.action_id])
+
+execute_approved_action(action, approval, store=..., write_adapter=..., read_adapter=...,
+                        revalidate_fn=f07_revalidate, fingerprint_fn=compute_work_item_fingerprint)
+```
+
+- `rv.passed is True` → F08 claim (đặt `approval.consumed_at` trong cùng transaction) → WRITE → read-back.
+- `rv.passed is False` → action **INVALIDATED**, `approval.invalidated_at = now`, ghi audit với `rv.policy_rule_ids`;
+  **không** gọi API ghi. Muốn thực thi phải có revision/approval mới qua F06.
+- F08 dùng **cùng** `compute_work_item_fingerprint` (golden vector dưới đây) khi so before-state và read-back.
+- Hợp đồng được khóa bằng `tests/test_f07_integration_contract.py` (spy executor); phần gọi `executor.service` thật
+  tự chạy khi nhánh F08 merge (hiện skip có lý do).
+
+## Golden vector fingerprint
+
+`compute_work_item_fingerprint` = SHA-256(JCS(`WorkItemSummary.model_dump(mode='json')` bỏ `provenance`,
+`assignee_ids`/`label_ids` đã sắp xếp)). `created_at = 2026-11-18T02:00:00Z`; `updated_at = 2026-11-19T09:30:00Z`
+(trừ vector 3: `2026-11-18T02:00:00Z`); project `proj-minishop`.
+
+| # | Work item | fingerprint |
+|---|---|---|
+| 1 | `wi-16` "Sửa lỗi treo giỏ hàng trống", assignee `[m-ha]`, state `s-todo`, labels `[l-mobile, l-backend]`, priority low, due 2026-11-25, không cycle | `a9e220e06f0074ebff3d7414d20aea67e7c40d8c30aeef43f2c9f16b6fd4f675` |
+| 2 | `wi-17` "API thanh toán", description "Tích hợp cổng VNPay", assignee `[m-khoa]`, state `s-doing`, cycle `c-s12`, priority high, due 2026-11-30 | `a9bc98d589bb3e8c986c62ddc61f4b525c7681ff26d368c0a6672997fa0cc7f3` |
+| 3 | `wi-18` "Viết tài liệu", không assignee/label/state/cycle/priority, due_date null | `543c70c83f49a23daf6d63102b9893bb98592eb7efb40d4c458081341facb99f` |
+
+Đổi provenance hoặc thứ tự id → hash không đổi; đổi title/assignee/cycle/state/priority/due_date/description/label/
+updated_at → hash đổi (`tests/test_f07_fingerprint.py`).
+
+## Cần Leader duyệt
+
+1. **Chuyển `compute_work_item_fingerprint` sang `shared/hashing.py`** để F07 và F08 dùng đúng một hàm (hiện là bản
+   sao trong `validator/fingerprint.py`, khóa bằng golden vector; F08 phải ra cùng hash).
+2. **Thêm `created_by` (Plane member ID người đề xuất) vào `ProposedAction`** (hoặc một bảng phía server). Hiện F06/F08
+   phải truyền `requesters` riêng; thiếu thì Member không duyệt được việc của chính mình (fail-closed).
+3. Chốt hệ mã rule `F07-*` thay cho `POL-*` trong D03/D23.
+4. Chốt các giả định chặt hơn đặc tả: #7 (work item đang high/Cycle/giao người khác → Owner), #18 (READ-001 ở
+   revalidate → INVALIDATED thay vì BLOCKED), #27 (REJECT/EDIT cũng cần đủ quyền).
+5. `ReviewRequest` chưa có `project_id`; F07 đang suy ra từ các action (giả định #30).
 
 ## Giả định
 
@@ -72,7 +180,7 @@ Các điểm đặc tả chưa nói rõ; đã chọn phương án an toàn nhấ
    chặn. TaskMate OWNER mà Plane guest vẫn bị chặn (giao TaskMate ∩ Plane).
 9. **Hạn quá khứ** so theo ngày Asia/Ho_Chi_Minh qua `is_due_date_in_past` (D27); hạn = hôm nay không phải quá khứ.
 10. **Thiếu `before_state_fingerprint`** (UPDATE/ASSIGN/ATTACH_CYCLE) → F07-SCHEMA-001 (D19 bắt buộc lưu). So khớp
-    fingerprint là STALE-001 ở bước revalidate, chưa cài.
+    fingerprint là STALE-001 ở `revalidate_approved_action`.
 11. **Evidence** (mọi kind): `project_id` bắt buộc và phải bằng project của actor (thiếu → SCOPE-001); `provenance`
     toàn khoảng trắng hoặc `captured_at` ở tương lai → SCHEMA-001. GOAL_REFERENCE/SKILL_PROFILE/OTHER chưa có nguồn tra
     cứu nên chỉ kiểm các điều kiện này.
@@ -153,3 +261,12 @@ Các điểm đặc tả chưa nói rõ; đã chọn phương án an toàn nhấ
 34. **EDIT**: vai trò mới = `stricter(cũ, required_role(bản sửa, người đề xuất gốc), required_role từ
     validate_proposal với người sửa)` — không bao giờ giảm. Approval EDIT có `reviewed_payload_hash` = hash TRƯỚC khi
     sửa, `revision` cũ, `expires_at=None`. Bản sửa phải khác bản cũ theo `payload_for_hash`.
+35. **Test tích hợp** (`tests/test_f07_integration_contract.py`) dùng spy executor và đúng quy ước bên gọi (chỉ gọi F08
+    khi revalidate passed). Phần gọi executor thật giả định API như bản tham khảo F08:
+    `execute_approved_action(action, approval, *, store, write_adapter, read_adapter, revalidate_fn, fingerprint_fn)`,
+    `executor.write_adapter.MockPlaneWriteAdapter(mode=...)` có `.read_adapter`, `executor.store.ExecutorStore(path)`.
+    Thiếu file, chạm credential, hoặc API khác → `pytest.skip` kèm lý do (không giả PASS).
+36. **Approval có `decided_at` sau `now`** → APPROVAL-001 ở revalidate (duyệt "từ tương lai" = giả mạo hoặc lệch đồng
+    hồ; fail-closed).
+37. **`process_review_decisions` không tin object action dựng sẵn**: dump rồi parse lại như `validate_proposal`
+    (`model_construct`, operation lệch payload → SCHEMA-001, không tạo Approval).

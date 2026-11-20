@@ -129,7 +129,9 @@ _DEADLINE_CUES = ('hạn', 'deadline', 'due', 'trước', 'xong', 'hoàn thành'
 _HEDGES = ('khoảng', 'tầm', 'chừng', 'cỡ', 'có thể', 'hoặc', 'dự kiến', 'or', 'about', 'around', 'approximately', 'maybe')
 _ISO = re.compile(r'(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)')
 _VI_WORDS = re.compile(r'ngày\s+(\d{1,2})\s+tháng\s+(\d{1,2})(?:\s+năm\s+(\d{4}))?')
-_NUMERIC = re.compile(r'(?<![\d/.-])(\d{1,2})[/.-](\d{1,2})(?:[/.-](\d{2,4}))?(?![\d/.-])')
+# Sau ngày: không được nối tiếp bằng chữ số hoặc dấu phân cách ngày ('/', '-', '.' + chữ số). Dấu '.' KẾT CÂU
+# ("hạn 30/11/2026.", "30.11.2026.") không phải phân cách ngày → vẫn khớp (P2-1); "30/11/2026/5", "30.11.2026.5" thì không.
+_NUMERIC = re.compile(r'(?<![\d/.-])(\d{1,2})[/.-](\d{1,2})(?:[/.-](\d{2,4}))?(?![\d/-])(?!\.\d)')
 
 
 def _date_expressions(q: str) -> list[tuple[int, int, int | None] | None]:
@@ -193,7 +195,9 @@ _NEGATIONS = ('không', 'chẳng', 'chưa', 'đừng', 'chớ', 'bỏ', 'tránh'
               'avoid', 'remove', 'cancel', 'drop')
 _CORRECTIONS = ('à không', 'à thôi', 'nhầm', 'sửa lại', 'đổi ý', 'thay vào đó', 'thôi', 'actually', 'instead',
                 'correction', 'i mean', 'scratch that')
-_SENTENCE_SPLIT = re.compile(r'(?<!\d)[.!?;](?!\d)|\n')
+# '!?;' luôn kết câu; '.' kết câu khi KHÔNG nối tiếp chữ số (giữ "30.11.2026", "v1.2"), kể cả khi đứng sau chữ số
+# ("hạn 30/11/2026. Họp 25/11" là hai câu — P2-1).
+_SENTENCE_SPLIT = re.compile(r'[!?;]|\.(?!\d)|\n')
 _CLAUSE_SPLIT = re.compile(r'(?<!\d),|,(?!\d)|\b(?:but|however|and|then)\b|(?<!\w)(?:nhưng|tuy nhiên|và|rồi)(?!\w)')
 
 

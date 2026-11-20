@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Iterable
 
 from agent.ids import new_id
 from agent.routing import guard_code
-from agent.tools import READ_TOOL_NAMES
+from agent.tools import READ_TOOL_NAMES, TOOL_SPECS
 from shared.models import EventEnvelope, EventType, StopReason, WaitState
 
 if TYPE_CHECKING:
@@ -45,12 +45,42 @@ def _proper_noun_candidates(text: str) -> set[str]:
     return out
 
 
+_SPEAKER_LABEL = re.compile(r'^[ \t\-–•*>]*([^\W\d_][\w]*(?:[ \t]+[^\W\d_][\w]*){0,4})[ \t]*:', re.MULTILINE)
+
+
+def _meeting_name_candidates(text: str) -> set[str]:
+    """P2-4: biên bản họp thường nêu tên ở đầu câu/dòng ("Nguyễn Văn An gửi…", "An: …") mà
+    _proper_noun_candidates bỏ qua. Thêm (fail-closed, che thừa còn hơn lộ):
+    - mọi từ thuộc chuỗi ≥2 từ viết hoa liên tiếp (tên nhiều từ), kể cả khi chuỗi đứng đầu câu;
+    - từ viết hoa trong nhãn người nói đầu dòng ("Nguyễn Văn An:", "An:").
+    """
+    text = unicodedata.normalize('NFC', text)
+    out = _proper_noun_candidates(text)
+    run: list[str] = []
+    prev_end = -1
+    for m in [*_WORD.finditer(text), None]:
+        w = m.group() if m else ''
+        capital = bool(w) and w[0].isupper() and not w.isdigit()
+        adjacent = m is not None and prev_end >= 0 and text[prev_end:m.start()].strip(' \t') == ''
+        if capital and (adjacent or not run):
+            run.append(w)
+        else:
+            if len(run) >= 2:
+                out.update(x for x in run if len(x) >= 2)
+            run = [w] if capital else []
+        prev_end = m.end() if m else -1
+    for m in _SPEAKER_LABEL.finditer(text):
+        out.update(w for w in m.group(1).split() if len(w) >= 2 and w[0].isupper())
+    return out
+
+
 def sensitive_terms(state: 'AgentGraphState') -> tuple[list[str], list[str]]:
     """(tên người đã biết, từ có thể là tên riêng). D24: redact PII trong log/trace.
 
     - Đã biết: tên thành viên đã đọc (đầy đủ + tên gọi), assignee_text của F05.
     - Có thể: từ viết hoa không đứng đầu câu trong yêu cầu và câu trả lời của người dùng (trước khi đọc members
-      Agent chưa biết đâu là tên người).
+      Agent chưa biết đâu là tên người); với F02 thêm ứng viên tên từ meeting_input.meeting_text (P2-4) — chỉ
+      dùng để che, meeting_text không bao giờ được ghi vào trace.
     """
     known: set[str] = set()
     for r in state.observed_records.values():
@@ -68,6 +98,9 @@ def sensitive_terms(state: 'AgentGraphState') -> tuple[list[str], list[str]]:
     maybe: set[str] = set()
     for text in [state.user_request, *(t.text for t in state.user_turns)]:
         maybe |= _proper_noun_candidates(text)
+    meeting = getattr(state, 'meeting_input', None)
+    if meeting is not None and meeting.meeting_text:
+        maybe |= _meeting_name_candidates(meeting.meeting_text)
     return [t for t in known if len(t.strip()) >= 2], sorted(maybe - known)
 
 
@@ -131,15 +164,46 @@ def run_started(state: 'AgentGraphState', now: datetime, *, model_version: str, 
     })
 
 
+_SAFE_KIND = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
+F02_SUMMARY_PREFIX = '[F02_STRUCTURED]'
+
+
+def _safe_kind(kind: str | None) -> str:
+    return kind if kind and _SAFE_KIND.fullmatch(kind) else '[UNKNOWN]'
+
+
+def _structured_summary(decision_kind: str, selected: str, accepted: bool, guard_reason: str | None) -> str:
+    """Summary do backend dựng CHỈ từ giá trị thuộc tập cố định/đã chuẩn hóa — không chứa văn bản tự do."""
+    status = 'ACCEPTED' if accepted else 'REJECTED'
+    code = guard_code(guard_reason)
+    return f'{F02_SUMMARY_PREFIX} {_safe_kind(decision_kind)} via {safe_selected(selected)}: {status}' + \
+        (f' ({code})' if code else '')
+
+
+def _summary_for_trace(state: 'AgentGraphState', *, decision_kind: str, selected: str, decision_summary: str | None,
+                       accepted: bool, guard_reason: str | None) -> str | None:
+    """D24 — fail-closed cho run F02 (có meeting_input): biên bản họp là văn bản tự do nhiều tên người mà heuristic
+    nhận diện tên (đầu câu, chữ thường, tên chưa có trong member records) không bảo đảm che hết. Vì vậy KHÔNG ghi
+    văn bản tự do của router/LLM vào trace; thay bằng summary cấu trúc. Các run khác giữ redaction hiện có.
+    Nội dung F02 extraction/proposal/evidence trong state không bị ảnh hưởng (chỉ payload trace)."""
+    if decision_summary is None:
+        return None
+    if getattr(state, 'meeting_input', None) is not None:
+        return _structured_summary(decision_kind, selected, accepted, guard_reason)
+    known, maybe = sensitive_terms(state)
+    return redact_text(decision_summary, known, maybe_terms=maybe)
+
+
 def step(state: 'AgentGraphState', now: datetime, *, step_index: int, selected: str, decision_kind: str,
          decision_summary: str | None, accepted: bool, guard_reason: str | None, duration_ms: int,
          error: str | None = None) -> EventEnvelope:
-    known, maybe = sensitive_terms(state)
     return _event(state, EventType.AGENT_STEP, now, {
         'step_index': step_index,
         'selected_tool': safe_selected(selected),
         'decision_kind': decision_kind,
-        'decision_summary': redact_text(decision_summary, known, maybe_terms=maybe),
+        'decision_summary': _summary_for_trace(state, decision_kind=decision_kind, selected=selected,
+                                               decision_summary=decision_summary, accepted=accepted,
+                                               guard_reason=guard_reason),
         'accepted': accepted,
         # Chỉ mã cấu trúc; thông điệp đầy đủ (có thể chứa tên người) chỉ nằm trong state.guard_feedback cho LLM.
         'guard_reason': guard_code(guard_reason),
@@ -179,6 +243,11 @@ def tool_called(state: 'AgentGraphState', now: datetime, outcome: 'DispatchOutco
     }, span_id=outcome.call_id)
 
 
+def _counts_agent_time(tool_name: str) -> bool:
+    spec = TOOL_SPECS.get(tool_name)
+    return True if spec is None else spec.counts_agent_time  # ngoài allowlist không tới đây (bị chặn ở dispatcher)
+
+
 def tool_result(state: 'AgentGraphState', now: datetime, outcome: 'DispatchOutcome', *, source_ids: list[str]) -> EventEnvelope:
     r = outcome.result
     assert r is not None
@@ -196,7 +265,8 @@ def tool_result(state: 'AgentGraphState', now: datetime, outcome: 'DispatchOutco
         'attempts': [{'attempt_no': a.attempt_no, 'status': a.status, 'error_code': a.error_code, 'latency_ms': a.latency_ms,
                       'abandoned': a.abandoned, 'saturated': a.saturated}
                      for a in outcome.attempts],
-        'counts_agent_time': outcome.excluded_time_s == 0.0,
+        # Phân loại theo metadata của ToolSpec, KHÔNG suy ra từ thời gian chạy (F03 trả tức thì vẫn là F03).
+        'counts_agent_time': _counts_agent_time(outcome.tool_name),
     }, span_id=outcome.call_id)
 
 

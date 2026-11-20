@@ -260,6 +260,9 @@ class ToolDispatcher:
         agent_ms = 0
         excluded_s = 0.0
         result: ToolResult[Any] | None = None
+        # F03: MỘT ngân sách f03_timeout_s cho cả lời gọi logic (mọi lần thử + backoff), riêng với thời gian Agent
+        # (§3.2). Lần retry chỉ nhận phần CÒN LẠI, không được cấp lại trọn f03_timeout_s (P2-3).
+        f03_deadline = None if spec.counts_agent_time else self._clock.monotonic() + self._f03_timeout_s
         for attempt_no in range(1, self._max_attempts + 1):
             if spec.counts_agent_time:
                 # Mỗi lần thử không được vượt thời gian Agent còn lại (§3.2: 60s gồm cả timeout/retry của tool).
@@ -268,7 +271,10 @@ class ToolDispatcher:
                     break
                 timeout_s = min(self._read_timeout_s, remaining_s)
             else:
-                timeout_s = self._f03_timeout_s  # F03: ngân sách riêng §3.2, không cắt theo thời gian Agent
+                assert f03_deadline is not None
+                timeout_s = f03_deadline - self._clock.monotonic()  # F03: phần ngân sách riêng còn lại
+                if timeout_s <= 0:
+                    break
             call: Callable[[], Any] = self._bind(spec, args, req.session_user_id, f03_input, timeout_s)
             t0 = self._clock.monotonic()
             result = self._attempt(call, spec, req.call_id, timeout_s)
@@ -280,11 +286,20 @@ class ToolDispatcher:
             outcome.attempts.append(AttemptRecord(attempt_no, result.status, result.error_code.value if result.error_code else None,
                                                   int(round(dt * 1000)), abandoned=self._last_abandoned,
                                                   saturated=self._last_saturated))
-            if not self._should_retry(result, attempt_no, req.remaining_agent_ms - agent_ms):
+            if spec.counts_agent_time:
+                budget_left_ms = req.remaining_agent_ms - agent_ms
+            else:
+                assert f03_deadline is not None
+                budget_left_ms = int((f03_deadline - self._clock.monotonic()) * 1000)
+            if not self._should_retry(result, attempt_no, budget_left_ms):
                 break
             t1 = self._clock.monotonic()
             self._clock.sleep(self._backoff_s)
-            agent_ms += int(round((self._clock.monotonic() - t1) * 1000))
+            slept = self._clock.monotonic() - t1
+            if spec.counts_agent_time:
+                agent_ms += int(round(slept * 1000))
+            else:
+                excluded_s += slept  # backoff của F03 trừ vào ngân sách F03, không vào thời gian Agent
         outcome.result = result
         outcome.agent_time_ms = agent_ms
         outcome.excluded_time_s = excluded_s
@@ -363,6 +378,17 @@ def _clip(text: str | None, limit: int = _UNTRUSTED_TEXT_LIMIT) -> str | None:
     return text if len(text) <= limit else text[:limit] + '…'
 
 
+def _work_item_business_fields(item: WorkItemSummary) -> dict[str, Any]:
+    """P2-2: trường nghiệp vụ của Work Item lấy NGUYÊN từ DTO (WorkItemSummary/WorkItemDetail) — không suy diễn.
+    None/[] giữ nguyên nghĩa "Plane không có giá trị". Giá trị dạng JSON (ISO date, enum value) để lưu checkpoint."""
+    return {
+        'due_date': item.due_date.isoformat() if item.due_date is not None else None,
+        'priority': item.priority.value if item.priority is not None else None,
+        'cycle_id': item.cycle_id,
+        'label_ids': list(item.label_ids),
+    }
+
+
 def extract_records(result: ToolResult[Any]) -> list[ExtractedRecord]:
     data = result.data
     if data is None:
@@ -377,7 +403,8 @@ def extract_records(result: ToolResult[Any]) -> list[ExtractedRecord]:
                                        {'status': it.status, 'role': it.role, 'eligible': it.eligible}))
         elif isinstance(it, (WorkItemSummary, WorkItemDetail)):
             out.append(ExtractedRecord('WORK_ITEM', it.work_item_id, it.project_id, it.title,
-                                       {'state_id': it.state_id, 'assignee_ids': list(it.assignee_ids)}))
+                                       {'state_id': it.state_id, 'assignee_ids': list(it.assignee_ids),
+                                        **_work_item_business_fields(it)}))
         elif isinstance(it, PlaneRef):
             out.append(ExtractedRecord(it.kind, it.id, it.project_id, it.name, {}))
         elif isinstance(it, Recommendation):
@@ -426,7 +453,8 @@ def _item_view(item: Any) -> tuple[dict[str, Any], bool]:
         title, title_clipped = _clip(item.title), _clip(item.title) != item.title
         desc, desc_clipped = _clip(item.description), _clip(item.description) != item.description
         return ({'work_item_id': item.work_item_id, 'title': title, 'description': desc,
-                 'state_id': item.state_id, 'assignee_ids': list(item.assignee_ids)}, title_clipped or desc_clipped)
+                 'state_id': item.state_id, 'assignee_ids': list(item.assignee_ids),
+                 **_work_item_business_fields(item)}, title_clipped or desc_clipped)
     if isinstance(item, PlaneRef):
         return {'id': item.id, 'name': item.name, 'kind': item.kind}, False
     return {'type': type(item).__name__}, False

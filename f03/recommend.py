@@ -46,6 +46,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -140,9 +141,11 @@ except ImportError as exc:
 
 try:
     from .llm_client import (
+        CLAUDE_TIMEOUT_S,
         LLMClient,
         LLMError,
         LLMKeyMissingError,
+        LLMTimeoutError,
         ClaudeClient,
         MemberBundle,
         MemberEvidence,
@@ -151,16 +154,19 @@ try:
         make_ranker,
         resolve_api_key,
         tokenize,
+        validate_ranked_candidates,
     )
-    from .rag_index import retrieve_with_fallback
+    from .rag_index import load_snapshot, retrieve_with_fallback, snapshot_expected
     from .fts_fallback import (
         retrieve_similar_work_evidence as _fts_retrieve,
     )
 except ImportError:  # chay truc tiep: python f03/recommend.py
     from llm_client import (  # type: ignore[no-redef]
+        CLAUDE_TIMEOUT_S,
         LLMClient,
         LLMError,
         LLMKeyMissingError,
+        LLMTimeoutError,
         ClaudeClient,
         MemberBundle,
         MemberEvidence,
@@ -169,8 +175,10 @@ except ImportError:  # chay truc tiep: python f03/recommend.py
         make_ranker,
         resolve_api_key,
         tokenize,
+        validate_ranked_candidates,
     )
-    from rag_index import retrieve_with_fallback  # type: ignore[no-redef]
+    from rag_index import (  # type: ignore[no-redef]
+        load_snapshot, retrieve_with_fallback, snapshot_expected)
     from fts_fallback import (  # type: ignore[no-redef]
         retrieve_similar_work_evidence as _fts_retrieve,
     )
@@ -184,6 +192,68 @@ F03_MAX_ELIGIBLE = 25
 F03_TIMEOUT_S = 45.0
 # 1 read cau truc + 1 read retrieval cho moi member, + 2 du phong.
 F03_MAX_READS_EXTRA = 2
+# P2-4: du tru trong ngan sach 45s cho buoc xep hang du phong cuc bo
+# (MockRanker, khong I/O) — retrieval dung som hon deadline mot khoang nay,
+# LLM chi duoc cap phan con lai TRU khoang nay.
+RANK_RESERVE_S = 1.0
+RANK_RESERVE_RATIO = 0.1
+# Python cannot forcibly cancel an arbitrary blocking ranker.  Bound the
+# number of abandoned daemon workers so repeated timeouts cannot create an
+# unbounded number of live threads.  A slot is released only when the worker
+# really exits (including a late result which the caller has already ignored).
+MAX_INFLIGHT_RANK_THREADS = 4
+
+
+_RANK_THREAD_SLOTS = threading.BoundedSemaphore(MAX_INFLIGHT_RANK_THREADS)
+
+
+class RankWorkerCapacityError(LLMTimeoutError):
+    """Khong tao them worker vi cac ranker blocking truoc van con song."""
+
+
+def _rank_within(client, request: RankingRequest, timeout_s: float) -> list:
+    """Goi ranker (LLM) trong timeout_s giay va kiem tra kieu ket qua (P2-3).
+
+    - ClaudeClient nhan timeout_s de transport HTTP tu cat (khong vuot
+      ngan sach con lai).
+    - Ranker/adapter KHONG ton trong timeout: cho toi da timeout_s roi bo
+      ket qua den muon (thread daemon; Python khong dung cuong buc thread).
+    Loi/timeout/sai kieu -> LLMError (LLMTimeoutError khi het gio)."""
+    if timeout_s <= 0:
+        raise LLMTimeoutError("het ngan sach F03 truoc khi goi ranker")
+    if not _RANK_THREAD_SLOTS.acquire(blocking=False):
+        raise RankWorkerCapacityError(
+            "ranker worker limit reached after earlier blocking calls")
+    box: dict = {}
+    done = threading.Event()
+
+    def target() -> None:
+        try:
+            if isinstance(client, ClaudeClient):
+                box["value"] = client.rank(request, max_candidates=3,
+                                           timeout_s=timeout_s)
+            else:
+                box["value"] = client.rank(request, max_candidates=3)
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+        finally:
+            _RANK_THREAD_SLOTS.release()
+            done.set()
+
+    worker = threading.Thread(target=target, name="f03-ranker", daemon=True)
+    try:
+        worker.start()
+    except BaseException:
+        _RANK_THREAD_SLOTS.release()
+        raise
+    if not done.wait(timeout_s):
+        raise LLMTimeoutError(f"ranker vuot {timeout_s:.2f}s con lai")
+    if "error" in box:
+        err = box["error"]
+        if isinstance(err, LLMError):
+            raise err
+        raise LLMError(type(err).__name__) from err
+    return validate_ranked_candidates(box.get("value"))
 
 
 # ---------------------------------------------------------------------------
@@ -398,12 +468,22 @@ def structured_fallback_evidence(store: F03Store, member_id: str,
 
 
 def _retrieve(store: F03Store, project_id: str, member_id: str,
-              query_text: str, top_k: int, backend: str) -> dict:
+              query_text: str, top_k: int, backend: str,
+              snapshot: dict | None = None) -> dict:
     """Goi retrieval WI-08 (Chroma mac dinh, FTS khi backend='fts'
-    hoac khi Chroma loi — retrieve_with_fallback)."""
+    hoac khi Chroma loi — retrieve_with_fallback).
+
+    P2-1: backend='fts' PHAI doi chieu snapshot authoritative
+    (expected_hashes) nhu nhanh fallback cua retrieve_with_fallback —
+    khong chap nhan noi dung SQLite/FTS khac snapshot."""
     if backend == "fts":
-        return _fts_retrieve(project_id, member_id, query_text,
-                             top_k=top_k, db_path=store.db_path)
+        if snapshot is None:
+            snapshot = load_snapshot(store.snapshot_path, project_id)
+        return _fts_retrieve(
+            project_id, member_id, query_text, top_k=top_k,
+            db_path=store.db_path,
+            expected_hashes=snapshot_expected(
+                snapshot, project_id, member_id, False))
     return retrieve_with_fallback(
         project_id, member_id, query_text, top_k=top_k,
         persist_dir=store.persist_dir, db_path=store.db_path,
@@ -411,10 +491,15 @@ def _retrieve(store: F03Store, project_id: str, member_id: str,
 
 
 def build_member_bundle(store: F03Store, project_id: str, member: dict,
-                        query_text: str, top_k: int, backend: str
+                        query_text: str, top_k: int, backend: str,
+                        snapshot: dict | None = None
                         ) -> tuple[MemberBundle, dict, list[str]]:
     """Doc 1 member: skill profile + history + workload (1 read cau
-    truc) + retrieval (1 read). Tra (bundle, counts, limitations)."""
+    truc) + retrieval (1 read). Tra (bundle, counts, limitations).
+
+    counts['retrieval_complete'] (P2-2): retrieval cua member nay CHI
+    day du khi backend bao completeness.complete=True (da doi chieu
+    snapshot, khong missing/stale/outdated/index hong)."""
     mid = member["member_id"]
     profiles = store.skill_profiles.get(mid, [])
     history = _member_history(store, mid)
@@ -422,8 +507,18 @@ def build_member_bundle(store: F03Store, project_id: str, member: dict,
     extra = store.workload_extra.get(mid, {})
     limitations: list[str] = []
 
-    result = _retrieve(store, project_id, mid, query_text, top_k,
-                       backend)
+    result = _retrieve(store, project_id, mid, query_text, top_k, backend,
+                       snapshot=snapshot)
+    completeness = result.get("completeness") or {}
+    retrieval_complete = completeness.get("complete") is True
+    # Giu limitation cua backend (fallback Chroma->FTS, evidence bi loai,
+    # index chua day du) — truoc day bi bo mat o day (P2-2).
+    limitations.extend(str(l) for l in result.get("limitations") or [])
+    if not retrieval_complete:
+        limitations.append(
+            f"Retrieval cho {mid} chua day du: "
+            f"{completeness.get('reason') or 'backend khong bao complete'}"
+            " — retrieval_coverage.read_complete=false.")
     evidence: list[MemberEvidence] = []
     for e in result.get("evidence", []):
         evidence.append(MemberEvidence(
@@ -475,6 +570,7 @@ def build_member_bundle(store: F03Store, project_id: str, member: dict,
     counts = {
         "rag": len(evidence) if not structured_used else 0,
         "structured_fallback": len(evidence) if structured_used else 0,
+        "retrieval_complete": retrieval_complete,
     }
     return bundle, counts, limitations
 
@@ -487,7 +583,12 @@ def verify_ranked(store: F03Store, project_id: str,
                   ranked: list, eligible_ids: list[str]
                   ) -> tuple[list, list[str]]:
     """Kiem tra ket qua ranker theo dac ta §5.7 (F07, code):
-    - member_id thuoc eligible;
+    - member_id thuoc `eligible_ids` — recommend_assignees truyen danh
+      sach DA DANH GIA (evaluated), khong phai toan bo eligible: member
+      chua duoc doc du kien (vuot ngan sach/timeout) khong the co can cu;
+    - HIGH/MEDIUM co vien dan evidence thi phai con it nhat mot ref duoc
+      xac minh. Schema/Contracts khong quy dinh HIGH bat buoc dong thoi ca
+      Work Item va skill ref, nen verifier khong tu dat them policy do;
     - moi evidence_work_item_id ton tai, dung project, co quan he
       assignment voi member do, khong trung lap;
     - moi skill_evidence_ref ton tai va thuoc dung member;
@@ -502,7 +603,8 @@ def verify_ranked(store: F03Store, project_id: str,
         mid = getattr(cand, "member_id", None)
         if mid not in eligible_ids:
             limitations.append(
-                f"Loai ung vien {mid}: khong thuoc eligible pool.")
+                f"Loai ung vien {mid}: khong thuoc danh sach member "
+                "eligible da duoc danh gia.")
             continue
         if mid in seen_members:
             limitations.append(f"Loai ung vien {mid}: trung lap.")
@@ -551,6 +653,38 @@ def verify_ranked(store: F03Store, project_id: str,
                 continue
             good_skills.append(sid)
 
+        cand_lim = list(getattr(cand, "limitations", []) or [])
+        claimed_ev = list(dict.fromkeys(
+            getattr(cand, "evidence_work_item_ids", []) or []))
+        claimed_sk = list(dict.fromkeys(
+            getattr(cand, "skill_evidence_refs", []) or []))
+        if len(good_evidence) != len(claimed_ev) \
+                or len(good_skills) != len(claimed_sk):
+            cand_lim.append("Một số bằng chứng do bộ xếp hạng nêu không "
+                            "xác minh được và đã bị loại.")
+        capped = fit
+        claimed_any = bool(claimed_ev or claimed_sk)
+        verified_any = bool(good_evidence or good_skills)
+        # FitLevel chi co enum, khong co threshold normative HIGH/MEDIUM
+        # trong SPEC/Contracts v1.4.  Khong ha muc khi mot loai evidence
+        # hop le la tat ca nhung gi duoc vien dan; chi chan HIGH/MEDIUM
+        # khong co bat ky ref da xac minh nao (khong vien dan hoac toan bo
+        # ref bia/sai scope/bi verifier loai).
+        if fit in ("HIGH", "MEDIUM") and not verified_any:
+            capped = "LOW"
+            if not claimed_any:
+                cand_lim.append(
+                    "Bộ xếp hạng không viện dẫn bằng chứng có thể xác minh "
+                    "cho mức HIGH/MEDIUM.")
+        if capped != fit:
+            limitations.append(
+                f"Ung vien {mid}: fit_level {fit} khong du bang chung da "
+                f"xac minh — ha xuong {capped}.")
+            cand_lim.append(f"Mức phù hợp hạ từ {fit} xuống {capped} vì "
+                            "thiếu bằng chứng đã xác minh.")
+            fit = capped
+
+        cand.limitations = cand_lim
         cand.fit_level = fit
         cand.evidence_work_item_ids = good_evidence
         cand.skill_evidence_refs = good_skills
@@ -646,14 +780,29 @@ def recommend_assignees(
     members_with_evidence = 0
     budget_hit = False
     timeout_hit = False
+    ranking_timeout_hit = False
+    ranking_capacity_hit = False
+
+    retrieval_lims: list[str] = []
+    retrieval_complete_all = True
+    # P2-4: MOT deadline cho ca F03 (retrieval + ranking + fallback), khong
+    # cap lai timeout rieng cho tung pha. Giu mot phan du tru nho de luon
+    # con thoi gian cho MockRanker (cuc bo, khong I/O) khi LLM loi/timeout.
+    deadline = started + budget.timeout_s
+    reserve_s = min(RANK_RESERVE_S, RANK_RESERVE_RATIO * budget.timeout_s)
+    # P2-1: forced-FTS doi chieu snapshot authoritative (doc 1 lan/run;
+    # snapshot loi -> SnapshotIntegrityError, fail-closed nhu nhanh auto).
+    fts_snapshot = (load_snapshot(store.snapshot_path, project_id)
+                    if backend == "fts" else None)
 
     members_to_eval = eligible
     if len(eligible_ids) > budget.max_eligible:
-        limitations.append(
-            f"Eligible members ({len(eligible_ids)}) vuot gioi han "
-            f"F03 ({budget.max_eligible}) — chi danh gia "
-            f"{budget.max_eligible} nguoi dau tien (theo member_id); "
-            "data_complete=false.")
+        lim = (f"Eligible members ({len(eligible_ids)}) vuot gioi han "
+               f"F03 ({budget.max_eligible}) — chi danh gia "
+               f"{budget.max_eligible} nguoi dau tien (theo member_id); "
+               "data_complete=false.")
+        limitations.append(lim)
+        retrieval_lims.append(lim)
         members_to_eval = eligible[:budget.max_eligible]
         budget_hit = True
 
@@ -664,30 +813,36 @@ def recommend_assignees(
         # se danh gia lan 1-3 member truoc khi dong ho kip nhay — test
         # test_timeout_limitation fail tren laptop Ngoc (Windows) du pass
         # tren Linux (dong ho phan giai cao). Sua 2026-11-20.
-        if time.monotonic() - started >= budget.timeout_s:
-            limitations.append(
-                f"Het timeout F03 ({budget.timeout_s:g}s) khi dang "
-                "danh gia — dung lai, data_complete=false.")
+        if time.monotonic() >= deadline - reserve_s:
+            lim = (f"Het timeout F03 ({budget.timeout_s:g}s) khi dang "
+                   "danh gia — dung lai, data_complete=false.")
+            limitations.append(lim)
+            retrieval_lims.append(lim)
             timeout_hit = True
             break
         if reads_used + 2 > max_reads:
-            limitations.append(
-                f"Het ngan sach doc F03 ({reads_used}/{max_reads}) — "
-                "dung lai, data_complete=false.")
+            lim = (f"Het ngan sach doc F03 ({reads_used}/{max_reads}) — "
+                   "dung lai, data_complete=false.")
+            limitations.append(lim)
+            retrieval_lims.append(lim)
             budget_hit = True
             break
         bundle, counts, bundle_lim = build_member_bundle(
-            store, project_id, member, query_text, top_k, backend)
+            store, project_id, member, query_text, top_k, backend,
+            snapshot=fts_snapshot)
         reads_used += 2  # 1 read cau truc + 1 read retrieval
         bundles.append(bundle)
         evaluated.append(member["member_id"])
         rag_total += counts["rag"]
         fb_total += counts["structured_fallback"]
+        retrieval_complete_all = (retrieval_complete_all
+                                  and counts["retrieval_complete"])
         if bundle.evidence:
             members_with_evidence += 1
         limitations.extend(bundle_lim)
+        retrieval_lims.extend(bundle_lim)
 
-    # --- Buoc 4: ranker so sanh ---
+    # --- Buoc 4: ranker so sanh (trong ngan sach con lai) ---
     ranked: list = []
     if bundles:
         ranking_req = RankingRequest(
@@ -700,28 +855,85 @@ def recommend_assignees(
             else None,
             members=bundles,
         )
-        try:
-            ranked = client.rank(ranking_req, max_candidates=3)
-        except LLMError as exc:
-            # LLM loi -> roi ve mock (khong fail ca recommendation).
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             limitations.append(
-                f"LLM loi ({type(exc).__name__}: {exc}) — da dung "
-                "MockRanker thay the.")
-            client = MockRanker()
-            mock_used = True
-            ranked = client.rank(ranking_req, max_candidates=3)
-        except Exception as exc:  # noqa: BLE001 — ranker khong duoc lam hong F03
-            limitations.append(
-                f"Ranker loi ({type(exc).__name__}: {exc}) — da dung "
-                "MockRanker thay the.")
-            client = MockRanker()
-            mock_used = True
-            ranked = client.rank(ranking_req, max_candidates=3)
+                "Het ngan sach F03 truoc khi xep hang — khong goi ranker, "
+                "khong co ung vien (timeout).")
+            ranking_timeout_hit = True
+        else:
+            # Moi ranker, ke ca MockRanker, deu di qua cung boundary. Ranker
+            # chinh khong duoc an vao reserve cua fallback; fallback chi dung
+            # phan thoi gian that su con lai cua CUNG deadline.
+            primary_budget = (remaining if mock_used else
+                              min(CLAUDE_TIMEOUT_S, remaining - reserve_s))
+            try:
+                if primary_budget <= 0:
+                    raise LLMTimeoutError("khong con ngan sach cho ranker")
+                ranked = _rank_within(client, ranking_req, primary_budget)
+            except Exception as exc:  # noqa: BLE001 — ranker khong duoc lam hong F03
+                primary_was_mock = mock_used
+                if isinstance(exc, RankWorkerCapacityError):
+                    ranking_capacity_hit = True
+                    reason = "het slot worker ranker (capacity)"
+                elif isinstance(exc, LLMTimeoutError):
+                    ranking_timeout_hit = True
+                    reason = "het ngan sach F03 con lai (timeout)"
+                else:
+                    reason = f"loi {type(exc).__name__}"
+                # Khong lap lai noi dung loi upstream (co the chua body
+                # HTTP) vao Recommendation.limitations — chi ghi loai loi.
+                limitations.append(
+                    f"Ranker LLM {reason} — da dung MockRanker "
+                    "deterministic thay the.")
+                client = MockRanker()
+                mock_used = True
+                fallback_remaining = deadline - time.monotonic()
+                # Mock timeout -> khong goi lai cung fallback Mock mot lan
+                # nua. Custom/LLM timeout hoac capacity van co the dung
+                # fallback neu con deadline, nhung trang thai incomplete da
+                # ghi o tren va KHONG duoc fallback thanh cong xoa bo.
+                if primary_was_mock and isinstance(exc, LLMTimeoutError):
+                    limitations.append(
+                        "MockRanker vuot ngan sach ranking — khong retry "
+                        "cung ranker.")
+                elif fallback_remaining <= 0:
+                    ranking_timeout_hit = True
+                    limitations.append(
+                        "Het deadline F03 trong ranking — bo ket qua den "
+                        "muon va khong goi fallback.")
+                else:
+                    try:
+                        ranked = _rank_within(
+                            client, ranking_req, fallback_remaining)
+                    except LLMTimeoutError:
+                        ranking_timeout_hit = True
+                        limitations.append(
+                            "Het deadline F03 trong fallback ranking — "
+                            "bo ket qua den muon.")
 
-    # --- Buoc 5: F07 verify ---
+    # Kiem tra deadline sau ranking/fallback, khong chi truoc moi phase.
+    # Late worker result is never read by _rank_within after its wait expires.
+    deadline_exhausted = time.monotonic() >= deadline
+    if ranking_timeout_hit or deadline_exhausted:
+        timeout_hit = True
+    if ranking_capacity_hit:
+        budget_hit = True
+    if deadline_exhausted:
+        ranked = []
+
+    # --- Buoc 5: F07 verify (chi member DA DANH GIA) ---
     valid, verify_lim = verify_ranked(store, project_id, ranked,
-                                      eligible_ids)
+                                      evaluated)
     limitations.extend(verify_lim)
+
+    if not mock_used:
+        for cand in valid:
+            cand.limitations = list(cand.limitations or []) + [
+                "Rationale/related experience do LLM tạo, không phải sự thật "
+                "đã được verifier xác minh; chỉ member/evidence refs được "
+                "kiểm tra deterministic."
+            ]
 
     candidates: list[RecommendationCandidate] = []
     for idx, cand in enumerate(valid[:3]):
@@ -752,20 +964,24 @@ def recommend_assignees(
         }))
 
     # --- Coverage + Recommendation ---
-    data_complete = (
-        not budget_hit and not timeout_hit
-        and set(evaluated) == set(eligible_ids)
-        and bool(evaluated)
-    )
+    all_evaluated = (not budget_hit and not timeout_hit
+                     and set(evaluated) == set(eligible_ids)
+                     and bool(evaluated))
+    # P2-2: read_complete CHI true khi moi member du kien deu duoc truy
+    # hoi VA moi backend bao complete (da doi chieu snapshot).
+    # Schema §5.5: data_complete (ho so/lich su/workload + du member) va
+    # retrieval_coverage.read_complete la HAI chi bao rieng — khong suy
+    # cai nay tu cai kia; retrieval thieu duoc ghi o coverage + limitation.
+    retrieval_read_complete = all_evaluated and retrieval_complete_all
+    data_complete = all_evaluated
+    limitations = list(dict.fromkeys(limitations))
     coverage = RetrievalCoverage.model_validate({
-        "read_complete": data_complete,
+        "read_complete": retrieval_read_complete,
         "members_with_evidence": members_with_evidence,
         "members_attempted": len(evaluated),
         "source_counts": {"rag": rag_total,
                           "structured_fallback": fb_total},
-        "limitations": [l for l in limitations
-                        if "RAG" in l or "fallback" in l.lower()
-                        or "Chroma" in l],
+        "limitations": list(dict.fromkeys(retrieval_lims)),
     })
     if not data_complete and not limitations:
         limitations.append("Du lieu chua day du (xem coverage).")

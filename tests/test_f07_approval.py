@@ -279,13 +279,26 @@ def test_edit_invalidates_unused_approval_of_approved_action():
     review, acts = batch()
     store = InMemorySubmissionStore()
     _, [apr], _, out = run(body(item(acts['act-1'])), HA, review, acts, store)
-    used = apr.model_copy(update={'approval_id': 'apr-used', 'consumed_at': NOW})
-    resp, aprs, _, out2 = edit_act1(review, out, store, existing_approvals=[apr, used])
+    other = apr.model_copy(update={'approval_id': 'apr-other-action', 'action_id': 'act-3'})
+    resp, aprs, _, out2 = edit_act1(review, out, store, existing_approvals=[apr, other])
     assert statuses(resp) == {'act-1': 'EDITED'}
     inv = [a for a in aprs if a.approval_id == apr.approval_id]
     assert len(inv) == 1 and inv[0].invalidated_at == NOW
-    assert all(a.approval_id != 'apr-used' for a in aprs)
+    assert all(a.approval_id != 'apr-other-action' for a in aprs)  # approval của action khác không bị đụng tới
     assert out2['act-1'].status == ActionStatus.PENDING_REVIEW
+
+
+def test_edit_blocked_when_approval_of_this_revision_already_consumed():
+    """WI-15 review: approval của revision hiện tại đã consumed (F08 đã claim/ghi) mà status caller truyền vẫn là
+    APPROVED (dữ liệu cũ) → không cho EDIT tạo revision mới của việc đã thực thi (có thể dẫn tới ghi lần hai)."""
+    review, acts = batch()
+    store = InMemorySubmissionStore()
+    _, [apr], _, out = run(body(item(acts['act-1'])), HA, review, acts, store)
+    used = apr.model_copy(update={'consumed_at': NOW})
+    resp, aprs, _, out2 = edit_act1(review, out, store, existing_approvals=[used])
+    assert statuses(resp) == {'act-1': 'FAILED'} and aprs == []
+    assert {e.details['field'] for e in resp.errors} == {'existing_approvals'}
+    assert out2['act-1'].revision == 1 and review.payload_hashes['act-1'] == acts['act-1'].payload_hash
 
 
 @pytest.mark.parametrize('case,payload,rule', [

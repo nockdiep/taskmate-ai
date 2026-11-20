@@ -32,6 +32,7 @@ Thứ tự SAU resume (không làm ở đây):
 """
 from __future__ import annotations
 
+import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -232,28 +233,57 @@ def process_review_decisions(raw_body: Mapping[str, Any], actor_ctx: Authenticat
                          'WAITING', [err])
         return resp, [], None, actions_out
 
+    # Khóa theo review (trong process): get → tính → put → publish là MỘT đoạn găng cho mọi submission của review này.
+    with _review_lock(review.review_request_id):
+        return _process_locked(body, actor_ctx, review, actions, actions_out, snapshot, submissions, now=now,
+                               requesters=requesters, existing_approvals=existing_approvals,
+                               meeting_sources=meeting_sources)
+
+
+_REVIEW_LOCKS: dict[str, threading.RLock] = {}
+_REVIEW_LOCKS_GUARD = threading.Lock()
+
+
+def _review_lock(review_request_id: str) -> threading.RLock:
+    """Khóa in-process theo review_request_id. RLock: store có thể gọi lại vào cùng review trong cùng thread.
+    KHÔNG bảo vệ giữa nhiều process/worker — bản lưu bền (ngày 4) phải dùng transaction + UNIQUE(submission_id) +
+    CAS theo version của ReviewRequest (xem README giả định #39)."""
+    with _REVIEW_LOCKS_GUARD:
+        return _REVIEW_LOCKS.setdefault(review_request_id, threading.RLock())
+
+
+def _publish(review: ReviewRequest, work: ReviewRequest) -> None:
+    """Đưa thay đổi của submission ĐÃ commit (put() == True) lên review dùng chung. Gọi duy nhất sau khi thắng put."""
+    review.payload_hashes = dict(work.payload_hashes)
+    review.required_roles_by_action = dict(work.required_roles_by_action)
+    review.status = work.status
+
+
+def _process_locked(body: ReviewDecisionInput, actor_ctx: AuthenticatedActorContext, review: ReviewRequest,
+                    actions: Mapping[str, ProposedAction], actions_out: dict[str, ProposedAction],
+                    snapshot: PlaneReadSnapshot, submissions: SubmissionStore, *, now: datetime,
+                    requesters: Mapping[str, str], existing_approvals: Iterable[Approval],
+                    meeting_sources: Mapping[str, str] | None):
     # 2. idempotency
     fp = request_fingerprint(body)
     prev = submissions.get(body.submission_id)
     if prev is not None:
-        same = (prev.actor_id, prev.project_id, prev.request_fingerprint) == (actor_ctx.actor_id,
-                                                                               actor_ctx.project_id, fp)
-        if same:
-            resp = prev.response.model_copy(update={'status': 'ALREADY_PROCESSED'})
-            return resp, list(prev.approvals), prev.resume, {**actions_out, **prev.actions}
-        resp = _response(body.submission_id, review, 'CONFLICT', [], 'WAITING',
-                         [rule_error(A, 'submission_conflict', field='submission_id')])
-        return resp, [], None, actions_out
+        return _from_previous(prev, body, actor_ctx, fp, review, actions_out)
+
+    # Mọi thay đổi tính trên BẢN SAO riêng; review dùng chung chỉ được cập nhật sau khi giành quyền commit (put True).
+    # Thua race → không có gì để hoàn tác, không ghi đè thay đổi của request thắng (Codex P2).
+    work = review.model_copy(deep=True)
 
     # 3. review
     col = _Col()
-    _check_review(body, review, actions, actor_ctx, snapshot, now, col)
+    _check_review(body, work, actions, actor_ctx, snapshot, now, col)
     if col.errors:
-        blocked = review.status != 'PENDING' or now >= review.expires_at
+        blocked = work.status != 'PENDING' or now >= work.expires_at
         results = [_failed(d.action_id, col.errors) for d in body.decisions]
-        resp = _response(body.submission_id, review, 'REJECTED', results, 'BLOCKED' if blocked else 'WAITING',
+        resp = _response(body.submission_id, work, 'REJECTED', results, 'BLOCKED' if blocked else 'WAITING',
                          col.errors)
-        _store(submissions, body, actor_ctx, fp, resp, [], None, {})
+        if not _store(submissions, body, actor_ctx, fp, resp, [], None, {}):
+            return _lost_race(submissions, body, actor_ctx, fp, review, actions)
         return resp, [], None, actions_out
 
     # 4–5. từng decision, độc lập
@@ -264,7 +294,7 @@ def process_review_decisions(raw_body: Mapping[str, Any], actor_ctx: Authenticat
     changed: dict[str, ProposedAction] = {}
     existing = list(existing_approvals)
     for d in body.decisions:
-        errs, apr, new_action, invalidated = _apply_one(d, actor_ctx, review, actions_out, snapshot, now,
+        errs, apr, new_action, invalidated = _apply_one(d, actor_ctx, work, actions_out, snapshot, now,
                                                         body.submission_id, requesters, existing, meeting_sources)
         if errs:
             tagged = _tag(errs, d.action_id)
@@ -280,10 +310,10 @@ def process_review_decisions(raw_body: Mapping[str, Any], actor_ctx: Authenticat
                                               approval_id=apr.approval_id)
 
     # 6. resume
-    ready = all(actions_out[aid].status in FINAL_STATUSES for aid in review.action_ids if aid in actions_out) \
-        and all(aid in actions_out for aid in review.action_ids)
+    ready = all(actions_out[aid].status in FINAL_STATUSES for aid in work.action_ids if aid in actions_out) \
+        and all(aid in actions_out for aid in work.action_ids)
     entries = []
-    for aid in review.action_ids:
+    for aid in work.action_ids:
         if aid in applied:
             entries.append(applied[aid])
         elif aid in actions_out and actions_out[aid].status in FINAL_STATUSES:
@@ -292,21 +322,62 @@ def process_review_decisions(raw_body: Mapping[str, Any], actor_ctx: Authenticat
                 action_id=aid, revision=a.revision, payload_hash=a.payload_hash,
                 decision=ReviewDecision.APPROVE if a.status == ActionStatus.APPROVED else ReviewDecision.REJECT))
     if ready:
-        review.status = 'COMPLETED'
+        work.status = 'COMPLETED'
     status = 'ACCEPTED' if applied else 'REJECTED'
-    resume = ResumePayload(review_request_id=review.review_request_id, thread_id=review.thread_id,
+    resume = ResumePayload(review_request_id=work.review_request_id, thread_id=work.thread_id,
                            decisions=entries, resume_ready=ready) if applied else None
-    resp = _response(body.submission_id, review, status, results, 'RESUMED' if ready else 'WAITING', errors)
-    _store(submissions, body, actor_ctx, fp, resp, approvals, resume, changed)
+    resp = _response(body.submission_id, work, status, results, 'RESUMED' if ready else 'WAITING', errors)
+    if not _store(submissions, body, actor_ctx, fp, resp, approvals, resume, changed):
+        # Request song song cùng submission_id đã commit trước (put False, UNIQUE): bỏ kết quả vừa tính (sẽ sinh
+        # Approval thứ hai). Review dùng chung chưa bị đụng tới nên không có gì để hoàn tác.
+        return _lost_race(submissions, body, actor_ctx, fp, review, actions)
+    _publish(review, work)
     return resp, approvals, resume, actions_out
+
+
+def _lost_race(submissions: SubmissionStore, body: ReviewDecisionInput, actor_ctx: AuthenticatedActorContext,
+               fp: str, review: ReviewRequest, actions: Mapping[str, ProposedAction]):
+    """Thua put(): trả kết quả của bản ĐÃ LƯU (ALREADY_PROCESSED / CONFLICT). Không mutate review."""
+    winner = submissions.get(body.submission_id)
+    if winner is None:  # store không nhất quán → fail-closed
+        return (_response(body.submission_id, review, 'CONFLICT', [], 'WAITING',
+                          [rule_error(A, 'submission_conflict', field='submission_id')]), [], None, dict(actions))
+    return _from_previous(winner, body, actor_ctx, fp, review, dict(actions))
+
+
+def _from_previous(prev: SubmissionRecord, body: ReviewDecisionInput, actor_ctx: AuthenticatedActorContext, fp: str,
+                   review: ReviewRequest, actions_out: dict[str, ProposedAction]):
+    """Gửi lại cùng submission_id: cùng actor/project/nội dung → kết quả cũ (ALREADY_PROCESSED, cùng approval_id);
+    khác → CONFLICT, không áp dụng gì."""
+    same = (prev.actor_id, prev.project_id, prev.request_fingerprint) == (actor_ctx.actor_id, actor_ctx.project_id, fp)
+    if same:
+        resp = prev.response.model_copy(update={'status': 'ALREADY_PROCESSED'})
+        return resp, list(prev.approvals), prev.resume, {**actions_out, **prev.actions}
+    resp = _response(body.submission_id, review, 'CONFLICT', [], 'WAITING',
+                     [rule_error(A, 'submission_conflict', field='submission_id')])
+    return resp, [], None, actions_out
 
 
 def _store(submissions: SubmissionStore, body: ReviewDecisionInput, actor_ctx: AuthenticatedActorContext, fp: str,
            resp: ReviewProcessResponse, approvals: list[Approval], resume: ResumePayload | None,
-           changed: Mapping[str, ProposedAction]) -> None:
-    submissions.put(SubmissionRecord(submission_id=body.submission_id, actor_id=actor_ctx.actor_id,
-                                     project_id=actor_ctx.project_id, request_fingerprint=fp, response=resp,
-                                     approvals=tuple(approvals), resume=resume, actions=dict(changed)))
+           changed: Mapping[str, ProposedAction]) -> bool:
+    return submissions.put(SubmissionRecord(submission_id=body.submission_id, actor_id=actor_ctx.actor_id,
+                                            project_id=actor_ctx.project_id, request_fingerprint=fp, response=resp,
+                                            approvals=tuple(approvals), resume=resume, actions=dict(changed)))
+
+
+def _decided_by_existing(decision: ReviewDecision, action: ProposedAction, existing: Iterable[Approval]) -> bool:
+    """True khi Approval đã lưu cho CÙNG action + revision (chưa bị vô hiệu) đã chốt quyết định:
+    - đã REJECT → không quyết định gì thêm (REJECT là terminal, §6.1; không đảo thành APPROVE / không EDIT hồi sinh);
+    - đã APPROVE → không APPROVE/REJECT lần nữa; EDIT chỉ khi approval đó chưa được F08 dùng (consumed_at None)."""
+    for a in existing:
+        if a.action_id != action.action_id or a.revision != action.revision or a.invalidated_at is not None:
+            continue
+        if a.decision == ReviewDecision.REJECT:
+            return True
+        if a.decision == ReviewDecision.APPROVE and (decision != ReviewDecision.EDIT or a.consumed_at is not None):
+            return True
+    return False
 
 
 def _apply_one(d: ReviewDecisionItem, actor_ctx: AuthenticatedActorContext, review: ReviewRequest,
@@ -326,6 +397,9 @@ def _apply_one(d: ReviewDecisionItem, actor_ctx: AuthenticatedActorContext, revi
     allowed = {ActionStatus.PENDING_REVIEW} | ({ActionStatus.APPROVED} if d.decision == ReviewDecision.EDIT else set())
     if action.status not in allowed:
         col.add_rule(A, 'action_already_decided', field='action.status')
+    elif _decided_by_existing(d.decision, action, existing):
+        # Phòng thủ lớp 2: status do caller truyền có thể cũ; Approval đã lưu là nguồn sự thật về quyết định.
+        col.add_rule(A, 'action_already_decided', field='existing_approvals')
     if d.revision != action.revision:
         col.add_rule(A, 'approval_mismatch', field='revision')
     if d.reviewed_payload_hash != action.payload_hash or d.reviewed_payload_hash != review.payload_hashes.get(

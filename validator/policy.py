@@ -118,6 +118,7 @@ MESSAGES: dict[str, str] = {
     'edit_operation_mismatch': 'Bản sửa phải giữ nguyên loại thao tác của đề xuất.',
     'edit_no_change': 'Bản sửa không thay đổi nội dung đề xuất.',
     'stale_duplicate':'Đã xuất hiện work item trùng tiêu đề trong lúc chờ duyệt; cần xem lại để tránh tạo trùng.',
+    'action_status_invalid': 'Đề xuất gửi kiểm tra phải ở trạng thái chưa duyệt; trạng thái do client khai không được chấp nhận.',
 }
 
 

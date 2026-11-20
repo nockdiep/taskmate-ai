@@ -32,6 +32,7 @@ from typing import Any, Mapping
 from shared.errors import PolicyRuleId
 from shared.hashing import compute_source_hash, normalize_source_text
 from shared.models import (
+    ActionStatus,
     ApproverRole,
     EventType,
     Operation,
@@ -48,6 +49,9 @@ from validator.validate import ActorContext as _ScopeActor
 from validator.validate import _check_actor_access, _check_ids, _Collector, _parse, _raw_identity, _to_raw
 
 FINGERPRINT_REQUIRED_OPS = frozenset({Operation.UPDATE_WORK_ITEM, Operation.ASSIGN, Operation.ATTACH_CYCLE})
+# Đặc tả §6.1: F07 validate_proposal chạy TRƯỚC review (DRAFT → VALIDATED); PENDING_REVIEW cho bản EDIT (approval.py).
+# Trạng thái sau duyệt/thực thi do Agent/LLM tự khai (APPROVED, EXECUTING, SUCCESS...) không bao giờ hợp lệ ở đây.
+PRE_REVIEW_STATUSES = frozenset({ActionStatus.DRAFT, ActionStatus.VALIDATED, ActionStatus.PENDING_REVIEW})
 
 
 class ProposalValidationResult(ValidationResult):
@@ -164,6 +168,8 @@ def validate_proposal(raw_or_action: ProposedAction | Mapping[str, Any], actor_c
         action_id, revision = parsed.action_id, parsed.revision
         if not parsed.hash_is_valid():
             col.add_rule(PolicyRuleId.SCHEMA_001, 'hash_mismatch', field='payload_hash')
+        if parsed.status not in PRE_REVIEW_STATUSES:
+            col.add_rule(PolicyRuleId.SCHEMA_001, 'action_status_invalid', field='status')
         if parsed.operation in FINGERPRINT_REQUIRED_OPS and not parsed.before_state_fingerprint:
             col.add_rule(PolicyRuleId.SCHEMA_001, 'fingerprint_missing', field='before_state_fingerprint')
         if parsed.project_id != actor_ctx.project_id:

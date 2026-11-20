@@ -150,6 +150,7 @@ def _check_stale(action: ProposedAction, snapshot: PlaneReadSnapshot, col: _Col)
 def revalidate_approved_action(action: ProposedAction, approval: Approval, actor_ctx: AuthenticatedActorContext,
                                snapshot: PlaneReadSnapshot, *, now: datetime, required_role: ApproverRole,
                                review_expires_at: datetime, requester_member_id: str | None = None,
+                               review_request_id: str | None = None,
                                trace_ctx: TraceContext | None = None,
                                store: TraceStore | None = None) -> ValidationResult:
     """Kiểm tra lại action đã APPROVED ngay trước F08. passed=False → caller đặt action INVALIDATED và
@@ -159,7 +160,9 @@ def revalidate_approved_action(action: ProposedAction, approval: Approval, actor
     - snapshot: dữ liệu Plane vừa đọc lại của project actor.
     - required_role: ReviewRequest.required_roles_by_action[action_id] (đã stricter qua các lần EDIT).
     - review_expires_at: ReviewRequest.expires_at (D20: approval không được sống lâu hơn review).
-    - requester_member_id: Plane member ID người đề xuất (để MEMBER chỉ duyệt việc của chính mình)."""
+    - requester_member_id: Plane member ID người đề xuất (để MEMBER chỉ duyệt việc của chính mình).
+    - review_request_id: ReviewRequest mà F06 đang thực thi. NÊN truyền: approval phải thuộc đúng review này (chống
+      dùng lại approval của một review/lô khác cho cùng action). None → không kiểm được ràng buộc này."""
     if not isinstance(actor_ctx, AuthenticatedActorContext):
         raise TypeError('actor_ctx phải là AuthenticatedActorContext do backend tạo từ server session')
     if snapshot.project_id != actor_ctx.project_id:
@@ -180,6 +183,8 @@ def revalidate_approved_action(action: ProposedAction, approval: Approval, actor
             col.add_rule(PolicyRuleId.SCHEMA_001, 'hash_mismatch', field='payload_hash')
         if ap is not None:
             _check_approval(parsed, ap, actor_ctx, now, review_expires_at, required, col)
+            if review_request_id is not None and ap.review_request_id != review_request_id:
+                col.add_rule(A, 'approval_mismatch', field='approval.review_request_id')
         if parsed.project_id != actor_ctx.project_id:
             col.add_rule(S, 'project_mismatch', field='project_id')
         view = LegacySnapshotView(snapshot)

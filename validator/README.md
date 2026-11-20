@@ -242,6 +242,23 @@ Các điểm đặc tả chưa nói rõ; đã chọn phương án an toàn nhấ
 28. **Trạng thái action**: APPROVE/REJECT chỉ áp dụng cho action `PENDING_REVIEW`; EDIT áp dụng cho `PENDING_REVIEW`
     hoặc `APPROVED` (chưa thực thi) — trường hợp sau làm Approval APPROVE chưa dùng bị vô hiệu (`invalidated_at=now`,
     trả kèm trong danh sách Approval). Approval đã `consumed_at` không bị đụng tới.
+    **Bổ sung sau review WI-15:** `existing_approvals` là nguồn sự thật thứ hai (status caller truyền có thể cũ). Với
+    cùng action + revision và approval chưa `invalidated_at`: đã có REJECT → mọi quyết định bị chặn (REJECT terminal);
+    đã có APPROVE → APPROVE/REJECT lần nữa bị chặn; EDIT bị chặn nếu APPROVE đó đã `consumed_at` (đã thực thi).
+    Lỗi `F07-APPROVAL-001`, `details.field = existing_approvals`. Caller phải truyền đủ `existing_approvals`.
+38. **`validate_proposal` chỉ nhận action trước duyệt**: `status ∈ {DRAFT, VALIDATED, PENDING_REVIEW}` (PENDING_REVIEW
+    cho bản EDIT); trạng thái khác (APPROVED, EXECUTING, SUCCESS…) do client/LLM tự khai → `F07-SCHEMA-001`.
+39. **Race cùng `submission_id`** (sửa sau Codex P2): mọi thay đổi được tính trên BẢN SAO của `review`; `review` dùng
+    chung chỉ được cập nhật SAU khi `SubmissionStore.put` trả True (giành quyền commit). `put` trả False → bỏ kết quả vừa
+    tính, KHÔNG đụng tới `review` (không rollback), trả kết quả bản đã lưu (ALREADY_PROCESSED / CONFLICT). Thêm khóa
+    in-process theo `review_request_id` bao get → tính → put → publish.
+    **Giới hạn:** chỉ an toàn trong MỘT process với object `review` dùng chung. Bản lưu bền ngày 4 cần: một transaction
+    gồm insert `UNIQUE(submission_id)` + lưu approvals/actions + update `review_requests` có CAS theo version (hoặc
+    `status='PENDING'` + version); thua → rollback cả transaction và đọc lại bản đã lưu. Caller KHÔNG được lưu `review`
+    khi response là ALREADY_PROCESSED/CONFLICT.
+40. **`revalidate_approved_action(..., review_request_id=...)`**: F08 NÊN truyền review đang thực thi; approval thuộc
+    review khác → `F07-APPROVAL-001`. Tham số tùy chọn để không vỡ caller cũ; không truyền thì ràng buộc này không được
+    kiểm.
 29. **`review` được cập nhật tại chỗ** (`payload_hashes`, `required_roles_by_action`; `status=COMPLETED` khi
     resume_ready) vì chữ ký trả về không có review; `actions` đầu vào không bị sửa.
 30. **Không thuộc project / review hết hạn / review không PENDING / review_request_id lệch / actor không còn là member

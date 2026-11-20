@@ -108,7 +108,16 @@ MESSAGES: dict[str, str] = {
     'action_not_approved': 'Đề xuất không ở trạng thái đã được phê duyệt.',
     'role_snapshot_weaker': 'Bản phê duyệt được cấp với mức quyền thấp hơn mức hành động yêu cầu.',
     'stale_fingerprint': 'Work item đã thay đổi trong lúc chờ duyệt; cần xem lại và duyệt lại.',
-    'stale_duplicate': 'Đã xuất hiện work item trùng tiêu đề trong lúc chờ duyệt; cần xem lại để tránh tạo trùng.',
+    'decision_body_invalid': 'Nội dung quyết định duyệt không đúng cấu trúc cho phép.',
+    'submission_conflict': 'Mã gửi quyết định đã được dùng cho một nội dung khác; hãy tải lại trang và gửi lại.',
+    'review_mismatch': 'Quyết định không thuộc yêu cầu duyệt này.',
+    'review_not_pending': 'Yêu cầu duyệt không còn ở trạng thái chờ duyệt.',
+    'review_expired': 'Yêu cầu duyệt đã hết hạn; cần tạo đề xuất mới.',
+    'review_action_unknown': 'Đề xuất được quyết định không nằm trong yêu cầu duyệt này.',
+    'action_already_decided': 'Đề xuất này đã có quyết định hoặc không còn chờ duyệt.',
+    'edit_operation_mismatch': 'Bản sửa phải giữ nguyên loại thao tác của đề xuất.',
+    'edit_no_change': 'Bản sửa không thay đổi nội dung đề xuất.',
+    'stale_duplicate':'Đã xuất hiện work item trùng tiêu đề trong lúc chờ duyệt; cần xem lại để tránh tạo trùng.',
 }
 
 

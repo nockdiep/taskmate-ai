@@ -13,6 +13,7 @@ quét import). Mọi lỗi là `ContractError` có `policy_rule_id` (`F07-*`), `
 | `recommendation.py` | `verify_recommendation()` theo §5.7 | F07-F03-001 (+ SCOPE / READ-001) |
 | `fingerprint.py` | `compute_work_item_fingerprint()` — before_state_fingerprint (D19), cùng công thức F08 | — |
 | `revalidate.py` | `revalidate_approved_action()` — kiểm lại ngay trước F08 | APPROVAL / STALE-001 (+ SCHEMA / ROLE / SCOPE / READ) |
+| `approval.py` | `process_review_decisions()` — POST /reviews/{id}/decisions: parse body, idempotency theo submission_id, quyết định từng action, EDIT → revision mới, `ResumePayload` | SCHEMA / APPROVAL / ROLE / SCOPE (+ lỗi của validate_proposal khi EDIT) |
 | `validate.py`, `rules.py`, `snapshot.py` | Bản schema/ID/scope trước đây — giữ nguyên để không vỡ `tests/test_validator_f07.py`; `proposal.py` dùng lại phần parse/ID/scope của nó | — |
 
 Chưa cài: F07-LIMIT-001 (Agent đếm qua `ToolBudget.record_validator_reject`).
@@ -122,3 +123,33 @@ Các điểm đặc tả chưa nói rõ; đã chọn phương án an toàn nhấ
 24. **Trùng tiêu đề khi CREATE (STALE-001)**: quét toàn bộ `search_work_items(None)` rồi so tiêu đề chuẩn hóa (NFC,
     gộp khoảng trắng, không phân biệt hoa thường) — không dựa vào ngữ nghĩa search của adapter. Mọi item trùng tiêu đề
     không nằm trong `duplicate_candidates` đều chặn (kể cả item có từ trước nhưng không được liệt kê).
+25. **`process_review_decisions` trả `ReviewProcessResponse`** (lớp con của `ReviewDecisionResponse`, thêm `errors:
+    list[ContractError]` có `policy_rule_id` và `details.action_id`) vì `ReviewDecisionResponse` chỉ có
+    `safe_error_code`. Body HTTP đúng File 02 → `.as_response()`.
+26. **Tham số thêm (keyword)**: `requesters` (action_id → Plane member ID người đề xuất; thiếu → MEMBER không duyệt
+    được, theo giả định 4), `existing_approvals` (Approval đã lưu, để vô hiệu APPROVE cũ khi EDIT), `meeting_sources`
+    (để `validate_proposal` kiểm MEETING_SPAN của bản EDIT).
+27. **Mọi quyết định (kể cả REJECT và EDIT) đều qua `check_approver`** theo `required_roles_by_action`: Member không
+    được từ chối hay sửa đề xuất cần Owner.
+28. **Trạng thái action**: APPROVE/REJECT chỉ áp dụng cho action `PENDING_REVIEW`; EDIT áp dụng cho `PENDING_REVIEW`
+    hoặc `APPROVED` (chưa thực thi) — trường hợp sau làm Approval APPROVE chưa dùng bị vô hiệu (`invalidated_at=now`,
+    trả kèm trong danh sách Approval). Approval đã `consumed_at` không bị đụng tới.
+29. **`review` được cập nhật tại chỗ** (`payload_hashes`, `required_roles_by_action`; `status=COMPLETED` khi
+    resume_ready) vì chữ ký trả về không có review; `actions` đầu vào không bị sửa.
+30. **Không thuộc project / review hết hạn / review không PENDING / review_request_id lệch / actor không còn là member
+    active** → cả submission `REJECTED`, không áp dụng gì; `resume_status=BLOCKED` khi review hết hạn hoặc không còn
+    PENDING, ngược lại WAITING. Project của review suy ra từ `project_id` các action của review (ReviewRequest không
+    có project_id). Hết hạn khi `now >= expires_at`.
+31. **Trạng thái submission**: `ACCEPTED` khi ≥1 quyết định được áp dụng; tất cả đều lỗi → `REJECTED` (vẫn lưu để
+    idempotent). Body không parse được → `REJECTED`, KHÔNG lưu (chưa có fingerprint); `submission_id` trong response
+    lấy từ body nếu là chuỗi, ngược lại `"invalid"`.
+32. **Idempotency**: khóa là `submission_id`; khớp khi cùng actor_id + project_id + fingerprint. Lần gửi lại trả đúng
+    Approval/ResumePayload đã lưu (cùng approval_id) với status `ALREADY_PROCESSED`. `SubmissionStore.put` phải là
+    insert UNIQUE (trả False nếu đã có) — bản SQLite nên dùng UNIQUE(submission_id).
+33. **ResumePayload.decisions** gồm mọi action của review đã có quyết định cuối (APPROVED/REJECTED) cộng các EDIT của
+    submission này; `approval_id=None` cho quyết định từ submission trước (caller tra Approval theo
+    action_id + revision). `resume_ready` = mọi action của review đã APPROVED hoặc REJECTED (EDIT đưa action về
+    PENDING_REVIEW nên chưa ready). Không áp dụng được gì → `ResumePayload=None`.
+34. **EDIT**: vai trò mới = `stricter(cũ, required_role(bản sửa, người đề xuất gốc), required_role từ
+    validate_proposal với người sửa)` — không bao giờ giảm. Approval EDIT có `reviewed_payload_hash` = hash TRƯỚC khi
+    sửa, `revision` cũ, `expires_at=None`. Bản sửa phải khác bản cũ theo `payload_for_hash`.

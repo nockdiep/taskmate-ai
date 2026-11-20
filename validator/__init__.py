@@ -7,10 +7,12 @@ API đầy đủ (WI-15):
     from validator.recommendation import verify_recommendation  # F03-001
     from validator.revalidate import revalidate_approved_action  # APPROVAL/STALE-001 + kiểm lại trước F08
     from validator.fingerprint import compute_work_item_fingerprint  # before_state_fingerprint (D19)
+    from validator.approval import process_review_decisions  # POST /reviews/{id}/decisions (D25)
 
 API cũ (giữ tương thích, chỉ schema/ID/scope): validator.validate_proposal + validator.ActorContext.
 Chưa cài: F07-LIMIT-001 (Agent đếm qua ToolBudget.record_validator_reject).
 """
+from validator.approval import InMemorySubmissionStore, ResumePayload, process_review_decisions
 from validator.context import AuthenticatedActorContext, normalize_plane_role
 from validator.fingerprint import compute_work_item_fingerprint
 from validator.policy import POLICY_RULES, build_result, rule_error
@@ -25,4 +27,5 @@ __all__ = ['ActorContext', 'validate_proposal', 'PlaneReadSnapshot', 'InMemoryPl
            'RULES', 'MESSAGES', 'POLICY_VERSION', 'make_error',
            'AuthenticatedActorContext', 'normalize_plane_role', 'POLICY_RULES', 'rule_error', 'build_result',
            'required_role', 'check_approver', 'stricter', 'build_permission_snapshot', 'verify_recommendation',
-           'revalidate_approved_action', 'compute_work_item_fingerprint']
+           'revalidate_approved_action', 'compute_work_item_fingerprint',
+           'process_review_decisions', 'ResumePayload', 'InMemorySubmissionStore']

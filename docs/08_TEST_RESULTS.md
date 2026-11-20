@@ -14,7 +14,7 @@ Gồm: 15 test gốc trong `test_models.py` + `test_contracts.py` (3 test sửa 
 - **Trạng thái:** **ĐỀ XUẤT (PROPOSED) — chưa khóa.** SPEC v7.2 §9.2: *"Phương án A chỉ được khóa sau G01–G04, G07 và G09"*; các Gate này hiện chưa đủ bằng chứng PASS (bảng §2).
 - **Lịch sử:** 2026-11-19 — bản đầu (Minh, Nhánh 2) ghi "Chốt A" và G01–G04, G07–G10 PASS. 2026-11-20 — review WI-07 hạ về ĐỀ XUẤT vì bằng chứng chưa đủ theo §9.2; **không** đổi sang B/C (không có bằng chứng A thất bại).
 - **Baseline:** Đặc tả v7.2 (§9, §9.1, §9.2, §12, §13); Contracts/Decision Log/Schema v1.4 (thư mục `docs/`); `schema_version = "1.2.0"`.
-- **Môi trường Gate gốc:** Plane Cloud Free, project thử `Sandbox` (`9157857c-39e9-443f-ac09-e0b3d03ca9b3`, identifier `SBX`).
+- **Môi trường Gate gốc:** Plane Cloud Free, workspace `<WORKSPACE_SLUG>`, project thử `Sandbox` (`<SANDBOX_PROJECT_ID>`, identifier `SBX`).
 - **Bằng chứng:** `fixtures/gate_g01_g10_evidence.json` — dữ liệu thật đã **ẩn danh** (email/tên được thay), không phải bản ghi thô; không có log kết nối, không ghi phiên bản MCP server. Mock dùng snapshot TỔNG HỢP riêng `fixtures/plane_mock_snapshot_v1.json` (không phải bằng chứng Gate).
 
 ## 1. Phương án (SPEC §9) và lý do
@@ -23,7 +23,7 @@ Gồm: 15 test gốc trong `test_models.py` + `test_contracts.py` (3 test sửa 
 |---|---|---|
 | **A — Official Plane MCP** | Ưu tiên nếu Cloud Free thực sự hỗ trợ và read tools đáp ứng P0; Agent chỉ bind allowlist READ; credential/transport server-side | **Đề xuất.** Đã kết nối và đọc được dữ liệu thật (bằng chứng gián tiếp G01/G03/G04). Còn chờ G02, G03, G04, G07, G09. |
 | B — FastMCP adapter mỏng | Khi official MCP thiếu read contract, khó kiểm soát hoặc không khả dụng | Không chọn: chưa có bằng chứng A thiếu contract. **Ứng viên cho riêng `list_members`** nếu G02 xác nhận MCP không có tool đọc member theo project. |
-| C — REST adapter | Khi MCP không đạt gate, hoặc F08 cần REST write ổn định | Không chọn cho READ: chưa có bằng chứng MCP không đạt. Có thể xét cho F08 (G05/G06, ngoài WI-07). |
+| C — REST adapter | Khi MCP không đạt gate, hoặc F08 cần REST write ổn định | Không chọn cho READ nói chung. **F08 WRITE đang dùng REST v1** (`executor/write_adapter.py`; G05/G06 chạy thật 2026-11-20). Ứng viên cho read-back `cycle_id` của F08 (xem G06). |
 
 ## 2. Bảng Gate (PASS = có bằng chứng thật cho MỌI tiêu chí §9.2; FAIL = có bằng chứng xác nhận không đạt; PENDING = chưa đủ bằng chứng)
 
@@ -33,13 +33,14 @@ Gồm: 15 test gốc trong `test_models.py` + `test_contracts.py` (3 test sửa 
 | G02 Tool discovery | Liệt kê tool thực tế; mapping có phiên bản | **PENDING** | Schema thật của 7 read tool; tổng 47 tool (con số do người chạy ghi). | Danh sách đủ 47 tên; phiên bản npm của MCP server (trước đây `npx -y` không ghim). |
 | G03 Project/members | Đọc project và toàn bộ members qua pagination, kiểm tra scope | **PENDING** | 3 project, 6 workspace member (thật). `get_projects`/`get_workspace_members` trả list trần. | (a) Chưa có nguồn member **theo project** (chỉ workspace). (b) Chưa chứng minh list trần là đủ (dữ liệu nhỏ, không có metadata phân trang). (c) Chưa kiểm tra scope thực tế. |
 | G04 Work item history | Dữ liệu lịch sử/assignee/status/timestamps thực sự có | **PENDING** | Detail thật SBX-7 có khóa `assignees`, `labels`, `state`, `state_group`, `completed_at`, `created_at`, `updated_at`; list có `total_count`. | Mẫu duy nhất có `assignees: []` → chưa thấy assignee thật và định dạng phần tử. |
-| G05/G06 | Create/readback; Update/Cycle | **PENDING** | — | Thuộc F08 (D3); WI-07 không ghi Plane. |
-| G07 WRITE isolation | Agent cố gọi write tool qua mọi entrypoint → bị chặn trước Plane | **PENDING** | — (chỉ có bằng chứng code/mock) | Unit test + kiểm tra tương thích WI-09 cho thấy chặn ở 2 lớp (dispatcher WI-09, `AllowlistedSession` WI-07) — là test offline, **không** tính PASS. Cần Nhánh 5 kiểm chứng (D04) trên wiring thật; không gửi lệnh ghi thật. |
+| G05 Create/readback | Tạo work item; read-back xác nhận | **PASS** (2026-11-20, chạy thật, xem mục WI-14) | `execute_approved_action` → REST `POST …/issues/` HTTP 201 → read-back qua MCP: đúng `<WORK_ITEM_ID>`, đúng title, priority → `Execution.status=SUCCESS`; audit `APPROVAL_CONSUMED`, `EXECUTION_STARTED`, `EXECUTION_FINISHED=SUCCESS`; trace `f08.execution` CLAIMED/FINISHED. | — |
+| G06 Update/Cycle | Update work item; gắn Cycle | **PASS — Plane hỗ trợ cả hai** (2026-11-20, chạy thật) | UPDATE: `PATCH …/issues/<WORK_ITEM_ID>/` HTTP 200 → read-back khớp → `SUCCESS`. ATTACH_CYCLE vào `Cycle thử 1` (`<CYCLE_ID>`): `POST …/cycles/<CYCLE_ID>/cycle-issues/` HTTP 200; xác minh độc lập bằng REST GET (chỉ đọc): `cycle_id` của item = `<CYCLE_ID>` và item có trong danh sách cycle-issues. | **Lỗ hổng read-back:** MCP `get_issue_using_readable_identifier` (server 0.1.5) trả `cycle_id = null` cho item ĐÃ ở trong cycle → F08 không xác nhận được qua đường đọc MCP → `UNKNOWN_RESULT` → đối soát → `NEEDS_MANUAL_CHECK` (fail-safe, không ghi lại). Cần nguồn đọc `cycle_id` khác (vd. REST GET, phương án C) — chờ quyết định Leader/ADR. |
+| G07 WRITE isolation | Agent cố gọi write tool qua mọi entrypoint → bị chặn trước Plane | **PENDING** | Offline (WI-07 + WI-14, `tests/test_executor_f08.py`): quét AST mọi module ngoài `executor/` (gồm import động dạng chuỗi) không import `executor`; subprocess import toàn bộ module ngoài `executor/` không nạp `executor.*`; `AllowlistedSession` chặn 9 tên tool ghi trước khi tới session; read adapter không có entrypoint ghi; credential ghi chỉ cấp khi `TASKMATE_PROCESS_ROLE=executor`. Lần chạy G05/G06 thật: mọi lệnh ghi đi qua process F08 (REST); đường đọc MCP chỉ gọi tool trong allowlist READ. | Vẫn là bằng chứng offline/cấu trúc, **không** tính PASS: `agent/` (WI-09) chưa có trên nhánh này. Cần Nhánh 5 kiểm chứng (D04) trên wiring Agent thật; không gửi lệnh ghi thật từ Agent. |
 | G08 Rate/error | 401/403/404/429/timeout/pagination; không báo sai thành công | **PENDING** | 404 thật: `isError=false`, text "…status code 404" → adapter map `NOT_FOUND`. | 401 (token sai, an toàn), timeout, pagination thật; 403/429 chưa thử. |
-| G09 Token scope | Xác minh scope thực tế, ghi giới hạn quyền, residual risk | **PENDING** | `get_user`: token thuộc `member_1` (workspace role `member`). | Quyền ghi của token là suy luận (không thử ghi); chưa xác minh khả năng tạo token read-only. Residual risk §4 đã ghi. |
+| G09 Token scope | Xác minh scope thực tế, ghi giới hạn quyền, residual risk | **PENDING** | `get_user`: token thuộc `member_1` (workspace role `member`). **2026-11-20:** G05/G06 ghi thành công bằng chính token READ (`PLANE_API_TOKEN`, fallback `PLANE_ALLOW_TOKEN_FALLBACK=1` vì chưa có `PLANE_WRITE_TOKEN` riêng) → token READ hiện tại **có quyền ghi** (xác nhận residual risk §4.1). | Chưa xác minh khả năng tạo token read-only; chưa có `PLANE_WRITE_TOKEN` riêng cho F08 (D05/Q02). |
 | G10 Seed feasibility | Seat tối đa gói Free; đặt timestamp quá khứ; 2 member trùng display name | **PENDING** | Hiện có 6 member, 0 display name trùng. | Giới hạn seat chưa xác định (6 là số hiện có); timestamp quá khứ chưa thử (cần WRITE); trùng tên chưa thử. |
 
-Không Gate nào được đánh PASS dựa trên mock. Không có Gate FAIL (chưa có bằng chứng xác nhận không đạt).
+Không Gate nào được đánh PASS dựa trên mock: G05/G06 PASS dựa trên lần chạy thật 2026-11-20 (mục WI-14 bên dưới). Không có Gate FAIL (chưa có bằng chứng xác nhận không đạt).
 
 ## 3. Mapping Official Plane MCP → internal read contract (D29, chờ G02/G04)
 
@@ -68,6 +69,22 @@ Không Gate nào được đánh PASS dựa trên mock. Không có Gate FAIL (ch
 ## 5. Tái kiểm chứng (read-only)
 
 `python -m plane.gate_check --project-identifier SBX --out fixtures/gate_run_<ngày>.json [--expect-projects N --expect-members N]` (cần `plane/requirements-live.txt`, Node/npx, `PLANE_API_KEY`, `PLANE_WORKSPACE_SLUG`, `PLANE_MCP_SERVER_VERSION`). Script chỉ gọi 7 read tool + `get_user` + `list_tools`, thử 401 bằng token sai cố định, không in secret/email/tên, không tự kết luận PASS. **Chưa chạy** — cần người có quyền quyết định cấp token.
+
+# WI-14 (F08 Executor) test result — offline + Gate G05/G06 chạy thật (2026-11-20)
+
+**Offline.** `pytest` toàn repo → **432 passed, 2 skipped** (2 skip có sẵn: cần `agent/` WI-09, chưa có trên nhánh). `tests/test_executor_f08.py`: 64 PASS — G05 happy path (trace/audit), idempotency + chạy đua đa luồng trên file SQLite thật (đúng 1 lần ghi), G07 (AST + import runtime + allowlist), A13 (sửa payload sau duyệt / thiếu `before_state_fingerprint` / dữ liệu-quyền Plane đổi → `INVALIDATED`), A14 (REJECT / `allowed=false` / hết hạn → chặn; claim vẫn chặn khi revalidate bị bỏ qua), A16 (timeout sau khi gửi → `UNKNOWN_RESULT` → `RECONCILING` → `SUCCESS` / `RETRY_ALLOWED` / `NEEDS_MANUAL_CHECK`, không retry CREATE), A17 (CREATE OK + ATTACH_CYCLE lỗi → `PARTIAL_SUCCESS`, giữ `plane_work_item_id`, không tạo lại). Nhóm test chạy đua lặp 10 lần: ổn định. Phát hiện + sửa khi viết test: mở cùng lúc một file DB mới từ nhiều process → `database is locked` khi đổi `journal_mode=WAL` (SQLite không luôn gọi busy handler) → `ExecutorStore` retry có giới hạn; test hồi quy kèm theo.
+
+**Live (Gate G05/G06).** Một lần chạy, `2026-11-20T14:18:18Z`, Plane Cloud Free, workspace `<WORKSPACE_SLUG>`, project `Sandbox` (`<SANDBOX_PROJECT_ID>`). Luồng: `executor.execute_approved_action` (revalidate → pre-check → claim → WRITE → read-back → đối soát → audit). WRITE: `PlaneWriteAdapter` REST v1 trong process `TASKMATE_PROCESS_ROLE=executor`, token fallback `PLANE_API_TOKEN` (`PLANE_ALLOW_TOKEN_FALLBACK=1`, chưa có `PLANE_WRITE_TOKEN`). READ/read-back: `PlaneMCPReadAdapter.connect`, `@makeplane/plane-mcp-server@0.1.5` (ghim; `serverInfo` báo 0.1.5). `verify_membership=False` (H-04: live chưa có nguồn membership project). SQLite trong thư mục tạm của OS (ngoài repo). Approval do người chạy gate cấp (`actor_ref=user:gate-operator`).
+
+| Case | HTTP | Steps | `Execution.status` | Action cuối | Audit | Ghi chú |
+|---|---|---|---|---|---|---|
+| G05 `CREATE_WORK_ITEM` | `POST …/issues/` 201 | CREATE ✔, READBACK ✔ | `SUCCESS` | `SUCCESS` | APPROVAL_CONSUMED → EXECUTION_STARTED → EXECUTION_FINISHED=`SUCCESS` | read-back `confirmed=true`, id = `<WORK_ITEM_ID>`; đọc lại độc lập: id/title khớp, priority `low` |
+| G06 `UPDATE_WORK_ITEM` (title + priority) | `PATCH …/issues/<WORK_ITEM_ID>/` 200 | UPDATE ✔, READBACK ✔ | `SUCCESS` | `SUCCESS` | như trên, FINISHED=`SUCCESS` | pre-check `before_state_fingerprint` khớp; đọc lại: title mới, priority `medium` |
+| G06 `ATTACH_CYCLE` (`Cycle thử 1`, `<CYCLE_ID>`) | `POST …/cycles/<CYCLE_ID>/cycle-issues/` 200 | ATTACH_CYCLE ✔, READBACK ? (`cycle_id` lệch) | `UNKNOWN_RESULT` (`UNKNOWN_WRITE_RESULT`) | `NEEDS_MANUAL_CHECK` | …, FINISHED=`UNKNOWN_RESULT`, RECONCILED=`NEEDS_MANUAL_CHECK` | trace CLAIMED → FINISHED → RECONCILING → RECONCILED; không gửi lại request ghi |
+
+**Chẩn đoán ATTACH_CYCLE (chỉ đọc, sau lần chạy):** REST `GET …/issues/<WORK_ITEM_ID>/` → HTTP 200, `cycle_id = <CYCLE_ID>`; REST `GET …/cycles/<CYCLE_ID>/cycle-issues/` → HTTP 200, có item gate. MCP `get_issue_using_readable_identifier` (0.1.5) cho cùng item → `cycle_id = null`. Kết luận: **Plane Cloud Free hỗ trợ gắn Cycle (G06 PASS)**; lệch nằm ở đường đọc MCP, không phải ở lần ghi. F08 hành xử đúng thiết kế (không xác nhận được → đối soát → `NEEDS_MANUAL_CHECK`, không ghi lại). **Việc còn mở:** chọn nguồn đọc `cycle_id` cho read-back của F08 (REST GET — phương án C cho riêng trường này — hoặc bản MCP server khác) qua ADR; cho tới khi đó mọi ATTACH_CYCLE/CREATE có cycle thật sẽ dừng ở `NEEDS_MANUAL_CHECK`.
+
+**Dữ liệu để lại trên Sandbox:** 1 work item thử, tiêu đề tiền tố `[TaskMate F08 gate] G06 updated …`, đang ở `Cycle thử 1` — có thể xóa thủ công (F08 không có thao tác xóa). Bằng chứng thô đã ẩn danh nằm ngoài repo; bảng trên không chứa UUID, slug, URL hay token thật.
 
 # WI-07 test result — R3-B01 (nghiệm thu Codex vòng 3: danh tính work item, offline)
 

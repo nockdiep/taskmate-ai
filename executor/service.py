@@ -1,0 +1,623 @@
+"""WI-14 (F08) — Executor service: revalidate → pre-write guard → claim → WRITE → read-back → reconcile → audit.
+
+Điểm vào:
+- `execute_approved_action(action, approval, ...)`  thực thi MỘT revision đã được duyệt, đúng một lần.
+- `reconcile_unknown(action, ...)`                 đối soát một lần ghi không rõ kết quả bằng read-back (thuần đọc).
+- `reconcile_attempt(store, attempt_id, ...)`      chạy lại đối soát cho attempt UNKNOWN_RESULT (sau crash / kiểm lại).
+
+Quy tắc an toàn (SPEC §9, File 02 §9, D3, D18):
+1. Ghép luồng F06/F07: action/approval chưa có trong store → tự `save_action`/`save_approval`. Store là nguồn sự thật:
+   F07 revalidate chạy trên bản ĐÃ LƯU (status, consumed_at thật), không trên object trong memory.
+2. `revalidate_fn` cắm được (mặc định `default_revalidate`) — cắm `revalidate_approved_action` của F07 mà không sửa
+   ruột executor: `execute_approved_action(..., revalidate_fn=lambda a, p: revalidate_approved_action(a, p, ...))`.
+   Revalidate fail, hoặc action/approval truyền vào lệch bản đã lưu (sửa sau duyệt — A13) → revision đã lưu đang
+   APPROVED chuyển INVALIDATED (approval hết hạn → EXPIRED); chưa claim, không ghi gì.
+3. Pre-write guard qua `PlaneReadAdapter` (CHỈ đọc), chạy TRƯỚC claim:
+   - dữ liệu/quyền ĐÃ ĐỔI chắc chắn → action INVALIDATED, dừng (approval không bị consume).
+   - KHÔNG đọc được (timeout/INCOMPLETE/...) → BLOCKED: không ghi, không đổi trạng thái, có thể chạy lại sau.
+4. `claim_execution` khóa (action_id, revision) + consume approval trong MỘT transaction, rồi mới gọi API ghi.
+5. Không bao giờ retry ghi. CREATE thành công + ATTACH_CYCLE lỗi → PARTIAL_SUCCESS, giữ plane_work_item_id, KHÔNG
+   tạo lại item. UNKNOWN_WRITE_RESULT → UNKNOWN_RESULT → RECONCILING → reconcile_unknown → record_reconciliation.
+6. RETRY_ALLOWED chỉ khi read-back CHỨNG MINH chưa có gì được ghi VÀ không step ghi nào báo SUCCESS. Retry vẫn cần
+   revision + approval mới (store không mở lại claim cũ).
+
+Trace/audit: store ghi f08.execution + APPROVAL_CONSUMED/EXECUTION_STARTED (claim), EXECUTION_FINISHED (finish),
+RECONCILED (record_reconciliation). Service ghi thêm f08.execution cho các pha REVALIDATION_FAILED, PRECHECK_BLOCKED,
+PRECHECK_INVALIDATED, RECONCILING.
+"""
+from __future__ import annotations
+
+import logging
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Iterator, Literal, Protocol, Union, runtime_checkable
+
+from executor.store import (
+    ClaimRejectedError,
+    DuplicateExecutionError,
+    ExecutorStore,
+    StoreError,
+    TraceContext,
+)
+from executor.write_adapter import WritePayload, WriteResult, derive_status, readback_mismatches
+from shared.contracts import ToolResult
+from shared.errors import RULE_ERROR_CODE, PolicyRuleId, default_retryable
+from shared.hashing import canonical_json, sha256_hex
+from shared.models import (
+    ActionStatus,
+    Approval,
+    AssignPayload,
+    AttachCyclePayload,
+    ContractError,
+    CreateWorkItemPayload,
+    ErrorCode,
+    EventEnvelope,
+    EventType,
+    Execution,
+    ExecutionAttemptStatus,
+    ExecutionStep,
+    MemberSummary,
+    PaginatedResult,
+    ProposedAction,
+    ReadbackResult,
+    ReviewDecision,
+    UpdateWorkItemPayload,
+    ValidationResult,
+    WorkItemDetail,
+    WorkItemSummary,
+)
+
+logger = logging.getLogger(__name__)
+
+ReconciliationStatus = Literal['SUCCESS', 'RETRY_ALLOWED', 'NEEDS_MANUAL_CHECK']
+OutcomeKind = Literal['EXECUTED', 'REJECTED', 'DUPLICATE', 'INVALIDATED', 'BLOCKED']
+
+DEFAULT_WRITE_TIMEOUT_S = 30.0
+DEFAULT_READ_TIMEOUT_S = 15.0
+DEFAULT_CLOCK_SKEW = timedelta(minutes=5)
+SERVICE_PROVENANCE = 'f08-service'
+
+
+# ============================================================================ ports
+
+@runtime_checkable
+class PlaneReadAdapter(Protocol):
+    """Phần PlaneReadPort mà F08 cần. PlaneMCPReadAdapter / PlaneMockAdapter hiện thực sẵn."""
+
+    def get_work_item(self, *, project_id: str, work_item_id: str,
+                      timeout_s: float) -> ToolResult[WorkItemDetail]: ...
+
+    def search_work_items(self, *, project_id: str, query: str | None = None, page_cursor: str | None = None,
+                          timeout_s: float) -> ToolResult[PaginatedResult[WorkItemSummary]]: ...
+
+    def list_members(self, *, project_id: str, page_cursor: str | None = None,
+                     timeout_s: float) -> ToolResult[PaginatedResult[MemberSummary]]: ...
+
+
+class WriteAdapter(Protocol):
+    def execute(self, *, project_id: str, payload: WritePayload, timeout_s: float,
+                external_ref: str | None = None) -> WriteResult: ...
+
+
+ReadAdapterSource = Union[PlaneReadAdapter, Callable[[], PlaneReadAdapter]]
+"""Adapter (caller tự đóng) hoặc factory trả adapter MỚI mỗi lần đọc (service đóng sau khi dùng).
+Dùng factory khi adapter chụp trạng thái lúc tạo, vd. `MockPlaneWriteAdapter.read_adapter`."""
+
+RevalidateFn = Callable[[ProposedAction, Approval], ValidationResult]
+FingerprintFn = Callable[[WorkItemSummary], str]
+Clock = Callable[[], datetime]
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def new_trace_context(*, actor_ref: str | None = None, thread_id: str | None = None) -> TraceContext:
+    kwargs: dict[str, Any] = {'trace_id': f'trace-{uuid.uuid4().hex}', 'run_id': f'f08-{uuid.uuid4().hex}',
+                              'thread_id': thread_id}
+    if actor_ref:
+        kwargs['actor_ref'] = actor_ref
+    return TraceContext(**kwargs)
+
+
+@contextmanager
+def _open_reader(source: ReadAdapterSource) -> Iterator[PlaneReadAdapter]:
+    if hasattr(source, 'get_work_item'):
+        yield source  # type: ignore[misc]
+        return
+    reader = source()  # type: ignore[operator]
+    try:
+        yield reader
+    finally:
+        close = getattr(reader, 'close', None)
+        if callable(close):
+            close()
+
+
+# ============================================================================ fingerprint
+
+def compute_work_item_fingerprint(item: WorkItemSummary) -> str:
+    """SHA-256(JCS) trạng thái nghiệp vụ của work item (mọi trường DTO trừ provenance; id list đã sắp xếp).
+
+    Gồm updated_at: mọi thay đổi trên Plane (kể cả trường payload không đụng tới) đều làm fingerprint đổi.
+    F07 PHẢI tính before_state_fingerprint bằng CÙNG hàm (hoặc truyền `fingerprint_fn` tương ứng vào F08)."""
+    doc = item.model_dump(mode='json', exclude={'provenance'})
+    doc['assignee_ids'] = sorted(doc.get('assignee_ids') or [])
+    doc['label_ids'] = sorted(doc.get('label_ids') or [])
+    return sha256_hex(canonical_json(doc))
+
+
+# ============================================================================ revalidate (F07 mặc định)
+
+def _rule_error(rule: PolicyRuleId, message: str) -> ContractError:
+    code = RULE_ERROR_CODE[rule]
+    return ContractError(code=code, safe_message=message, policy_rule_id=rule.value,
+                         retryable=default_retryable(code, is_write=True))
+
+
+def default_revalidate(action: ProposedAction, approval: Approval, *, now: datetime | None = None) -> ValidationResult:
+    """Kiểm tra sau-duyệt tối thiểu của F07 (thay bằng `revalidate_approved_action` khi F07 sẵn sàng)."""
+    now = now or _utcnow()
+    A = PolicyRuleId.APPROVAL_001
+    errors: list[ContractError] = []
+    if action.status != ActionStatus.APPROVED:
+        errors.append(_rule_error(A, f'action không ở trạng thái APPROVED ({action.status.value})'))
+    if not action.hash_is_valid():
+        errors.append(_rule_error(A, 'payload_hash của action không khớp nội dung'))
+    if approval.decision != ReviewDecision.APPROVE:
+        errors.append(_rule_error(A, 'approval không phải APPROVE'))
+    if (approval.action_id, approval.revision) != (action.action_id, action.revision):
+        errors.append(_rule_error(A, 'approval không thuộc action/revision này'))
+    if approval.project_id != action.project_id or approval.operation != action.operation:
+        errors.append(_rule_error(A, 'approval lệch project/operation'))
+    if approval.reviewed_payload_hash != action.payload_hash:
+        errors.append(_rule_error(A, 'reviewed_payload_hash khác payload_hash của action'))
+    if approval.expires_at is not None and now >= approval.expires_at:
+        errors.append(_rule_error(A, 'approval đã hết hạn'))
+    if approval.invalidated_at is not None:
+        errors.append(_rule_error(A, 'approval đã bị vô hiệu'))
+    if approval.consumed_at is not None:
+        errors.append(_rule_error(A, 'approval đã được sử dụng'))
+    if not approval.permission_snapshot.allowed:
+        errors.append(_rule_error(PolicyRuleId.ROLE_001, 'permission_snapshot không cho phép'))
+    return ValidationResult(action_id=action.action_id, revision=action.revision, passed=not errors,
+                            policy_rule_ids=sorted({e.policy_rule_id for e in errors if e.policy_rule_id}),
+                            errors=errors, checked_at=now)
+
+
+# ============================================================================ pre-write guard
+
+@dataclass(frozen=True)
+class GuardResult:
+    kind: Literal['PASS', 'INVALIDATED', 'BLOCKED']
+    errors: tuple[ContractError, ...] = ()
+    observed_fingerprint: str | None = None
+
+
+def _target_work_item_id(payload: WritePayload) -> str | None:
+    return None if isinstance(payload, CreateWorkItemPayload) else payload.work_item_id
+
+
+def _new_assignees(payload: WritePayload) -> list[str]:
+    if isinstance(payload, (CreateWorkItemPayload, AssignPayload)):
+        return list(payload.assignee_ids or [])
+    return []
+
+
+def _norm_role(role: str) -> str:
+    r = role.strip().lower()
+    for prefix in ('workspace:', 'project:'):
+        if r.startswith(prefix):
+            r = r[len(prefix):]
+    return r
+
+
+def _read_blocked(what: str, result: ToolResult[Any]) -> GuardResult:
+    code = result.error_code or ErrorCode.PAGINATION_INCOMPLETE
+    err = ContractError(code=code, safe_message=f'không xác minh được {what} trước khi ghi ({result.status})',
+                        retryable=default_retryable(code))
+    return GuardResult('BLOCKED', (err,))
+
+
+def check_pre_write(action: ProposedAction, approval: Approval, reader: PlaneReadAdapter, *,
+                    timeout_s: float = DEFAULT_READ_TIMEOUT_S,
+                    fingerprint_fn: FingerprintFn = compute_work_item_fingerprint,
+                    verify_membership: bool = True) -> GuardResult:
+    """Kiểm tra lần cuối trên Plane ngay trước claim. Chỉ đọc.
+
+    - UPDATE/ASSIGN/ATTACH_CYCLE: item phải còn và fingerprint hiện tại == before_state_fingerprint.
+      Thiếu before_state_fingerprint → INVALIDATED (F07 phải đặt nó; không ghi mù lên item có sẵn).
+      CREATE: không có item đích → bỏ qua fingerprint.
+    - Membership: approver vẫn là member active của project, plane_role (nếu snapshot có) không đổi; assignee mới vẫn
+      eligible. `verify_membership=False` chỉ dùng khi chưa có nguồn membership đã xác minh (H-04) và đã chấp nhận rủi ro.
+    """
+    observed: str | None = None
+    target = _target_work_item_id(action.payload)
+    if target is not None:
+        if action.before_state_fingerprint is None:
+            return GuardResult('INVALIDATED', (_rule_error(
+                PolicyRuleId.STALE_001, 'thiếu before_state_fingerprint cho thao tác trên item có sẵn'),))
+        read = reader.get_work_item(project_id=action.project_id, work_item_id=target, timeout_s=timeout_s)
+        if read.status == 'ERROR' and read.error_code == ErrorCode.NOT_FOUND:
+            return GuardResult('INVALIDATED', (_rule_error(PolicyRuleId.STALE_001, 'work item không còn trên Plane'),))
+        if read.status != 'SUCCESS' or read.data is None:
+            return _read_blocked('work item', read)
+        observed = fingerprint_fn(read.data)
+        if observed != action.before_state_fingerprint:
+            return GuardResult('INVALIDATED', (_rule_error(
+                PolicyRuleId.STALE_001, 'work item đã thay đổi kể từ khi duyệt (before_state_fingerprint lệch)'),),
+                observed)
+
+    if verify_membership:
+        res = reader.list_members(project_id=action.project_id, timeout_s=timeout_s)
+        if res.status != 'SUCCESS' or res.data is None or not res.data.complete:
+            return _read_blocked('membership', res)
+        members = {m.member_id: m for m in res.data.items}
+        actor = members.get(approval.actor_id)
+        if actor is None or actor.status != 'active':
+            return GuardResult('INVALIDATED', (_rule_error(
+                PolicyRuleId.ROLE_001, 'người duyệt không còn là member active của project'),), observed)
+        snap_role = approval.permission_snapshot.plane_role
+        if snap_role and _norm_role(snap_role) != _norm_role(actor.role):
+            return GuardResult('INVALIDATED', (_rule_error(
+                PolicyRuleId.ROLE_001, 'vai trò Plane của người duyệt đã thay đổi kể từ khi duyệt'),), observed)
+        for member_id in _new_assignees(action.payload):
+            m = members.get(member_id)
+            if m is None or not m.eligible:
+                return GuardResult('INVALIDATED', (_rule_error(
+                    PolicyRuleId.SCOPE_001, 'assignee không còn là member hợp lệ của project'),), observed)
+    return GuardResult('PASS', (), observed)
+
+
+# ============================================================================ read-back / reconcile
+
+def _now_from(clock: Clock | None) -> datetime:
+    return (clock or _utcnow)()
+
+
+def _write_step_succeeded(steps: list[ExecutionStep] | tuple[ExecutionStep, ...]) -> bool:
+    return any(s.status == 'SUCCESS' and s.step != 'READBACK' for s in steps)
+
+
+def _readback_payload(payload: WritePayload, *, partial: bool) -> WritePayload:
+    """PARTIAL_SUCCESS (D18): item được tạo nhưng chưa gắn cycle → so phần đã ghi, cycle_id mong đợi = None."""
+    if partial and isinstance(payload, CreateWorkItemPayload) and payload.cycle_id is not None:
+        return payload.model_copy(update={'cycle_id': None})
+    return payload
+
+
+def read_back(action: ProposedAction, plane_work_item_id: str, *, read_adapter: ReadAdapterSource,
+              partial: bool = False, timeout_s: float = DEFAULT_READ_TIMEOUT_S,
+              fingerprint_fn: FingerprintFn = compute_work_item_fingerprint,
+              clock: Clock | None = None) -> tuple[ReadbackResult, ExecutionStep]:
+    """Đọc lại item sau khi ghi → (ReadbackResult, step READBACK). Lệch/không đọc được → step UNKNOWN."""
+    payload = _readback_payload(action.payload, partial=partial)
+    with _open_reader(read_adapter) as reader:
+        read = reader.get_work_item(project_id=action.project_id, work_item_id=plane_work_item_id,
+                                    timeout_s=timeout_s)
+    if read.status != 'SUCCESS' or read.data is None:
+        rb = ReadbackResult(confirmed=None, plane_work_item_id=plane_work_item_id, checked_at=_now_from(clock))
+        return rb, ExecutionStep(step='READBACK', status='UNKNOWN', error_code=ErrorCode.UNKNOWN_WRITE_RESULT)
+    bad = readback_mismatches(read.data, payload)
+    if bad:
+        logger.warning('F08 read-back lệch trường: %s', ', '.join(bad))
+    rb = ReadbackResult(confirmed=not bad, plane_work_item_id=plane_work_item_id,
+                        observed_fingerprint=fingerprint_fn(read.data), checked_at=_now_from(clock))
+    step = (ExecutionStep(step='READBACK', status='SUCCESS') if not bad else
+            ExecutionStep(step='READBACK', status='UNKNOWN', error_code=ErrorCode.UNKNOWN_WRITE_RESULT))
+    return rb, step
+
+
+def reconcile_unknown(action: ProposedAction, *, read_adapter: ReadAdapterSource, started_at: datetime,
+                      plane_work_item_id: str | None = None,
+                      write_steps: list[ExecutionStep] | tuple[ExecutionStep, ...] = (),
+                      timeout_s: float = DEFAULT_READ_TIMEOUT_S,
+                      fingerprint_fn: FingerprintFn = compute_work_item_fingerprint,
+                      clock: Clock | None = None,
+                      clock_skew: timedelta = DEFAULT_CLOCK_SKEW) -> ReadbackResult:
+    """Đối soát lần ghi UNKNOWN bằng read-back (CHỈ đọc, không bao giờ ghi lại).
+
+    Trả ReadbackResult với reconciliation_status ∈ {'SUCCESS','RETRY_ALLOWED','NEEDS_MANUAL_CHECK'}:
+    - SUCCESS            trạng thái trên Plane khớp payload.
+    - RETRY_ALLOWED      chứng minh được CHƯA ghi gì (CREATE: không có item khớp tiêu đề tạo sau started_at trong danh
+                         sách đọc đủ; UPDATE/ASSIGN/ATTACH: item vẫn y hệt before_state_fingerprint) VÀ không step ghi
+                         nào báo SUCCESS. Retry vẫn phải qua revision + approval mới.
+    - NEEDS_MANUAL_CHECK mọi trường hợp còn lại (đọc lỗi/thiếu, nhiều ứng viên, item tồn tại nhưng lệch, ...).
+    """
+    payload = action.payload
+    any_write_ok = _write_step_succeeded(write_steps)
+    now = _now_from(clock)
+
+    def result(status: ReconciliationStatus, confirmed: bool | None, wid: str | None = None,
+               fp: str | None = None) -> ReadbackResult:
+        return ReadbackResult(confirmed=confirmed, plane_work_item_id=wid, observed_fingerprint=fp, checked_at=now,
+                              reconciliation_status=status)
+
+    with _open_reader(read_adapter) as reader:
+        if isinstance(payload, CreateWorkItemPayload) and plane_work_item_id is None:
+            res = reader.search_work_items(project_id=action.project_id, query=payload.title, timeout_s=timeout_s)
+            if res.status != 'SUCCESS' or res.data is None or not res.data.complete:
+                return result('NEEDS_MANUAL_CHECK', None)
+            floor = started_at - clock_skew
+            want = payload.title.strip()
+            cands = [i for i in res.data.items if i.title.strip() == want and i.created_at >= floor]
+            if not cands:
+                return result('NEEDS_MANUAL_CHECK' if any_write_ok else 'RETRY_ALLOWED', False)
+            if len(cands) > 1:
+                return result('NEEDS_MANUAL_CHECK', None)
+            item = cands[0]
+            fp = fingerprint_fn(item)
+            if not readback_mismatches(item, payload):  # type: ignore[arg-type]  # cùng trường với WorkItemDetail
+                return result('SUCCESS', True, item.work_item_id, fp)
+            return result('NEEDS_MANUAL_CHECK', False, item.work_item_id, fp)  # item có thật: tuyệt đối không tạo lại
+
+        wid = plane_work_item_id or _target_work_item_id(payload)
+        read = reader.get_work_item(project_id=action.project_id, work_item_id=wid, timeout_s=timeout_s)
+
+    if read.status != 'SUCCESS' or read.data is None:
+        return result('NEEDS_MANUAL_CHECK', None, wid)
+    fp = fingerprint_fn(read.data)
+    if not readback_mismatches(read.data, payload):
+        return result('SUCCESS', True, wid, fp)
+    if (not isinstance(payload, CreateWorkItemPayload) and not any_write_ok
+            and action.before_state_fingerprint is not None and fp == action.before_state_fingerprint):
+        return result('RETRY_ALLOWED', False, wid, fp)
+    return result('NEEDS_MANUAL_CHECK', False, wid, fp)
+
+
+# ============================================================================ kết quả service
+
+@dataclass(frozen=True)
+class ExecutionOutcome:
+    """kind:
+    EXECUTED     đã claim + gọi API ghi (xem execution.status / reconciliation_status).
+    REJECTED     revalidate/claim từ chối hoặc dữ liệu đầu vào lệch store — chưa ghi gì.
+    DUPLICATE    (action_id, revision) đã được thực thi trước đó — chưa ghi gì.
+    INVALIDATED  pre-write guard thấy dữ liệu/quyền đã đổi — action INVALIDATED, chưa ghi gì.
+    BLOCKED      không đọc được Plane để xác minh — chưa ghi gì, trạng thái giữ nguyên.
+    """
+    kind: OutcomeKind
+    action_id: str
+    revision: int
+    action_status: ActionStatus | None
+    execution: Execution | None = None
+    write_result: WriteResult | None = None
+    validation: ValidationResult | None = None
+    errors: tuple[ContractError, ...] = ()
+
+    @property
+    def reconciliation_status(self) -> ReconciliationStatus | None:
+        rb = self.execution.readback if self.execution else None
+        return rb.reconciliation_status if rb else None
+
+
+# ============================================================================ nội bộ
+
+def _trace(store: ExecutorStore, ctx: TraceContext, action: ProposedAction, phase: str, clock: Clock,
+           payload: dict[str, Any] | None = None) -> None:
+    body = {'phase': phase, 'revision': action.revision, **(payload or {})}
+    store.append_trace_event(EventEnvelope(
+        event_id=f'f08:{action.action_id}:r{action.revision}:{phase.lower()}:{uuid.uuid4().hex}',
+        event_type=EventType.F08_EXECUTION, occurred_at=clock(), trace_id=ctx.trace_id, run_id=ctx.run_id,
+        span_id=body.get('attempt_id'), thread_id=ctx.thread_id, action_id=action.action_id,
+        project_id=action.project_id, actor_ref=ctx.actor_ref, payload=body))
+
+
+def _errors_json(errors: tuple[ContractError, ...] | list[ContractError]) -> list[dict[str, Any]]:
+    return [e.model_dump(mode='json', exclude={'details'}) for e in errors]
+
+
+def _first_step_name(payload: WritePayload) -> str:
+    if isinstance(payload, CreateWorkItemPayload):
+        return 'CREATE'
+    if isinstance(payload, UpdateWorkItemPayload):
+        return 'UPDATE'
+    if isinstance(payload, AssignPayload):
+        return 'ASSIGN'
+    if isinstance(payload, AttachCyclePayload):
+        return 'ATTACH_CYCLE'
+    raise TypeError('payload không phải OperationPayload')
+
+
+def _safe_write(adapter: WriteAdapter, action: ProposedAction, timeout_s: float) -> WriteResult:
+    """Gọi adapter ĐÚNG 1 lần. Exception bất ngờ sau claim = không biết đã ghi chưa → UNKNOWN (không retry)."""
+    try:
+        result = adapter.execute(project_id=action.project_id, payload=action.payload, timeout_s=timeout_s,
+                                 external_ref=f'{action.action_id}:{action.revision}')
+        if isinstance(result, WriteResult):
+            return result
+        logger.error('F08 write adapter trả kiểu lạ %s → UNKNOWN_RESULT', type(result).__name__)
+    except Exception as exc:  # noqa: BLE001 — mọi lỗi sau khi đã claim đều phải đi đối soát
+        logger.error('F08 write adapter ném %s → UNKNOWN_RESULT (không retry)', type(exc).__name__)
+    return WriteResult(
+        operation=action.operation, project_id=action.project_id, status=ExecutionAttemptStatus.UNKNOWN_RESULT,
+        steps=[ExecutionStep(step=_first_step_name(action.payload), status='UNKNOWN',
+                             error_code=ErrorCode.UNKNOWN_WRITE_RESULT)],
+        error_code=ErrorCode.UNKNOWN_WRITE_RESULT,
+        safe_message='write adapter lỗi bất ngờ — không rõ kết quả ghi, cần đối soát', provenance=SERVICE_PROVENANCE)
+
+
+def _ensure_persisted(store: ExecutorStore, action: ProposedAction,
+                      approval: Approval) -> tuple[ProposedAction, Approval]:
+    """Lưu action/approval nếu chưa có; trả bản ĐÃ LƯU (status/consumed_at thật). Lệch nội dung → StoreError."""
+    store.save_action(action)  # idempotent; khác nội dung cùng revision → StoreError
+    stored = store.get_approval(approval.approval_id)
+    if stored is None:
+        store.save_approval(approval)
+        stored = store.get_approval(approval.approval_id)
+    else:
+        ignore = {'consumed_at', 'invalidated_at'}
+        if stored.model_dump(mode='json', exclude=ignore) != approval.model_dump(mode='json', exclude=ignore):
+            raise StoreError(ErrorCode.APPROVAL_INVALID, 'approval_id đã tồn tại với nội dung khác',
+                             policy_rule_id=PolicyRuleId.APPROVAL_001.value)
+    stored_action = store.get_action(action.action_id, action.revision)
+    assert stored_action is not None and stored is not None
+    return stored_action, stored
+
+
+def _invalidate_if_approved(store: ExecutorStore, action_id: str, revision: int,
+                            status: ActionStatus) -> ActionStatus | None:
+    """Revision ĐÃ LƯU đang APPROVED và chưa claim → `status` (INVALIDATED/EXPIRED). Không đụng attempt đang chạy."""
+    current = store.get_action(action_id, revision)
+    if current is None or current.status != ActionStatus.APPROVED or store.get_claim(action_id, revision) is not None:
+        return None
+    store.set_action_status(action_id, revision, status)
+    return status
+
+
+def _status_of(store: ExecutorStore, action_id: str, revision: int) -> ActionStatus | None:
+    a = store.get_action(action_id, revision)
+    return a.status if a else None
+
+
+def _check_timeout(value: float, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 300:
+        raise ValueError(f'{name} phải trong (0, 300]')
+
+
+# ============================================================================ public
+
+def execute_approved_action(
+    action: ProposedAction,
+    approval: Approval,
+    *,
+    store: ExecutorStore,
+    write_adapter: WriteAdapter,
+    read_adapter: ReadAdapterSource,
+    revalidate_fn: RevalidateFn | None = None,
+    ctx: TraceContext | None = None,
+    fingerprint_fn: FingerprintFn = compute_work_item_fingerprint,
+    verify_membership: bool = True,
+    write_timeout_s: float = DEFAULT_WRITE_TIMEOUT_S,
+    read_timeout_s: float = DEFAULT_READ_TIMEOUT_S,
+    clock: Clock | None = None,
+) -> ExecutionOutcome:
+    """Thực thi MỘT revision đã duyệt: revalidate → guard → claim → WRITE → read-back → reconcile → audit."""
+    _check_timeout(write_timeout_s, 'write_timeout_s')
+    _check_timeout(read_timeout_s, 'read_timeout_s')
+    clock = clock or _utcnow
+    ctx = ctx or new_trace_context()
+    aid, rev = action.action_id, action.revision
+
+    def outcome(kind: OutcomeKind, **kw: Any) -> ExecutionOutcome:
+        return ExecutionOutcome(kind=kind, action_id=aid, revision=rev, action_status=_status_of(store, aid, rev), **kw)
+
+    # 0. ghép luồng F06/F07: tự lưu nếu chưa có; từ đây chỉ dùng bản đã lưu
+    try:
+        stored_action, stored_approval = _ensure_persisted(store, action, approval)
+    except StoreError as exc:
+        # A13: payload/approval bị sửa sau duyệt (lệch bản đã lưu) → revision đã lưu không còn tin được
+        _invalidate_if_approved(store, aid, rev, ActionStatus.INVALIDATED)
+        return outcome('REJECTED', errors=(exc.to_contract_error(),))
+    if store.get_claim(aid, rev) is not None:
+        return outcome('DUPLICATE', errors=(_rule_error(
+            PolicyRuleId.APPROVAL_001, '(action_id, revision) đã được thực thi — chặn ghi đúp'),))
+
+    # 1. F07 revalidate (cắm được)
+    now = clock()
+    revalidate = revalidate_fn or (lambda a, p: default_revalidate(a, p, now=now))
+    validation = revalidate(stored_action, stored_approval)
+    if not validation.passed:
+        expired = stored_approval.expires_at is not None and now >= stored_approval.expires_at
+        new_status = _invalidate_if_approved(store, aid, rev,
+                                             ActionStatus.EXPIRED if expired else ActionStatus.INVALIDATED)
+        _trace(store, ctx, stored_action, 'REVALIDATION_FAILED', clock,
+               {'policy_rule_ids': validation.policy_rule_ids, 'errors': _errors_json(validation.errors),
+                'new_status': new_status.value if new_status else None})
+        return outcome('REJECTED', validation=validation, errors=tuple(validation.errors))
+
+    # 2. pre-write guard (chỉ đọc), trước khi consume approval
+    with _open_reader(read_adapter) as reader:
+        guard = check_pre_write(stored_action, stored_approval, reader, timeout_s=read_timeout_s,
+                                fingerprint_fn=fingerprint_fn, verify_membership=verify_membership)
+    if guard.kind == 'INVALIDATED':
+        store.set_action_status(aid, rev, ActionStatus.INVALIDATED)
+        _trace(store, ctx, stored_action, 'PRECHECK_INVALIDATED', clock,
+               {'errors': _errors_json(guard.errors), 'observed_fingerprint': guard.observed_fingerprint})
+        return outcome('INVALIDATED', validation=validation, errors=guard.errors)
+    if guard.kind == 'BLOCKED':
+        _trace(store, ctx, stored_action, 'PRECHECK_BLOCKED', clock, {'errors': _errors_json(guard.errors)})
+        return outcome('BLOCKED', validation=validation, errors=guard.errors)
+
+    # 3. claim nguyên tử: khóa (action_id, revision) + consume approval + audit
+    try:
+        claim = store.claim_execution(action_id=aid, revision=rev, approval_id=stored_approval.approval_id, ctx=ctx)
+    except DuplicateExecutionError as exc:
+        return outcome('DUPLICATE', validation=validation, errors=(exc.to_contract_error(),))
+    except ClaimRejectedError as exc:
+        return outcome('REJECTED', validation=validation, errors=(exc.to_contract_error(),))
+
+    # 4. WRITE — đúng 1 lần
+    write = _safe_write(write_adapter, claim.action, write_timeout_s)
+
+    # 5. read-back
+    steps = list(write.steps)
+    status, error_code, wid = write.status, write.error_code, write.plane_work_item_id
+    readback: ReadbackResult | None = None
+    partial = status == ExecutionAttemptStatus.PARTIAL_SUCCESS
+    if status in (ExecutionAttemptStatus.SUCCESS, ExecutionAttemptStatus.PARTIAL_SUCCESS) and wid:
+        adapter_rb = next((s for s in steps if s.step == 'READBACK'), None)
+        if adapter_rb is not None:  # adapter (mock 'read-back') đã đọc lại — không lặp READBACK
+            readback = ReadbackResult(confirmed=adapter_rb.status == 'SUCCESS', plane_work_item_id=wid,
+                                      checked_at=clock())
+        else:
+            readback, rb_step = read_back(claim.action, wid, read_adapter=read_adapter, partial=partial,
+                                          timeout_s=read_timeout_s, fingerprint_fn=fingerprint_fn, clock=clock)
+            steps.append(rb_step)
+            if not partial:  # SUCCESS + read-back lệch/không đọc được → UNKNOWN_RESULT → đối soát
+                status = derive_status(steps)
+                if status == ExecutionAttemptStatus.UNKNOWN_RESULT:
+                    error_code = ErrorCode.UNKNOWN_WRITE_RESULT
+
+    execution = store.finish_execution(claim.attempt_id, status=status, steps=steps, ctx=ctx,
+                                       plane_work_item_id=wid, error_code=error_code, readback=readback,
+                                       safe_message=write.safe_message)
+
+    # 6. reconcile
+    if status == ExecutionAttemptStatus.UNKNOWN_RESULT:
+        execution = reconcile_attempt(store, claim.attempt_id, read_adapter=read_adapter, ctx=ctx,
+                                      fingerprint_fn=fingerprint_fn, timeout_s=read_timeout_s, clock=clock)
+    elif partial and readback is not None and readback.confirmed is not True:
+        # item đã tạo nhưng đọc lại không khớp phần đã ghi → cần người kiểm tra; KHÔNG tạo lại
+        execution = store.record_reconciliation(
+            claim.attempt_id, ctx=ctx,
+            readback=readback.model_copy(update={'reconciliation_status': 'NEEDS_MANUAL_CHECK'}))
+
+    return outcome('EXECUTED', execution=execution, write_result=write, validation=validation)
+
+
+def reconcile_attempt(store: ExecutorStore, attempt_id: str, *, read_adapter: ReadAdapterSource,
+                      ctx: TraceContext | None = None,
+                      fingerprint_fn: FingerprintFn = compute_work_item_fingerprint,
+                      timeout_s: float = DEFAULT_READ_TIMEOUT_S, clock: Clock | None = None,
+                      clock_skew: timedelta = DEFAULT_CLOCK_SKEW) -> Execution:
+    """UNKNOWN_RESULT → RECONCILING → reconcile_unknown → record_reconciliation. Gọi lại được (sau crash, hoặc kiểm
+    lại NEEDS_MANUAL_CHECK); mỗi lần là một sự kiện RECONCILED mới."""
+    clock = clock or _utcnow
+    ctx = ctx or new_trace_context()
+    execution = store.get_execution(attempt_id)
+    if execution is None:
+        raise StoreError(ErrorCode.NOT_FOUND, 'không tìm thấy attempt')
+    if execution.status != ExecutionAttemptStatus.UNKNOWN_RESULT:
+        raise StoreError(ErrorCode.VALIDATION_FAILED, 'chỉ đối soát attempt UNKNOWN_RESULT')
+    action = store.get_action(execution.action_id, execution.revision)
+    assert action is not None
+    if action.status not in (ActionStatus.UNKNOWN_RESULT, ActionStatus.RECONCILING, ActionStatus.NEEDS_MANUAL_CHECK):
+        raise StoreError(ErrorCode.VALIDATION_FAILED, f'action đã ở trạng thái {action.status.value}, không đối soát lại')
+    if action.status != ActionStatus.RECONCILING:
+        store.set_action_status(action.action_id, action.revision, ActionStatus.RECONCILING)
+    _trace(store, ctx, action, 'RECONCILING', clock, {'attempt_id': attempt_id})
+    rb = reconcile_unknown(action, read_adapter=read_adapter, started_at=execution.started_at,
+                           plane_work_item_id=execution.plane_work_item_id, write_steps=execution.steps,
+                           timeout_s=timeout_s, fingerprint_fn=fingerprint_fn, clock=clock, clock_skew=clock_skew)
+    return store.record_reconciliation(attempt_id, readback=rb, ctx=ctx)
+
+
+__all__ = [
+    'PlaneReadAdapter', 'WriteAdapter', 'ReadAdapterSource', 'RevalidateFn', 'FingerprintFn', 'ReconciliationStatus',
+    'OutcomeKind', 'ExecutionOutcome', 'GuardResult', 'compute_work_item_fingerprint', 'default_revalidate',
+    'check_pre_write', 'read_back', 'reconcile_unknown', 'reconcile_attempt', 'execute_approved_action',
+    'new_trace_context', 'DEFAULT_WRITE_TIMEOUT_S', 'DEFAULT_READ_TIMEOUT_S',
+]

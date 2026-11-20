@@ -233,6 +233,29 @@ def test_same_submission_id_from_other_actor_is_conflict(backend):
     assert backend.get_review_view(owner).actions[0].action.status == ActionStatus.PENDING_REVIEW
 
 
+def test_conflict_audit_does_not_leak_other_project_fingerprint(backend):
+    """Regression: CONFLICT do actor/project khác dùng lại submission_id không được ghi fingerprint
+    request của project kia vào audit (hiển thị ở Result) của project hiện tại."""
+    owner = backend.login_sandbox(OWNER, P)
+    decide(backend, owner, submission_id='sub-cross')
+    other = backend.login_sandbox(OTHER_OWNER, 'proj-marketing-demo')
+    body = ReviewDecisionInput(review_request_id=REVIEW, submission_id='sub-cross', decisions=[ReviewDecisionItem(
+        action_id=ACTION, decision='REJECT', revision=1, reviewed_payload_hash='b' * 64)])
+    assert backend.submit_review_decisions(other, body).status == 'CONFLICT'
+    conflicts = [e for e in backend.get_result_view(other).audit_events if e.event_type == 'f06.review.conflict']
+    assert len(conflicts) == 1 and conflicts[0].before_fingerprint is None
+    assert all(e.event_type != 'f06.review.conflict' for e in backend.get_result_view(owner).audit_events)
+    assert backend.get_result_view(owner).actions[0].action.status == ActionStatus.APPROVED
+
+
+def test_conflict_audit_keeps_fingerprint_for_same_actor(backend):
+    t = backend.login_sandbox(OWNER, P)
+    decide(backend, t, 'APPROVE', submission_id='sub-own')
+    decide(backend, t, 'REJECT', submission_id='sub-own')
+    ev = next(e for e in backend.get_result_view(t).audit_events if e.event_type == 'f06.review.conflict')
+    assert ev.before_fingerprint is not None and ev.before_fingerprint != ev.after_fingerprint
+
+
 def test_submitted_at_does_not_change_fingerprint(backend):
     t = backend.login_sandbox(OWNER, P)
     a = backend.get_review_view(t).actions[0].action

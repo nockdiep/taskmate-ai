@@ -10,7 +10,7 @@ Mọi thay đổi của nhánh này nằm trong `ui/` (không sửa file ngoài 
 ```bash
 pip install -r ui/requirements.txt              # = requirements.txt gốc + streamlit
 streamlit run ui/app.py --browser.gatherUsageStats false
-pytest ui/tests                                 # test backend sandbox (không cần trình duyệt)
+pytest ui/tests                                 # backend sandbox + app/views (AppTest, không cần trình duyệt)
 ```
 
 Khi merge, đề nghị Leader thêm `streamlit>=1.40,<2` vào `requirements.txt` gốc và `ui/tests` vào
@@ -44,7 +44,8 @@ ui/
 │   ├── service.py          # DemoBackend: login/logout, chat mock, review view, submit (mock F06), result
 │   └── fixtures.py         # nạp + kiểm tra mock JSON bằng shared.models
 ├── mock/demo_sandbox.json  # ProjectSummary, MemberSummary, ProposalBatch, ProposedAction, ReviewRequest
-├── tests/test_ui_sandbox.py
+├── tests/test_ui_sandbox.py   # backend sandbox (không cần Streamlit)
+├── tests/test_ui_app.py       # app + views bằng streamlit.testing.AppTest (skip nếu chưa cài streamlit)
 └── requirements.txt        # -r ../requirements.txt + streamlit
 ```
 

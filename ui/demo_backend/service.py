@@ -367,8 +367,12 @@ class DemoBackend:
                 if (prior.actor_id, prior.project_id, prior.fingerprint) == (actor.actor_id, actor.project_id,
                                                                               fingerprint):
                     return prior.response.model_copy(update={'status': 'ALREADY_PROCESSED'}, deep=True)
+                # Chỉ ghi fingerprint cũ khi request cũ cùng actor + project: audit của project này hiển thị
+                # cho mọi phiên trong project, không được chứa dấu vết request của actor/project khác.
+                same_owner = (prior.actor_id, prior.project_id) == (actor.actor_id, actor.project_id)
                 self._audit(actor.project_id, actor, 'f06.review.conflict',
-                            'SUBMISSION_ID_REUSED_WITH_DIFFERENT_REQUEST', before=prior.fingerprint, after=fingerprint)
+                            'SUBMISSION_ID_REUSED_WITH_DIFFERENT_REQUEST',
+                            before=prior.fingerprint if same_owner else None, after=fingerprint)
                 return ReviewDecisionResponse(submission_id=inp.submission_id,
                                               review_request_id=inp.review_request_id, status='CONFLICT',
                                               action_results=[], resume_status='WAITING')

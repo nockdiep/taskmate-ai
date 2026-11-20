@@ -11,6 +11,9 @@ def render() -> None:
     st.title('TaskMate AI — Demo sandbox')
     st.warning('**Mô phỏng đăng nhập cho demo.** Chọn actor và project để tạo phiên phía server. '
                'Đây KHÔNG phải xác thực hay RBAC production: không mật khẩu, không IdP, dữ liệu mock.')
+    flash = st.session_state.pop(common.FLASH_KEY, None)
+    if flash:
+        st.info(flash)
 
     backend = common.get_backend()
     options = backend.list_login_options()
@@ -33,7 +36,9 @@ def render() -> None:
         try:
             # Điểm duy nhất UI gửi actor_id: để CHỌN danh tính demo. Backend kiểm tra membership,
             # tự xây ActorContext và chỉ trả lại token opaque.
-            st.session_state[common.TOKEN_KEY] = backend.login_sandbox(actor_id, project_id)
+            new_token = backend.login_sandbox(actor_id, project_id)
+            common.clear_ui_session()  # không mang state UI của phiên trước sang actor/project mới
+            st.session_state[common.TOKEN_KEY] = new_token
             st.rerun()
         except BackendError as e:
             common.handle_error(e)

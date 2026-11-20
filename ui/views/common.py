@@ -5,6 +5,7 @@ do backend tra từ token.
 """
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timezone
 
 import streamlit as st
@@ -13,7 +14,53 @@ from shared.models import BUSINESS_TIMEZONE, ActionStatus, ErrorCode
 from ui.demo_backend import ActionView, ActorContext, BackendError, DemoBackend
 
 TOKEN_KEY = 'tm_session_token'
-PAGES: dict[str, object] = {}  # app.py gán các st.Page để dùng với st.page_link
+UI_STATE_PREFIX = 'tm_'          # mọi state UI gắn với một phiên đăng nhập đều có tiền tố này
+FLASH_KEY = 'tm_flash'           # thông báo một lần cho trang đăng nhập (đặt SAU khi dọn phiên)
+# Registry st.Page để dùng với st.page_link. Lưu trong st.session_state (theo từng phiên trình duyệt),
+# KHÔNG dùng biến module: module được import một lần cho cả process nên dict toàn cục bị mọi phiên
+# Streamlit (mỗi phiên một thread) ghi đè/clear lẫn nhau.
+PAGES_KEY = '_tm_pages'
+
+
+def set_pages(pages: dict[str, object]) -> None:
+    st.session_state[PAGES_KEY] = dict(pages)
+
+
+def pages() -> dict[str, object]:
+    return st.session_state.get(PAGES_KEY) or {}
+
+
+# Ký tự có nghĩa trong Markdown của Streamlit (CommonMark + GFM + directive màu `:red[..]` + LaTeX `$`).
+_MD_SPECIAL = re.compile(r'([\\`*_{}\[\]()#+\-=.!|<>~:$])')
+
+
+def md(text: object) -> str:
+    """Escape nội dung KHÔNG tin cậy trước khi đưa vào st.markdown/st.caption.
+
+    Payload/evidence/chat đến từ LLM (Agent F05), biên bản họp (F02) hoặc tên từ Plane: không được để chúng
+    tạo ảnh tải từ URL ngoài (`![](http://..)`), link giả, tiêu đề hay chữ màu giả trên màn hình duyệt."""
+    s = '' if text is None else str(text)
+    return _MD_SPECIAL.sub(r'\\\1', s.replace('\r\n', '\n').replace('\r', '\n'))
+
+
+def md_inline(text: object) -> str:
+    """Như md() nhưng gộp xuống dòng thành khoảng trắng — dùng trong tiêu đề, mục danh sách, trích dẫn."""
+    return md(' '.join(('' if text is None else str(text)).split()))
+
+
+def md_code(text: object) -> str:
+    """Code span cho ID: backtick trong giá trị không được đóng sớm code span."""
+    return '`' + ('' if text is None else str(text)).replace('`', "'").replace('\n', ' ') + '`'
+
+
+def clear_ui_session() -> None:
+    """Xóa MỌI state UI gắn với phiên cũ (token, submission_id, phản hồi chờ hiển thị, xác nhận reset...).
+
+    Gọi mỗi khi token bị bỏ (đăng xuất, token hỏng/hết hạn, AUTH_FAILED) và trước khi đăng nhập phiên mới,
+    để không có gì của actor/project trước lọt sang actor/project sau."""
+    for k in list(st.session_state.keys()):
+        if isinstance(k, str) and k.startswith(UI_STATE_PREFIX):
+            del st.session_state[k]
 
 STATUS_COLOR = {
     'PENDING_REVIEW': 'orange', 'PENDING': 'orange', 'APPROVED': 'green', 'SUCCESS': 'green',
@@ -40,20 +87,23 @@ def current_actor() -> ActorContext | None:
     try:
         return get_backend().whoami(t)
     except BackendError:
-        st.session_state.pop(TOKEN_KEY, None)
+        clear_ui_session()
+        st.session_state[FLASH_KEY] = 'Phiên sandbox không còn hiệu lực (đã đăng xuất hoặc hết hạn). Hãy chọn lại actor.'
         return None
 
 
 def handle_error(e: BackendError) -> None:
     err = e.error
+    if err.code == ErrorCode.AUTH_FAILED:
+        # Phiên mất giữa chừng: dọn toàn bộ state của phiên cũ rồi quay về trang đăng nhập. Không vẽ thêm
+        # widget ở đây (handle_error có thể bị gọi nhiều lần trong một lần chạy → trùng element ID).
+        clear_ui_session()
+        st.session_state[FLASH_KEY] = err.safe_message
+        st.rerun()
     rule = f' · rule `{err.policy_rule_id}`' if err.policy_rule_id else ''
     st.error(f'**{err.code.value}** — {err.safe_message}{rule}')
     if err.details:
-        st.caption(f'Chi tiết: {err.details}')
-    if err.code == ErrorCode.AUTH_FAILED:
-        st.session_state.pop(TOKEN_KEY, None)
-        if st.button('Đăng nhập lại'):
-            st.rerun()
+        st.caption(f'Chi tiết: {md_inline(err.details)}')  # details.fields có thể chứa tên field do client gửi
 
 
 def fmt_dt(dt: datetime | None) -> str:
@@ -88,15 +138,13 @@ def demo_banner() -> None:
 def render_sidebar(actor: ActorContext) -> None:
     with st.sidebar:
         st.markdown('### 👤 Phiên sandbox')
-        st.markdown(f'**{actor.display_name}**  \n`{actor.actor_id}`')
-        st.markdown(f'**Project:** {actor.project_name}  \n`{actor.project_id}`')
+        st.markdown(f'**{md_inline(actor.display_name)}**  \n{md_code(actor.actor_id)}')
+        st.markdown(f'**Project:** {md_inline(actor.project_name)}  \n{md_code(actor.project_id)}')
         st.markdown(f'**Vai trò TaskMate:** {actor.taskmate_role.value}  \n**Vai trò Plane:** {actor.plane_role}')
         st.caption('Danh tính do backend xác lập từ session token. UI không gửi actor_id.')
         if st.button('🔄 Đổi actor / Đăng xuất'):
             get_backend().logout(token())
-            for k in list(st.session_state.keys()):
-                if k.startswith('tm_'):
-                    del st.session_state[k]
+            clear_ui_session()
             st.rerun()
         _render_reset(actor)
 
@@ -134,8 +182,8 @@ def render_action_card(av: ActionView) -> None:
     p = a.payload
     title = getattr(p, 'title', None) or f'{a.operation.value} {getattr(p, "work_item_id", "")}'
     with st.container(border=True):
-        st.markdown(f'#### {title}')
-        st.markdown(f'Trạng thái: {status_md(a.status)} · `{a.action_id}` · nguồn {a.source_feature.value}')
+        st.markdown(f'#### {md_inline(title)}')
+        st.markdown(f'Trạng thái: {status_md(a.status)} · {md_code(a.action_id)} · nguồn {a.source_feature.value}')
 
         c1, c2, c3, c4 = st.columns(4)
         c1.metric('Operation', a.operation.value.replace('_', ' '))
@@ -148,10 +196,10 @@ def render_action_card(av: ActionView) -> None:
 
         desc = getattr(p, 'description', None)
         if desc:
-            st.markdown(f'**Mô tả:** {desc}')
+            st.markdown(f'**Mô tả:** {md(desc)}')
         ac = getattr(p, 'acceptance_criteria', None)
         if ac:
-            st.markdown('**Tiêu chí chấp nhận:**\n' + '\n'.join(f'- {x}' for x in ac))
+            st.markdown('**Tiêu chí chấp nhận:**\n' + '\n'.join(f'- {md_inline(x)}' for x in ac))
 
         st.markdown(f'**Gán người:** `{a.assignment_resolution.value}` · '
                     f'**Đọc đủ dữ liệu:** {"có" if a.read_complete else "KHÔNG"} · '
@@ -165,9 +213,9 @@ def render_action_card(av: ActionView) -> None:
         if a.evidence_refs:
             with st.expander(f'📎 Bằng chứng ({len(a.evidence_refs)})'):
                 for ev in a.evidence_refs:
-                    st.markdown(f'- `{ev.kind}` · `{ev.source_id}` · {fmt_dt(ev.captured_at)}')
+                    st.markdown(f'- {md_code(ev.kind)} · {md_code(ev.source_id)} · {fmt_dt(ev.captured_at)}')
                     if ev.excerpt:
-                        st.markdown(f'  > {ev.excerpt}')
+                        st.markdown(f'  > {md_inline(ev.excerpt)}')
         with st.expander('{ } JSON ProposedAction'):
             st.json(a.model_dump(mode='json'))
 

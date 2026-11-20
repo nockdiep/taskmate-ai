@@ -21,17 +21,18 @@ from ui.views import chat, common, login, result, review  # noqa: E402
 
 st.set_page_config(page_title='TaskMate AI — Demo', page_icon='✅', layout='wide')
 
-common.PAGES.clear()
 actor = common.current_actor()
 if actor is None:
+    common.set_pages({})
     nav = st.navigation([st.Page(login.render, title='Chọn actor (sandbox)', icon='🔑', url_path='login')])
 else:
-    common.PAGES.update({
+    pages = {
         'chat': st.Page(chat.render, title='Chat', icon='💬', url_path='chat', default=True),
         'review': st.Page(review.render, title='Review', icon='📝', url_path='review'),
         'result': st.Page(result.render, title='Result', icon='📊', url_path='result'),
-    })
+    }
+    common.set_pages(pages)  # registry theo phiên (st.session_state), không dùng biến module chung
     common.render_sidebar(actor)
-    nav = st.navigation({'TaskMate': list(common.PAGES.values())})
+    nav = st.navigation({'TaskMate': list(pages.values())})
 
 nav.run()

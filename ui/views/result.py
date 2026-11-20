@@ -32,8 +32,8 @@ def render() -> None:
     for av in view.actions:
         a = av.action
         with st.container(border=True):
-            st.markdown(f'#### {getattr(a.payload, "title", None) or a.action_id}')
-            st.markdown(f'{common.status_md(a.status)} · `{a.action_id}` · rev {a.revision} · '
+            st.markdown(f'#### {common.md_inline(getattr(a.payload, "title", None) or a.action_id)}')
+            st.markdown(f'{common.status_md(a.status)} · {common.md_code(a.action_id)} · rev {a.revision} · '
                         f'hash `{a.payload_hash[:16]}…`')
             if a.status == ActionStatus.PENDING_REVIEW:
                 st.warning('⏳ Đang chờ duyệt. Chưa thực thi.')

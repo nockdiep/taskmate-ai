@@ -17,7 +17,8 @@ def render() -> None:
 
     st.title('💬 Chat')
     common.demo_banner()
-    st.caption(f'Đang làm việc trong project **{actor.project_name}** với tư cách **{actor.display_name}**. '
+    st.caption(f'Đang làm việc trong project **{common.md_inline(actor.project_name)}** với tư cách '
+               f'**{common.md_inline(actor.display_name)}**. '
                'Agent ở đây là mock: không gọi LLM, không tạo đề xuất mới, không ghi Plane.')
 
     try:
@@ -28,10 +29,10 @@ def render() -> None:
 
     for m in messages:
         with st.chat_message(_ROLE.get(m['role'], 'assistant')):
-            st.markdown(m['content'])
+            st.markdown(common.md(m['content']))  # nội dung người dùng / LLM: không render Markdown
 
-    if 'review' in common.PAGES:
-        st.page_link(common.PAGES['review'], label='Mở trang Review →', icon='📝')
+    if 'review' in common.pages():
+        st.page_link(common.pages()['review'], label='Mở trang Review →', icon='📝')
 
     prompt = st.chat_input('Nhập yêu cầu (ví dụ: "Tình hình đề xuất thế nào?")')
     if prompt:

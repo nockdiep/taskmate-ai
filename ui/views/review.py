@@ -24,7 +24,7 @@ def _render_status(view: ReviewView) -> None:
     rr = view.review
     c1, c2, c3, c4 = st.columns(4)
     c1.markdown(f'Review  \n{common.status_md(rr.status)}')
-    c2.markdown(f'Lô  \n`{rr.batch_id or "—"}`')
+    c2.markdown(f'Lô  \n{common.md_code(rr.batch_id or "—")}')
     c3.markdown(f'Số action  \n**{len(rr.action_ids)}**')
     c4.markdown(f'Hết hạn  \n{common.fmt_dt(rr.expires_at)}')
 
@@ -37,7 +37,8 @@ def _render_status(view: ReviewView) -> None:
         st.error('Review đã hết hạn — cần tạo review mới.')
     else:
         st.info(f'Review ở trạng thái {rr.status}.')
-    st.caption(f'Tóm tắt: {rr.review_summary}  ·  phát hành {common.fmt_dt(rr.issued_at)}  ·  thread `{rr.thread_id}`')
+    st.caption(f'Tóm tắt: {common.md_inline(rr.review_summary)}  ·  phát hành {common.fmt_dt(rr.issued_at)}  ·  '
+               f'thread {common.md_code(rr.thread_id)}')
 
 
 def _render_decision_form(rr_id: str, av: ActionView) -> None:
@@ -107,7 +108,7 @@ def render() -> None:
         (st.success if ok else st.error)(f'Phản hồi backend: **{last["status"]}** · resume: {last["resume_status"]}')
         for r in last['action_results']:
             err = f' · lỗi `{r["safe_error_code"]}`' if r.get('safe_error_code') else ''
-            st.markdown(f'- `{r["action_id"]}` → **{r["decision_status"]}**{err}')
+            st.markdown(f'- {common.md_code(r["action_id"])} → **{common.md_inline(r["decision_status"])}**{err}')
         if last['status'] == 'CONFLICT':
             st.caption('submission_id này đã được dùng cho một quyết định KHÁC (khác nội dung, người gửi hoặc '
                        'project). Backend không áp dụng request này. Form đã được cấp submission_id mới — '
@@ -130,8 +131,8 @@ def render() -> None:
             _render_decision_form(view.review.review_request_id, av)
             _render_spoof_demo(view.review.review_request_id, av)
         for apv in av.approvals:
-            st.caption(f'Đã quyết định: **{apv.decision.value}** bởi `{apv.actor_id}` (từ server session) '
+            st.caption(f'Đã quyết định: **{apv.decision.value}** bởi {common.md_code(apv.actor_id)} (từ server session) '
                        f'lúc {common.fmt_dt(apv.decided_at)}')
 
-    if 'result' in common.PAGES:
-        st.page_link(common.PAGES['result'], label='Xem trang Result →', icon='📊')
+    if 'result' in common.pages():
+        st.page_link(common.pages()['result'], label='Xem trang Result →', icon='📊')

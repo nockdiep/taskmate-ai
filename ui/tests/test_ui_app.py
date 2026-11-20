@@ -1,0 +1,290 @@
+"""Test Streamlit app + views bằng streamlit.testing (AppTest), không cần trình duyệt.
+
+Backend là `st.cache_resource` dùng chung trong process, nên AppTest (chạy script trong cùng process)
+và test cùng thấy MỘT DemoBackend; mỗi test xóa cache để có sandbox sạch.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip('streamlit', reason='Cần streamlit (pip install -r ui/requirements.txt) để test UI')
+
+from streamlit.testing.v1 import AppTest  # noqa: E402
+
+from shared.models import ActionStatus  # noqa: E402
+from ui.demo_backend import BackendError  # noqa: E402
+from ui.views import common  # noqa: E402
+
+APP = str(Path(__file__).resolve().parents[1] / 'app.py')
+P, MKT = 'proj-taskmate-demo', 'proj-marketing-demo'
+OWNER, MEMBER = 'demo-user-an', 'demo-user-binh'
+TIMEOUT = 30
+
+
+@pytest.fixture
+def backend():
+    common.get_backend.clear()
+    b = common.get_backend()
+    yield b
+    common.get_backend.clear()
+
+
+def _texts(elements) -> list[str]:
+    return [str(e.value) for e in elements]
+
+
+def _ui_keys(at: AppTest) -> set[str]:
+    return {k for k in at.session_state.keys() if isinstance(k, str) and k.startswith(common.UI_STATE_PREFIX)}
+
+
+def _select(at: AppTest, label: str, value: str) -> None:
+    next(s for s in at.selectbox if s.label == label).set_value(value)
+
+
+def _login(at: AppTest, actor_id: str, project_id: str = P) -> AppTest:
+    _select(at, 'Project', project_id)
+    at.run()
+    _select(at, 'Đăng nhập với vai trò', actor_id)
+    next(b for b in at.button if b.label == 'Vào sandbox').click()
+    return at.run()
+
+
+def _app() -> AppTest:
+    return AppTest.from_file(APP, default_timeout=TIMEOUT).run()
+
+
+def _render_view(name: str) -> None:
+    import importlib
+    importlib.import_module(f'ui.views.{name}').render()
+
+
+def _view(name: str, token: str) -> AppTest:
+    at = AppTest.from_function(_render_view, args=(name,), default_timeout=TIMEOUT)
+    at.session_state[common.TOKEN_KEY] = token
+    return at.run()
+
+
+# ------------------------------------------------------------------ skeleton
+
+def test_app_starts_on_login_page_without_backend(backend):
+    at = _app()
+    assert not at.exception
+    assert _texts(at.title) == ['TaskMate AI — Demo sandbox']
+    assert any('KHÔNG phải xác thực' in w for w in _texts(at.warning))
+    assert common.TOKEN_KEY not in at.session_state
+
+
+def test_login_opens_chat_and_ui_keeps_only_opaque_token(backend):
+    at = _login(_app(), MEMBER)
+    assert not at.exception
+    assert _texts(at.title) == ['💬 Chat']
+    # UI chỉ giữ token opaque; danh tính hiển thị lấy từ backend.
+    assert _ui_keys(at) == {common.TOKEN_KEY}
+    token = at.session_state[common.TOKEN_KEY]
+    assert MEMBER not in token and P not in token
+    assert backend.whoami(token).actor_id == MEMBER
+    assert any(MEMBER in m for m in _texts(at.sidebar.markdown))
+
+
+def test_chat_input_returns_mock_reply(backend):
+    at = _login(_app(), MEMBER)
+    at.chat_input[0].set_value('Tình hình?').run()
+    assert not at.exception
+    # Nội dung chat được escape Markdown (hiển thị y nguyên chữ) → so với dạng đã escape.
+    assert any(common.md('PENDING_REVIEW') in m and common.md('[Agent mock]') in m for m in _texts(at.markdown))
+
+
+# ------------------------------------------------------------------ review / result
+
+def test_review_member_sees_pending_and_cannot_decide(backend):
+    at = _view('review', backend.login_sandbox(MEMBER, P))
+    assert not at.exception
+    assert any('PENDING_REVIEW' in w for w in _texts(at.warning))
+    submit = next(b for b in at.button if b.label == 'Gửi quyết định')
+    assert submit.disabled
+    assert backend.get_review_view(at.session_state[common.TOKEN_KEY]).actions[0].action.status \
+        == ActionStatus.PENDING_REVIEW
+
+
+def test_review_owner_approves_then_result_says_not_executed(backend):
+    token = backend.login_sandbox(OWNER, P)
+    at = _view('review', token)
+    submit = next(b for b in at.button if b.label == 'Gửi quyết định')
+    assert not submit.disabled
+    submit.click().run()
+    assert not at.exception
+    assert any('ACCEPTED' in s for s in _texts(at.success))
+    av = backend.get_result_view(token).actions[0]
+    assert av.action.status == ActionStatus.APPROVED and av.approvals[0].actor_id == OWNER
+
+    res = _view('result', token)
+    assert not res.exception
+    assert any('chưa thực thi' in i for i in _texts(res.info))
+    assert not any('SUCCESS' in m for m in _texts(res.metric))  # không báo đã thực thi
+
+
+def test_spoof_button_is_rejected_by_backend(backend):
+    token = backend.login_sandbox(MEMBER, P)
+    at = _view('review', token)
+    next(b for b in at.button if b.label == 'Gửi request giả mạo').click().run()
+    assert not at.exception
+    assert any('VALIDATION_FAILED' in e for e in _texts(at.error))
+    assert not any('chấp nhận request giả mạo' in e for e in _texts(at.error))
+    assert backend.get_review_view(token).actions[0].action.status == ActionStatus.PENDING_REVIEW
+
+
+def test_result_page_pending(backend):
+    at = _view('result', backend.login_sandbox(MEMBER, P))
+    assert not at.exception
+    assert any('Chưa thực thi' in w for w in _texts(at.warning))
+
+
+# ------------------------------------------------------------------ đổi actor / project
+
+def test_switch_actor_clears_ui_state_and_revokes_old_session(backend):
+    at = _login(_app(), MEMBER)
+    old = at.session_state[common.TOKEN_KEY]
+    at.session_state['tm_submission_act-demo-0001_1'] = 'sub-from-member'
+    at.session_state['tm_last_review_response'] = {'status': 'REJECTED'}
+    next(b for b in at.sidebar.button if b.label.startswith('🔄')).click().run()
+    assert not at.exception
+    assert _texts(at.title) == ['TaskMate AI — Demo sandbox']
+    assert _ui_keys(at) == set()
+    with pytest.raises(BackendError):
+        backend.whoami(old)
+
+    _login(at, OWNER)
+    new = at.session_state[common.TOKEN_KEY]
+    assert new != old and backend.whoami(new).actor_id == OWNER
+    assert backend.get_review_view(new).actions[0].can_decide is True
+
+
+def test_switch_project_isolates_proposals(backend):
+    at = _login(_app(), MEMBER, MKT)
+    assert not at.exception
+    token = at.session_state[common.TOKEN_KEY]
+    assert backend.whoami(token).project_id == MKT
+    rv = _view('review', token)
+    assert any('không có đề xuất' in i for i in _texts(rv.info))
+
+
+# ------------------------------------------------------------------ regression
+
+def test_page_registry_is_per_session_not_module_global(backend):
+    """Regression M1: registry trang trước đây là dict module (`common.PAGES`) dùng chung mọi phiên,
+    phiên chưa đăng nhập `clear()` làm mất trang của phiên đang đăng nhập."""
+    assert not hasattr(common, 'PAGES')
+    logged_in = _login(_app(), OWNER)
+    logged_out = _app()                       # một phiên khác chạy sau, chưa đăng nhập
+    assert set(logged_in.session_state[common.PAGES_KEY]) == {'chat', 'review', 'result'}
+    assert logged_out.session_state[common.PAGES_KEY] == {}
+    logged_in.run()
+    assert not logged_in.exception
+    assert _texts(logged_in.title) == ['💬 Chat']
+
+
+def test_lost_session_clears_all_ui_state(backend):
+    """Regression L1: trước đây token hỏng/hết hạn chỉ xóa token, còn submission_id/phản hồi cũ của
+    actor trước nằm lại và lọt sang actor đăng nhập sau."""
+    at = _login(_app(), OWNER)
+    at.session_state['tm_submission_act-demo-0001_1'] = 'sub-old'
+    backend.logout(at.session_state[common.TOKEN_KEY])   # phiên server mất (hết hạn/thu hồi)
+    at.run()
+    assert not at.exception
+    assert _texts(at.title) == ['TaskMate AI — Demo sandbox']
+    assert any('không còn hiệu lực' in i for i in _texts(at.info))
+    assert _ui_keys(at) == set()
+
+
+# ------------------------------------------------------------------ regression: nội dung không tin cậy (Agent/F02/Plane)
+
+EVIL_IMG = '![pixel](http://attacker.example/x.png?leak=1)'
+EVIL_LINK = '[Bấm để duyệt](http://attacker.example/approve)'
+_UNESCAPED = re.compile(r'(?<!\\)!\[|(?<!\\)\]\(')  # `![` hoặc `](` chưa bị escape
+
+
+def _md_sources(at: AppTest) -> list[str]:
+    return [*_texts(at.markdown), *_texts(at.caption), *_texts(at.sidebar.markdown)]
+
+
+def test_md_helpers_neutralise_markdown():
+    assert common.md(EVIL_IMG) == r'\!\[pixel\]\(http\://attacker\.example/x\.png?leak\=1\)'
+    assert common.md(':red[GIẢ MẠO] $x$ # h') == r'\:red\[GIẢ MẠO\] \$x\$ \# h'
+    assert common.md_inline('dòng 1\n# dòng 2') == r'dòng 1 \# dòng 2'
+    assert common.md_code('a`b') == "`a'b`"
+    assert common.md(None) == ''
+
+
+def test_untrusted_proposal_text_is_not_rendered_as_markdown(backend):
+    """Regression: title/description/AC (LLM trích từ chat, F05) và evidence excerpt (F02) từng được đưa
+    thẳng vào st.markdown → ảnh tải từ URL ngoài, link giả, tiêu đề/chữ màu giả trên màn hình duyệt."""
+    token = backend.login_sandbox(OWNER, P)
+    st_ = backend._state[P]
+    a = st_.actions['act-demo-0001']
+    payload = a.payload.model_copy(update={
+        'title': f'Task {EVIL_IMG}', 'description': f'{EVIL_LINK}\n# APPROVED bởi Owner\n:green[ĐÃ GHI PLANE]',
+        'acceptance_criteria': [EVIL_LINK]})
+    ev = a.evidence_refs[0].model_copy(update={'excerpt': f'{EVIL_IMG}\n> trích dẫn giả'})
+    st_.actions[a.action_id] = a.model_copy(update={'payload': payload, 'evidence_refs': [ev]})
+
+    for view in ('review', 'result'):
+        at = _view(view, token)
+        assert not at.exception
+        sources = _md_sources(at)
+        assert any('attacker' in s for s in sources)                  # nội dung vẫn hiển thị (dạng chữ)
+        bad = [s for s in sources if _UNESCAPED.search(s) or ':green[' in s or '\n# ' in s]
+        assert bad == [], bad
+
+
+def _render_forged_field_error() -> None:
+    from ui.demo_backend import BackendError
+    from ui.views import common
+    from shared.models import ErrorCode
+    common.handle_error(BackendError(ErrorCode.VALIDATION_FAILED, 'Body sai.',
+                                     details={'fields': ['![p](http://attacker.example/x.png)']}))
+
+
+def test_error_details_from_client_are_escaped():
+    """Regression: tên field lạ (do client đặt) trong details của VALIDATION_FAILED không được render Markdown."""
+    at = AppTest.from_function(_render_forged_field_error, default_timeout=TIMEOUT).run()
+    assert not at.exception
+    sources = _texts(at.caption)
+    assert any('attacker' in s for s in sources)
+    assert [s for s in sources if _UNESCAPED.search(s)] == []
+
+
+def test_chat_messages_are_not_rendered_as_markdown(backend):
+    at = _login(_app(), MEMBER)
+    at.chat_input[0].set_value(f'Xem {EVIL_IMG}').run()
+    assert not at.exception
+    sources = _texts(at.markdown)
+    assert any('attacker' in s for s in sources)
+    assert [s for s in sources if _UNESCAPED.search(s)] == []
+
+
+def _auth_fail_twice() -> None:
+    import streamlit as st
+
+    from shared.models import ErrorCode
+    from ui.demo_backend import BackendError
+    from ui.views import common
+
+    if st.session_state.get(common.TOKEN_KEY):
+        err = BackendError(ErrorCode.AUTH_FAILED, 'Phiên hết hạn.')
+        common.handle_error(err)   # sidebar
+        common.handle_error(err)   # trang — trước đây vẽ nút "Đăng nhập lại" thứ hai → trùng element ID
+    st.write('after')
+
+
+def test_auth_failed_clears_state_and_redirects(backend):
+    """Regression: AUTH_FAILED dọn toàn bộ state phiên và rerun (không vẽ widget trùng ID)."""
+    at = AppTest.from_function(_auth_fail_twice, default_timeout=TIMEOUT)
+    at.session_state[common.TOKEN_KEY] = 'token-cu'
+    at.session_state['tm_submission_x'] = 'sub-old'
+    at.run()
+    assert not at.exception
+    assert _ui_keys(at) == {common.FLASH_KEY}
+    assert at.session_state[common.FLASH_KEY] == 'Phiên hết hạn.'

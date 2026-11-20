@@ -9,50 +9,108 @@ Command: `pytest` (pyproject.toml cấu hình `pythonpath = ["."]`, không cần
 Gồm: 15 test gốc trong `test_models.py` + `test_contracts.py` (3 test sửa để dùng hash thật thay `'abc'`/`'h'`); 6 test hash + test vector (`test_hashing.py`); 20 test hồi quy cho lỗi tìm thấy khi review (`test_review_fixes.py`); 7 test cấu hình/credential (`test_config.py`).
 Đây vẫn chỉ là test shared models, chưa phải Plane Gate hay end-to-end.
 
-# ADR-001: Biên bản kiểm thử API/MCP Gate & Chốt phương án tích hợp Plane
+# ADR-001: Phương án tích hợp Plane — ĐỀ XUẤT A, CHỜ GATE
 
-- **Ngày thực hiện:** 2026-11-19
-- **Người thực hiện:** Minh (Nhánh 2 – Plane adapter & Executor, WI-07)
-- **Baseline tham chiếu:** Đặc tả kỹ thuật v7.2 (§9, §12, §13), File 01/02/03 v1.2 (`schema_version = "1.2.0"`)
-- **Môi trường kiểm thử:** Plane Cloud Free (`workspace_slug` ẩn, Project mẫu: `Sandbox`, `id = 9157857c-39e9-443f-ac09-e0b3d03ca9b3`, `identifier = SBX`)
-- **File bằng chứng JSON:** `fixtures/gate_g01_g10_evidence.json`
+- **Trạng thái:** **ĐỀ XUẤT (PROPOSED) — chưa khóa.** SPEC v7.2 §9.2: *"Phương án A chỉ được khóa sau G01–G04, G07 và G09"*; các Gate này hiện chưa đủ bằng chứng PASS (bảng §2).
+- **Lịch sử:** 2026-11-19 — bản đầu (Minh, Nhánh 2) ghi "Chốt A" và G01–G04, G07–G10 PASS. 2026-11-20 — review WI-07 hạ về ĐỀ XUẤT vì bằng chứng chưa đủ theo §9.2; **không** đổi sang B/C (không có bằng chứng A thất bại).
+- **Baseline:** Đặc tả v7.2 (§9, §9.1, §9.2, §12, §13); Contracts/Decision Log/Schema v1.4 (thư mục `docs/`); `schema_version = "1.2.0"`.
+- **Môi trường Gate gốc:** Plane Cloud Free, project thử `Sandbox` (`9157857c-39e9-443f-ac09-e0b3d03ca9b3`, identifier `SBX`).
+- **Bằng chứng:** `fixtures/gate_g01_g10_evidence.json` — dữ liệu thật đã **ẩn danh** (email/tên được thay), không phải bản ghi thô; không có log kết nối, không ghi phiên bản MCP server. Mock dùng snapshot TỔNG HỢP riêng `fixtures/plane_mock_snapshot_v1.json` (không phải bằng chứng Gate).
 
----
+## 1. Phương án (SPEC §9) và lý do
 
-## 1. Quyết định kiến trúc (Chốt Phương án A)
+| Phương án | Định nghĩa (SPEC §9) | Đánh giá hiện tại |
+|---|---|---|
+| **A — Official Plane MCP** | Ưu tiên nếu Cloud Free thực sự hỗ trợ và read tools đáp ứng P0; Agent chỉ bind allowlist READ; credential/transport server-side | **Đề xuất.** Đã kết nối và đọc được dữ liệu thật (bằng chứng gián tiếp G01/G03/G04). Còn chờ G02, G03, G04, G07, G09. |
+| B — FastMCP adapter mỏng | Khi official MCP thiếu read contract, khó kiểm soát hoặc không khả dụng | Không chọn: chưa có bằng chứng A thiếu contract. **Ứng viên cho riêng `list_members`** nếu G02 xác nhận MCP không có tool đọc member theo project. |
+| C — REST adapter | Khi MCP không đạt gate, hoặc F08 cần REST write ổn định | Không chọn cho READ: chưa có bằng chứng MCP không đạt. Có thể xét cho F08 (G05/G06, ngoài WI-07). |
 
-- **Phương án được chọn:** **Phương án A – Official Plane MCP (`@makeplane/plane-mcp-server`)** chạy qua `stdio` transport tại backend.
-- **Lý do lựa chọn:**
-  1. Official Plane MCP kết nối thành công trên Plane Cloud Free (G01 PASS) và cung cấp đầy đủ các read tools cần thiết cho 7 internal read contracts của TaskMate (G02–G04 PASS).
-  2. Lớp `PlaneMcpReadAdapter` bọc bên ngoài MCP client sẽ chuẩn hóa mapping sang Read DTO (`schema_version 1.2.0`), bổ sung xử lý lỗi HTTP status trong text response của MCP, ẩn thông tin nhạy cảm (`email`, token) và chặn cứng 40 tools ghi/xóa ngoài allowlist.
+## 2. Bảng Gate (PASS = có bằng chứng thật cho MỌI tiêu chí §9.2; FAIL = có bằng chứng xác nhận không đạt; PENDING = chưa đủ bằng chứng)
 
----
+| Gate | Tiêu chí §9.2 | Trạng thái | Bằng chứng thật | Còn thiếu (không suy ra là Plane không hỗ trợ) |
+|---|---|---|---|---|
+| G01 Auth/transport | Kết nối thành công; token không xuất hiện ở UI/log | **PENDING** | Dữ liệu project/member/issue thật chỉ lấy được khi đã xác thực (gián tiếp). Adapter không log/không lưu token (code review). | Log kết nối + `serverInfo`/phiên bản; kiểm tra log/UI khi đã có UI. |
+| G02 Tool discovery | Liệt kê tool thực tế; mapping có phiên bản | **PENDING** | Schema thật của 7 read tool; tổng 47 tool (con số do người chạy ghi). | Danh sách đủ 47 tên; phiên bản npm của MCP server (trước đây `npx -y` không ghim). |
+| G03 Project/members | Đọc project và toàn bộ members qua pagination, kiểm tra scope | **PENDING** | 3 project, 6 workspace member (thật). `get_projects`/`get_workspace_members` trả list trần. | (a) Chưa có nguồn member **theo project** (chỉ workspace). (b) Chưa chứng minh list trần là đủ (dữ liệu nhỏ, không có metadata phân trang). (c) Chưa kiểm tra scope thực tế. |
+| G04 Work item history | Dữ liệu lịch sử/assignee/status/timestamps thực sự có | **PENDING** | Detail thật SBX-7 có khóa `assignees`, `labels`, `state`, `state_group`, `completed_at`, `created_at`, `updated_at`; list có `total_count`. | Mẫu duy nhất có `assignees: []` → chưa thấy assignee thật và định dạng phần tử. |
+| G05/G06 | Create/readback; Update/Cycle | **PENDING** | — | Thuộc F08 (D3); WI-07 không ghi Plane. |
+| G07 WRITE isolation | Agent cố gọi write tool qua mọi entrypoint → bị chặn trước Plane | **PENDING** | — (chỉ có bằng chứng code/mock) | Unit test + kiểm tra tương thích WI-09 cho thấy chặn ở 2 lớp (dispatcher WI-09, `AllowlistedSession` WI-07) — là test offline, **không** tính PASS. Cần Nhánh 5 kiểm chứng (D04) trên wiring thật; không gửi lệnh ghi thật. |
+| G08 Rate/error | 401/403/404/429/timeout/pagination; không báo sai thành công | **PENDING** | 404 thật: `isError=false`, text "…status code 404" → adapter map `NOT_FOUND`. | 401 (token sai, an toàn), timeout, pagination thật; 403/429 chưa thử. |
+| G09 Token scope | Xác minh scope thực tế, ghi giới hạn quyền, residual risk | **PENDING** | `get_user`: token thuộc `member_1` (workspace role `member`). | Quyền ghi của token là suy luận (không thử ghi); chưa xác minh khả năng tạo token read-only. Residual risk §4 đã ghi. |
+| G10 Seed feasibility | Seat tối đa gói Free; đặt timestamp quá khứ; 2 member trùng display name | **PENDING** | Hiện có 6 member, 0 display name trùng. | Giới hạn seat chưa xác định (6 là số hiện có); timestamp quá khứ chưa thử (cần WRITE); trùng tên chưa thử. |
 
-## 2. Bảng tổng hợp kết quả kiểm thử API/MCP Gate
+Không Gate nào được đánh PASS dựa trên mock. Không có Gate FAIL (chưa có bằng chứng xác nhận không đạt).
 
-| Gate | Hạng mục kiểm thử | Trạng thái | Bằng chứng thực tế & Quy tắc xử lý tại Adapter |
-| :--- | :--- | :--- | :--- |
-| **G01** | Auth / Transport | **PASS** | Khởi tạo `ClientSession` tới `@makeplane/plane-mcp-server` qua `stdio` thành công bằng `PLANE_API_TOKEN` và `PLANE_WORKSPACE_SLUG`. Token cấu hình qua `.env` server-side, không xuất hiện ở UI/log. |
-| **G02** | Tool Discovery & Mapping | **PASS** | Khám phá 47 tools từ MCP server. Chốt allowlist 7 read tools: `get_projects`, `get_workspace_members`, `list_project_issues`, `get_issue_using_readable_identifier`, `list_cycles`, `list_labels`, `list_states`. |
-| **G03** | Read Project & Members | **PASS** | Đọc được 3 projects và 6 workspace members. MCP server trả toàn bộ danh sách trong 1 lần gọi (input schema không nhận `page_cursor`), adapter map sang `PaginatedResult` với `next_cursor=None`, `complete=True`, lọc bỏ `email` và tính `eligible = is_active and not is_bot`. |
-| **G04** | Work Item History & Fields | **PASS** | `list_project_issues` trả về 7 items với 7 trường rút gọn (`id`, `name`, `sequence_id`, `state`, `priority`, `created_at`, `updated_at`) và không có `next_cursor`. Gọi bổ sung `get_issue_using_readable_identifier` (`project_identifier="SBX"`, `issue_identifier="7"`) trả về đầy đủ `assignees`, `labels`, `cycle_id`, `target_date` ($\rightarrow$ `due_date`), `state_group`, `completed_at`, `description_stripped`. |
-| **G05** | Create & Readback | **PENDING** | Thuộc phạm vi F08 Executor (Gate D3 – Ngày 3), chưa thực hiện ghi ở bước Read Gate. |
-| **G06** | Update & Attach Cycle | **PENDING** | Thuộc phạm vi F08 Executor (Gate D3 – Ngày 3). |
-| **G07** | WRITE Isolation | **PASS** | Trong 47 tools của MCP server, 40 tools ngoài allowlist (bao gồm toàn bộ `create_*`, `update_*`, `delete_*`, `add_*`, `transfer_*`) bị chặn cứng tại lớp Read Adapter trước khi gọi MCP. |
-| **G08** | Error & Rate Handling | **PASS (có lưu ý)** | Khi truy vấn item không tồn tại (`SBX-999999`), MCP trả về `isError=False` nhưng nội dung text là `"Request failed: Request failed with status code 404"`. Adapter bắt buộc parse chuỗi HTTP status (`401`/`403`/`404`/`429`) trong text response để map chính xác sang `ErrorCode`. |
-| **G09** | Token Scope & Residual Risk | **PASS (có residual risk)** | `get_user` xác nhận token thuộc tài khoản `member_1` (đã ẩn danh; `id=9fe4ed1e-ca35-4e32-908e-47a17e6aad96`), mang toàn bộ quyền của user trên workspace (bao gồm quyền ghi). **Residual risk:** Plane Cloud Free không tách token read-only riêng; backend cô lập token ở server-side và tuyệt đối không cấp token/write tools cho Agent hoặc Streamlit UI. |
-| **G10** | Seed Feasibility | **PASS (có limitation)** | Workspace Free có 6 members (`member_1`, `member_2`, `member_3`, `member_4`, `Plane` (bot), `member_5` — tên đã ẩn danh trong fixture). Hiện chưa có 2 member trùng `display_name` (cần đổi tên 1 tài khoản phụ hoặc dùng mock cho test case A03). Plane tự đóng dấu `created_at`/`completed_at` theo giờ server nên đánh giá lịch sử đúng hạn dùng snapshot JSON. |
+## 3. Mapping Official Plane MCP → internal read contract (D29, chờ G02/G04)
 
----
+| Internal contract (PlaneReadPort WI-09) | MCP tool | Output | Ghi chú completeness |
+|---|---|---|---|
+| `list_projects(actor_scope, page_cursor, timeout_s)` | `get_projects` | `PaginatedResult[ProjectSummary]` lọc theo `actor_projects(actor_scope) ∩ allowed_project_ids` | List trần: chỉ `complete=true` khi tool được cấu hình `trusted_full_list_tools` sau khi G03 xác minh; mặc định INCOMPLETE. |
+| `list_members(project_id, page_cursor, timeout_s)` | `get_workspace_members` (hồ sơ) + `project_member_source` (membership) | `PaginatedResult[MemberSummary]` CHỈ gồm member được nguồn membership xác minh; `role="workspace:<role>"`; `eligible = active và không phải bot` | Live **chưa có nguồn membership project đã xác minh** (không có tool trong allowlist, G02/G03 PENDING) → `INCOMPLETE`, không data; không bao giờ trả workspace member như project member. Mock dùng `project_members` TỔNG HỢP. |
+| `search_work_items(project_id, query, page_cursor, timeout_s)` | `list_project_issues` + `get_issue_using_readable_identifier` (enrich mọi row, tối đa 4 song song) | `PaginatedResult[WorkItemSummary]`; `query` lọc title + description | `complete` theo `total_count`/`next_page_results`; một detail lỗi → cả lời gọi ERROR. |
+| `get_work_item(project_id, work_item_id, timeout_s)` | `get_issue_using_readable_identifier` (UUID → tra `list_project_issues`) | `WorkItemDetail` | `NOT_FOUND` chỉ sau khi đọc đủ; thiếu → INCOMPLETE. |
+| `list_cycles/labels/states(project_id, page_cursor, timeout_s)` | `list_cycles` / `list_labels` / `list_states` | `PaginatedResult[PlaneRef]` | Envelope có `total_count` + `next_page_results`. |
 
-## 3. Bảng ánh xạ Official Plane MCP $\rightarrow$ Internal Read Contracts (D29)
+**Phân trang:** input schema của cả 7 MCP read tool (bằng chứng G02) chỉ nhận `project_id`/identifier, không nhận cursor → adapter **không phát hành cursor** (`next_cursor=null`); đọc thiếu trả `INCOMPLETE` + `PAGINATION_INCOMPLETE`; `page_cursor` khác null → `VALIDATION_FAILED`. Nếu G03/G08 thật cho thấy dữ liệu vượt một trang, đó là căn cứ để xét B/C cho contract liên quan (ADR mới).
 
-| Internal Read Contract | Official Plane MCP Tool | Input MCP | Output DTO (`schema_version 1.2.0`) |
-| :--- | :--- | :--- | :--- |
-| `list_projects` | `get_projects` | `{}` | `PaginatedResult[ProjectSummary]` |
-| `list_members` | `get_workspace_members` | `{}` | `PaginatedResult[MemberSummary]` (ẩn `email`, lọc bot `Plane` thành `eligible=False`) |
-| `search_work_items` | `list_project_issues` + `get_issue_using_readable_identifier` | `{"project_id": ...}` $\rightarrow$ `{"project_identifier": ..., "issue_identifier": ...}` | `PaginatedResult[WorkItemSummary]` |
-| `get_work_item` | `get_issue_using_readable_identifier` | `{"project_identifier": ..., "issue_identifier": ...}` | `WorkItemSummary` / `WorkItemDetail` |
-| `list_cycles` | `list_cycles` | `{"project_id": ...}` | `PaginatedResult[PlaneRef(kind="CYCLE")]` |
-| `list_labels` | `list_labels` | `{"project_id": ...}` | `PaginatedResult[PlaneRef(kind="LABEL")]` |
-| `list_states` | `list_states` | `{"project_id": ...}` | `PaginatedResult[PlaneRef(kind="STATE")]` |
+**Gọi lại / timeout:** adapter thử đúng 1 lần mỗi lời gọi (retry do dispatcher WI-09); `timeout_s` là deadline của toàn bộ lời gọi, `0 < timeout_s ≤ 60` (trần = `ToolBudget.max_run_seconds` mặc định, SPEC §3.2; vượt → `VALIDATION_FAILED`). Deadline được kiểm tra ở ranh giới sync, trước khi khởi động task, **ngay trước mỗi lời gọi MCP thô** và ngay trước khi trả (không bao giờ SUCCESS hay mở transport sau deadline). Resolver phân quyền `actor_projects` (đồng bộ) chạy trong deadline trên tối đa 2 thread daemon có giới hạn, không chặn thread của caller. Giới hạn: `max_inflight` (mặc định 8) = lời gọi **logic** còn chạy (gồm lời gọi đã TIMEOUT mà transport chưa dừng), đầy → `UPSTREAM_ERROR` ngay; `max_transport_calls` (mặc định 8) = lời gọi MCP **thô** đồng thời trên session (gồm fan-out enrich), chờ suất vẫn theo deadline.
+
+**Metadata phân trang:** `total_count`/`total_results`/`count` phải là int ≥ 0, nhất quán với nhau và với số row; `next_page_results` là bool/null; mâu thuẫn → `UPSTREAM_ERROR` (không dùng để kết luận rỗng/NOT_FOUND). Không có total → `INCOMPLETE`. Row trùng ID giống hệt → gộp; khác nội dung → `UPSTREAM_ERROR`. Row ghi project khác → `SCOPE_VIOLATION`.
+
+## 4. Residual risk
+
+1. Token Plane có thể mang toàn quyền user (G09, chưa xác minh) và nằm trong process backend chạy Agent. `AllowlistedSession` chặn tool ghi ở mọi đường gọi công khai, nhưng trong cùng process Python, code cố ý dùng introspection vẫn có thể lấy session thô → ranh giới cứng là process/credential (SPEC §9). Đề xuất: chạy MCP READ trong process riêng hoặc dùng token của tài khoản chỉ có quyền đọc nếu G09 xác nhận khả thi.
+2. `PlaneReadPort` chỉ truyền `actor_scope` cho `list_projects`; các method theo project không có actor → WI-07 chỉ enforce phạm vi deployment (`allowed_project_ids`); phạm vi theo actor dựa vào guard PROJECT_UNVERIFIED của WI-09 + F07. **Cần Leader xác nhận** (không sửa contract trong WI-07).
+3. Ở chế độ live mặc định, `list_projects` trả INCOMPLETE cho tới khi G03 xác minh list trần là đủ; `list_members` trả INCOMPLETE (không data) cho tới khi có nguồn membership project được xác minh (G02/G03) — hệ quả: Agent không resolve được assignee và F03 không có eligible member ở chế độ live (fail-closed có chủ đích). Việc chọn nguồn (tool official nếu G02 tìm thấy, hoặc B/C) cần ADR riêng; WI-07 không tự chọn.
+4. Python không dừng cưỡng bức được coroutine/transport hay resolver phân quyền bỏ qua cancel: lời gọi đó tiếp tục chạy nền (caller đã nhận TIMEOUT), giữ suất `max_inflight`/`max_transport_calls`/authz (có giới hạn). `close()` idempotent, thread-safe: hủy, chờ tối đa `close_timeout_s`; nếu còn task chưa dừng thì KHÔNG đóng session/loop (task vẫn dùng transport) và tự dọn khi task muộn cuối cùng kết thúc (session → loop → thread). Với MCP stdio thật, lời gọi đọc bị bỏ không có side effect ghi.
+5. Không giới hạn kích thước response từ MCP (số row/độ dài text); response rất lớn có thể tốn bộ nhớ trước khi validate.
+
+## 5. Tái kiểm chứng (read-only)
+
+`python -m plane.gate_check --project-identifier SBX --out fixtures/gate_run_<ngày>.json [--expect-projects N --expect-members N]` (cần `plane/requirements-live.txt`, Node/npx, `PLANE_API_KEY`, `PLANE_WORKSPACE_SLUG`, `PLANE_MCP_SERVER_VERSION`). Script chỉ gọi 7 read tool + `get_user` + `list_tools`, thử 401 bằng token sai cố định, không in secret/email/tên, không tự kết luận PASS. **Chưa chạy** — cần người có quyền quyết định cấp token.
+
+# WI-07 test result — R3-B01 (nghiệm thu Codex vòng 3: danh tính work item, offline)
+
+`get_work_item`/`search_work_items` xác minh detail trả về là ĐÚNG item đã hỏi: project ownership (H-01) VÀ `sequence_id` (int dương, bằng số đã yêu cầu); UUID còn đối chiếu `id`. Thiếu/sai kiểu/khác → `UPSTREAM_ERROR`. Readable ID chỉ nhận dạng chuẩn `<IDENT>-<số ASCII không 0 đầu>` (fullmatch). Regression `tests/test_plane_r3b01_identity.py`: trước sửa 19 FAIL / 16 PASS / 1 SKIP; sau sửa 35 PASS / 1 SKIP (test SKIP chạy với dispatcher WI-09 thật: PASS). Toàn repo: **368 passed, 2 skipped** (3 lần). `compileall` exit 0. Mutation `--only R3-B01`: 2/2 KILLED (bỏ kiểm tra sequence_id: 10 test fail; parse readable ID lỏng: 4 test fail); `--only H-01`: 1/1 KILLED. Offline — không phải bằng chứng Gate.
+
+# WI-07 test result — vòng 3 (nghiệm thu Codex vòng 2: H-05/H-06/M-03/L-02, offline)
+
+Regression `tests/test_plane_round3_regressions.py`: trước sửa 19 FAIL / 2 PASS; sau sửa 22 PASS. Toàn repo: `python -m pytest -o addopts="" -q` → **333 passed, 1 skipped** (3 lần chạy liên tiếp giống nhau); `python -m compileall -q plane shared executor tests` → exit 0. Tương thích WI-09 với code Agent thật (`origin/feature/agent` @ d560490, export read-only): PASS.
+
+Mutation (`python tests/wi07_mutation_runner.py --out <file>`; mỗi mutant chạy trên bản sao tạm ngoài repo, 6 file test WI-07), chạy 2026-11-19T22:51:40Z, Python 3.11.9 — **22/22 KILLED**:
+
+```
+KILLED   | H-02 deadline: wait without deadline | 9 failed, 276 passed, 1 skipped
+KILLED   | H-02 deadline: drop post-result checks | 1 failed, 284 passed, 1 skipped
+KILLED   | H-02 deadline: no abandon/cancel on timeout | 2 failed, 283 passed, 1 skipped
+KILLED   | H-02 inflight: no cap | 1 failed, 284 passed, 1 skipped
+KILLED   | H-05 no deadline check before transport | 1 failed, 284 passed, 1 skipped
+KILLED   | H-05 authorization back on caller thread (sync, before deadline) | 2 failed, 283 passed, 1 skipped
+KILLED   | H-05 no deadline check when starting task | 1 failed, 284 passed, 1 skipped
+KILLED   | H-06 no deferred cleanup after late task | 3 failed, 282 passed, 1 skipped
+KILLED   | M-03 no transport-level limit | 3 failed, 282 passed, 1 skipped
+KILLED   | L-02 no application timeout ceiling | 6 failed, 279 passed, 1 skipped
+KILLED   | H-01 scope: skip row ownership | 38 failed, 247 passed, 1 skipped
+KILLED   | scope: skip deployment project check | 6 failed, 279 passed, 1 skipped
+KILLED   | H-03 pagination: no consistency check | 5 failed, 280 passed, 1 skipped
+KILLED   | H-03 pagination: accept bad numeric types | 1 failed, 284 passed, 1 skipped
+KILLED   | H-03 pagination: ignore count | 3 failed, 282 passed, 1 skipped
+KILLED   | H-03 pagination: missing total = complete | 1 failed, 284 passed, 1 skipped
+KILLED   | H-04 membership: no source -> workspace | 2 failed, 283 passed, 1 skipped
+KILLED   | H-04 membership: return all workspace members | 4 failed, 281 passed, 1 skipped
+KILLED   | H-04 membership: ignore missing members | 1 failed, 284 passed, 1 skipped
+KILLED   | G07 allowlist: disabled | 37 failed, 248 passed, 1 skipped
+KILLED   | M-01 dedupe: merge conflicting duplicates | 3 failed, 282 passed, 1 skipped
+KILLED   | L-01 validation: accept non-str query | 2 failed, 283 passed, 1 skipped
+```
+
+Lần chạy đầu (trước khi củng cố test) chỉ 20/22: mutant "H-06 no deferred cleanup" sống vì task muộn kết thúc trong cửa sổ drain của `close()` (test chưa thật sự tạo kịch bản "xong sau close"); mutant "H-05 no deadline check when starting task" sống vì guard đó chỉ khác biệt khi caller bị trễ lịch. Đã sửa test (close_timeout_s ngắn hơn thời gian task muộn; kiểm tra trực tiếp `_start` với deadline đã qua), không sửa code để qua mutant. Đây là test offline — **không phải bằng chứng Gate**; G01–G10 vẫn PENDING.
+
+# WI-07 test result — vòng 2 (Deep Adversarial Review: H-02/H-03/H-04/M-01/M-02/L-01, offline)
+
+Regression `tests/test_plane_round2_regressions.py`: trước sửa 44 FAIL / 6 PASS; sau sửa 53 PASS. `tests/test_plane_h01_scope_rows.py` (H-01): 46 PASS, 1 SKIP (test dispatcher WI-09 thật bị skip khi không có `agent/`; PASS khi chạy với bản export `origin/feature/agent`). Mutation test (bản sao tạm ngoài repo): 16/16 mutant bị phát hiện. Đây là test offline — **không phải bằng chứng Gate**; G01–G10 vẫn PENDING.
+
+# WI-07 test result (2026-11-20, offline)
+
+Command: `python -m pytest -o addopts="" -q` → **212 passed**. `python -m compileall -q plane shared executor tests` → exit 0.
+Gồm `tests/test_plane_wi07_regressions.py` (63 regression C1/H1–H7/Medium: trước sửa 63 FAIL, sau sửa 63 PASS), `tests/test_plane_read_adapter.py`, `tests/test_plane_gate_check.py`. Đây là test offline với session giả/mock — **không phải bằng chứng Gate**.

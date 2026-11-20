@@ -64,8 +64,15 @@ POLICY_RULES: dict[PolicyRuleId, RuleSpec] = {s.rule: s for s in (
           'data_complete=True, rank sai, evidence work item không tồn tại / không giao cho candidate, skill ref '
           'sai member/project, trình bày self_reported như verified',
           'validator.recommendation'),
-    _spec(PolicyRuleId.APPROVAL_001, 'Hash/revision/project/operation/approval lệch; hết hạn hoặc đã dùng', None),
-    _spec(PolicyRuleId.STALE_001, 'before_state_fingerprint không còn khớp (TOCTOU)', None),
+    _spec(PolicyRuleId.APPROVAL_001,
+          'Approval không phải APPROVE; lệch action_id/revision/reviewed_payload_hash/project/operation; '
+          'không có hạn, đã hết hạn hoặc hạn vượt ReviewRequest (D20); đã consume/invalidate; actor của approval, '
+          'permission_snapshot và session khác nhau; action không ở trạng thái APPROVED',
+          'validator.revalidate'),
+    _spec(PolicyRuleId.STALE_001,
+          'UPDATE/ASSIGN/ATTACH_CYCLE: fingerprint Work Item hiện tại ≠ before_state_fingerprint (TOCTOU); '
+          'CREATE: xuất hiện Work Item trùng tiêu đề ngoài duplicate_candidates sau khi duyệt',
+          'validator.revalidate'),
     _spec(PolicyRuleId.LIMIT_001, 'validator_reject_count ≥ 3 trong một run → BLOCKED', None),
 )}
 
@@ -92,6 +99,16 @@ MESSAGES: dict[str, str] = {
     'rec_skill_ref_invalid': 'Tham chiếu hồ sơ kỹ năng trong gợi ý không hợp lệ.',
     'rec_unverified_skill': 'Gợi ý dựa trên kỹ năng tự khai hoặc dữ liệu mẫu nhưng không nêu giới hạn.',
     'rec_snapshot_time_invalid': 'Thời điểm dữ liệu của gợi ý không hợp lệ.',
+    'approval_invalid': 'Bản phê duyệt không đúng cấu trúc dữ liệu cho phép.',
+    'approval_not_approve': 'Quyết định phê duyệt không phải là đồng ý thực hiện.',
+    'approval_mismatch': 'Bản phê duyệt không khớp với đề xuất đang thực hiện; cần duyệt lại.',
+    'approval_expired': 'Bản phê duyệt đã hết hạn hoặc không có thời hạn hợp lệ; cần duyệt lại.',
+    'approval_used': 'Bản phê duyệt đã được sử dụng hoặc đã bị vô hiệu.',
+    'approval_actor_mismatch': 'Người phê duyệt không khớp với phiên đăng nhập hiện tại.',
+    'action_not_approved': 'Đề xuất không ở trạng thái đã được phê duyệt.',
+    'role_snapshot_weaker': 'Bản phê duyệt được cấp với mức quyền thấp hơn mức hành động yêu cầu.',
+    'stale_fingerprint': 'Work item đã thay đổi trong lúc chờ duyệt; cần xem lại và duyệt lại.',
+    'stale_duplicate': 'Đã xuất hiện work item trùng tiêu đề trong lúc chờ duyệt; cần xem lại để tránh tạo trùng.',
 }
 
 

@@ -11,9 +11,11 @@ quét import). Mọi lỗi là `ContractError` có `policy_rule_id` (`F07-*`), `
 | `rbac.py` | `required_role()`, `check_approver()`, `stricter()`, `build_permission_snapshot()` | F07-ROLE-001 (+ SCOPE-001) |
 | `proposal.py` | `validate_proposal()` → `ProposalValidationResult` (là `ValidationResult` + `required_role`, `role_reasons`) | SCHEMA / UPDATE / SCOPE / READ-001 |
 | `recommendation.py` | `verify_recommendation()` theo §5.7 | F07-F03-001 (+ SCOPE / READ-001) |
+| `fingerprint.py` | `compute_work_item_fingerprint()` — before_state_fingerprint (D19), cùng công thức F08 | — |
+| `revalidate.py` | `revalidate_approved_action()` — kiểm lại ngay trước F08 | APPROVAL / STALE-001 (+ SCHEMA / ROLE / SCOPE / READ) |
 | `validate.py`, `rules.py`, `snapshot.py` | Bản schema/ID/scope trước đây — giữ nguyên để không vỡ `tests/test_validator_f07.py`; `proposal.py` dùng lại phần parse/ID/scope của nó | — |
 
-Chưa cài: F07-APPROVAL-001 (revalidate approval), F07-STALE-001 (so fingerprint), F07-LIMIT-001.
+Chưa cài: F07-LIMIT-001 (Agent đếm qua `ToolBudget.record_validator_reject`).
 
 ## Cách dùng
 
@@ -34,7 +36,16 @@ errs = check_approver(action, res.required_role, approver, now, requester_member
 snap = build_permission_snapshot(action, res.required_role, approver, now,
                                  requester_member_id=<người đề xuất>, errors=errs)
 # EDIT: new_required = stricter(old_required, validate_proposal(edited...).required_role)
+
+# Ngay trước F08 (snapshot = dữ liệu Plane vừa đọc lại; approver = session HIỆN TẠI của người duyệt):
+rv = revalidate_approved_action(action, approval, approver, snapshot, now=now,
+                                required_role=review.required_roles_by_action[action.action_id],
+                                review_expires_at=review.expires_at, requester_member_id=<người đề xuất>)
+if not rv.passed:   # action → INVALIDATED, approval.invalidated_at = now, ghi audit; KHÔNG gọi F08
+    ...
 ```
+
+`before_state_fingerprint` khi tạo UPDATE/ASSIGN/ATTACH_CYCLE: `compute_work_item_fingerprint(item_vừa_đọc)`.
 
 ## Giả định
 
@@ -88,3 +99,26 @@ Các điểm đặc tả chưa nói rõ; đã chọn phương án an toàn nhấ
     - Lỗi schema/bất biến model → F03-001 (kể cả object dựng bằng `model_construct`, được dump rồi parse lại).
 16. **`AuthenticatedActorContext`**: Python không chặn tuyệt đối việc tự khởi tạo; bảo đảm bằng quy ước
     (`from_server_session`, `source` chỉ nhận `"server_session"`) và `validate_proposal` từ chối `ActorContext` cũ.
+17. **Fingerprint là bản sao, không re-export**: `executor/service.py` chưa có trong repo; bản tham khảo
+    (`../executor_service_tham_khao.py`) import `executor.store`/`executor.write_adapter` (chưa tồn tại, thuộc process
+    F08) và `tests/test_validator_f07.py` cấm `validator/` import `executor`. Công thức chép đúng bản tham khảo: JCS +
+    SHA-256 trên mọi trường DTO trừ `provenance`, **`assignee_ids` và `label_ids` được sắp xếp**, gồm `updated_at`.
+    Golden vector khóa ở `tests/test_f07_fingerprint.py`; test so với `executor.service` tự chạy khi file đó xuất hiện
+    (và không chạm credential). TODO: chuyển sang `shared/hashing.py` — cần Leader duyệt.
+18. **Mọi fail ở revalidate → INVALIDATED**, kể cả khi chỉ có READ-001 (lỗi đọc, retryable). Bản tham khảo F08 có trạng
+    thái BLOCKED cho lỗi đọc ở pre-write guard; F07 chọn fail-closed. Nếu nhóm muốn READ-001 → BLOCKED (giữ APPROVED, thử
+    lại), caller có thể phân biệt bằng `all(e.retryable for e in res.errors)`.
+19. **Approval phải có `expires_at`** (D20: không muộn hơn ReviewRequest). `expires_at is None` → APPROVAL-001;
+    `expires_at == now` coi là đã hết hạn.
+20. **`action.status` phải là `APPROVED`** (giống `default_revalidate` của F08) → nếu không, APPROVAL-001.
+21. **Quyền hiện tại** = `actor_ctx` mới lấy từ session + vai trò Plane của người duyệt **đọc lại trong snapshot**
+    (`MemberSummary.role`); bị hạ xuống guest/viewer/không rõ ở bất kỳ nguồn nào → ROLE-001. `permission_snapshot`
+    lúc duyệt có `allowed=False` hoặc `required_approval_role` thấp hơn `required_role` → ROLE-001. Vai trò cần =
+    `stricter(required_role, required_role tính lại với trạng thái work item hiện tại)`.
+22. **Phạm vi đọc lại SCOPE**: chỉ các ID mà WRITE sẽ dùng (assignee, cycle, label, work item đích) + actor. Evidence và
+    `duplicate_candidates` bị xóa sau khi duyệt KHÔNG chặn ghi (chúng không đi vào payload ghi).
+23. **Work item đích bị xóa** trong lúc chờ → SCOPE-001 (không thuộc project nữa), không báo thêm STALE-001; đọc thiếu →
+    READ-001.
+24. **Trùng tiêu đề khi CREATE (STALE-001)**: quét toàn bộ `search_work_items(None)` rồi so tiêu đề chuẩn hóa (NFC,
+    gộp khoảng trắng, không phân biệt hoa thường) — không dựa vào ngữ nghĩa search của adapter. Mọi item trùng tiêu đề
+    không nằm trong `duplicate_candidates` đều chặn (kể cả item có từ trước nhưng không được liệt kê).

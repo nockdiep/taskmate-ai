@@ -6,6 +6,7 @@ và test cùng thấy MỘT DemoBackend; mỗi test xóa cache để có sandbox
 from __future__ import annotations
 
 import re
+import uuid
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,13 @@ pytest.importorskip('streamlit', reason='Cần streamlit (pip install -r ui/requ
 
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
-from shared.models import ActionStatus  # noqa: E402
+from shared.models import (  # noqa: E402
+    ActionStatus,
+    Priority,
+    ReviewDecision,
+    ReviewDecisionInput,
+    ReviewDecisionItem,
+)
 from ui.demo_backend import BackendError  # noqa: E402
 from ui.views import common  # noqa: E402
 
@@ -330,12 +337,77 @@ def test_unassigned_proposal_shows_f03_top3(backend):
 def test_batch_approve_button_only_approves_allowed_actions(backend):
     token = backend.login_sandbox(MEMBER, P)
     at = _view('review', token)
-    at.checkbox(key='tm_batch_confirm_rr-demo-0002').check()
+    _batch_confirm(at).check()
     next(b for b in at.button if b.label == '✅ Duyệt tất cả (1)').click().run()
     assert not at.exception
     res = backend.get_result_view(token)
     assert res.find('act-demo-0002').action.status == ActionStatus.SUCCESS
     assert res.find('act-demo-0003').action.status == ActionStatus.PENDING_REVIEW   # cần Owner, vẫn chờ
+
+
+def _edit_in_other_session(backend, token: str, action_id: str, **changes) -> None:
+    """Phiên B gửi EDIT trực tiếp lên backend (giống một tab khác) → revision+1, hash mới."""
+    view = backend.get_review_view(token)
+    rr = next(g.review for g in view.groups if any(av.action.action_id == action_id for av in g.actions))
+    a = view.find(action_id).action
+    resp = backend.submit_review_decisions(token, ReviewDecisionInput(
+        review_request_id=rr.review_request_id, submission_id=str(uuid.uuid4()),
+        decisions=[ReviewDecisionItem(action_id=action_id, decision=ReviewDecision.EDIT, revision=a.revision,
+                                      reviewed_payload_hash=a.payload_hash,
+                                      edited_payload=a.payload.model_copy(update=changes))]))
+    assert resp.status == 'ACCEPTED'
+
+
+def _batch_confirm(at: AppTest):
+    return next(c for c in at.checkbox if c.label == 'Tôi đã xem nội dung từng action')
+
+
+def _batch_button(at: AppTest):
+    return next(b for b in at.button if b.label.startswith('✅ Duyệt tất cả'))
+
+
+def test_batch_approve_refuses_revision_changed_after_user_viewed(backend):
+    """Regression P2-1 (Codex, ce41033): phiên A xem lô, phiên B sửa act-demo-0002 → rev 2; A bấm
+    "Duyệt tất cả" trước đây gửi APPROVE cho rev 2 (lấy lại view mới khi submit) — duyệt nội dung chưa xem."""
+    a_tok = backend.login_sandbox(OWNER, P)
+    b_tok = backend.login_sandbox(OWNER, P)
+    at = _view('review', a_tok)
+    _batch_confirm(at).check()
+    _edit_in_other_session(backend, b_tok, 'act-demo-0002', priority=Priority.MEDIUM)
+    _batch_button(at).click().run()
+    assert not at.exception
+    assert any('đã thay đổi' in e for e in _texts(at.error))
+    res = backend.get_result_view(a_tok)
+    a2 = res.find('act-demo-0002')
+    assert a2.action.status == ActionStatus.PENDING_REVIEW and a2.action.revision == 2
+    assert [x.decision for x in a2.approvals] == [ReviewDecision.EDIT]           # chỉ có EDIT của B
+    assert all(res.find(x).action.status == ActionStatus.PENDING_REVIEW               # không gửi phần nào của lô
+               for x in backend._state[P].reviews['rr-demo-0002'].action_ids)
+    assert backend._state[P].svc.store.write_calls == []
+    # Xác nhận phải tick lại cho nội dung mới; sau khi xem lại rồi duyệt → duyệt đúng rev 2 đang hiển thị.
+    assert _batch_confirm(at).value is False
+    _batch_confirm(at).check()
+    _batch_button(at).click().run()
+    assert not at.exception
+    a2 = backend.get_result_view(a_tok).find('act-demo-0002')
+    assert a2.action.status == ActionStatus.SUCCESS
+    assert [(x.decision, x.revision) for x in a2.approvals][-1] == (ReviewDecision.APPROVE, 2)
+
+
+def test_single_approve_not_applied_to_revision_changed_after_user_viewed(backend):
+    """P2-1 (duyệt đơn lẻ): form gắn khóa action_id+revision — bấm "Gửi quyết định" trên rev 1 sau khi phiên
+    khác đã sửa thành rev 2 không được duyệt rev 2."""
+    a_tok = backend.login_sandbox(OWNER, P)
+    b_tok = backend.login_sandbox(OWNER, P)
+    at = _view('review', a_tok)
+    submit = next(b for b in at.button if b.label == 'Gửi quyết định')     # act-demo-0001 rev 1
+    _edit_in_other_session(backend, b_tok, 'act-demo-0001', priority=Priority.MEDIUM)
+    submit.click().run()
+    assert not at.exception
+    a1 = backend.get_result_view(a_tok).find('act-demo-0001')
+    assert a1.action.status == ActionStatus.PENDING_REVIEW and a1.action.revision == 2
+    assert all(x.decision != ReviewDecision.APPROVE for x in a1.approvals)
+    assert backend._state[P].svc.store.write_calls == []
 
 
 def test_edit_form_creates_new_revision(backend):

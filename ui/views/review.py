@@ -13,6 +13,7 @@ from datetime import date
 import streamlit as st
 from pydantic import ValidationError
 
+from shared.hashing import canonical_json, sha256_hex
 from shared.models import (
     ActionStatus,
     CreateWorkItemPayload,
@@ -92,19 +93,35 @@ def _render_batch_bar(group: ReviewGroup) -> None:
             st.caption('Không có action nào bạn đủ quyền duyệt. Action cần Owner sẽ chờ Owner (§6.3).')
             return
         rr_id = group.review.review_request_id
+        # Snapshot (action_id, revision, payload_hash) ĐANG hiển thị. Khi bấm nút, Streamlit chạy lại script và
+        # đọc view MỚI từ backend; quyết định phải gắn với snapshot của lần hiển thị TRƯỚC (thứ người dùng đã xem),
+        # không phải revision mới do phiên khác vừa sửa (§6.1, D25: APPROVE khớp revision/hash được xem).
+        current = [[av.action.action_id, av.action.revision, av.action.payload_hash]
+                   for av in pending if av.action.action_id in ids]
+        seen_key = f'tm_batch_seen_{rr_id}'
+        seen = st.session_state.get(seen_key)
+        st.session_state[seen_key] = current
+        digest = sha256_hex(canonical_json(current))[:16]
         with st.form(key=f'tm_batch_form_{rr_id}', border=False):
             st.caption('Sẽ gửi MỘT submission gồm các quyết định APPROVE riêng cho: '
                        + ', '.join(common.md_code(i) for i in ids)
                        + '. Mỗi action có Approval và payload_hash riêng; action còn lại vẫn chờ.')
-            confirm = st.checkbox('Tôi đã xem nội dung từng action', key=f'tm_batch_confirm_{rr_id}')
+            # Khóa gắn với nội dung: nội dung lô đổi → ô xác nhận trở về chưa tick, phải xác nhận lại.
+            confirm = st.checkbox('Tôi đã xem nội dung từng action', key=f'tm_batch_confirm_{rr_id}_{digest}')
             go = st.form_submit_button(f'✅ Duyệt tất cả ({len(ids)})', type='primary')
         if go:
+            if seen != current:
+                st.error('Nội dung lô đã thay đổi kể từ khi bạn xem (action được sửa sang revision mới, đã có '
+                         'quyết định hoặc quyền duyệt thay đổi). KHÔNG gửi quyết định nào — hãy xem lại nội dung '
+                         'hiện tại và xác nhận lại.')
+                return
             if not confirm:
                 st.error('Hãy tick xác nhận đã xem từng action trước khi duyệt cả lô.')
                 return
-            avs = [av for av in pending if av.action.action_id in ids]
-            key = f'batch_{rr_id}_' + '_'.join(f'{av.action.action_id}r{av.action.revision}' for av in avs)
-            _submit(rr_id, [_item(av, ReviewDecision.APPROVE) for av in avs], key)
+            items = [ReviewDecisionItem(action_id=aid, decision=ReviewDecision.APPROVE, revision=rev,
+                                        reviewed_payload_hash=h) for aid, rev, h in seen]
+            key = f'batch_{rr_id}_' + '_'.join(f'{aid}r{rev}' for aid, rev, _ in seen)
+            _submit(rr_id, items, key)
 
 
 # ----------------------------------------------------------------------------- quyết định từng action

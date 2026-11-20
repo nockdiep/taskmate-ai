@@ -122,7 +122,12 @@ class MockExecutor:
                 status, err = ExecutionAttemptStatus.PARTIAL_SUCCESS, e.code
 
         item = self._r.get_work_item(pid, wid)
-        confirmed = item is not None and item.title == p.title and \
+        # Read-back so MỌI trường của payload đã duyệt (kể cả mô tả và tiêu chí chấp nhận): lệch bất kỳ trường
+        # nào → không xác nhận, không báo SUCCESS.
+        confirmed = item is not None and item.title == p.title and item.description == p.description and \
+            self._r.get_acceptance_criteria(pid, wid) == list(p.acceptance_criteria or []) and \
+            item.priority == p.priority and item.due_date == p.due_date and \
+            sorted(item.label_ids) == sorted(p.label_ids or []) and \
             sorted(item.assignee_ids) == sorted(p.assignee_ids or []) and \
             (item.cycle_id == p.cycle_id or status == ExecutionAttemptStatus.PARTIAL_SUCCESS)
         steps.append(ExecutionStep(step='READBACK', status='SUCCESS' if confirmed else 'FAILED'))

@@ -59,6 +59,9 @@ class MockPlaneStore:
         self.done_state_ids = set(done_state_ids)
         self.work_items: dict[str, WorkItemSummary] = {w.work_item_id: w.model_copy(deep=True) for w in work_items}
         self.client_refs: dict[str, str] = {}          # client_ref (action_id) -> work_item_id, để đối soát
+        # Tiêu chí chấp nhận đã ghi, theo work_item_id. WorkItemSummary (shared) không có trường này và cách
+        # biểu diễn AC trên Plane thật chưa chốt (G05 — NEEDS DECISION), nên mock lưu riêng thay vì bịa mapping.
+        self.acceptance_criteria: dict[str, list[str]] = {}
         self._seq = itertools.count(1)
         # Điều khiển mô phỏng lỗi cho test/demo (không có trên Plane thật).
         self.incomplete_reads: set[str] = set()         # tên tool trả complete=False
@@ -120,6 +123,15 @@ class MockPlaneReader:
             w = self._s.work_items.get(work_item_id)
             return w.model_copy(deep=True) if w else None
 
+    def get_acceptance_criteria(self, project_id: str, work_item_id: str) -> list[str] | None:
+        """MOCK-only (không thuộc PlaneReader Protocol): AC đã lưu của item để Executor mock read-back.
+        None = item không tồn tại; [] = item không có AC."""
+        self._scope(project_id)
+        with self._s._lock:
+            if work_item_id not in self._s.work_items:
+                return None
+            return list(self._s.acceptance_criteria.get(work_item_id, []))
+
     def is_done(self, project_id: str, item: WorkItemSummary) -> bool:
         self._scope(project_id)
         return item.state_id in self._s.done_state_ids
@@ -152,6 +164,7 @@ class MockPlaneWriter:
                 assignee_ids=list(payload.assignee_ids or []), state_id=todo, cycle_id=None,
                 label_ids=list(payload.label_ids or []), priority=payload.priority, due_date=payload.due_date,
                 created_at=now, updated_at=now)
+            self._s.acceptance_criteria[wid] = list(payload.acceptance_criteria or [])
             self._s.client_refs[client_ref] = wid
             self._s.write_calls.append(('CREATE', wid))
             if self._maybe_fail('CREATE_TIMEOUT'):

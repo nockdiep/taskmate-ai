@@ -452,3 +452,107 @@ def test_trace_pseudonymizes_reviewer(backend):
                and e.payload.get('decision') == 'APPROVE']
     assert reviews and all(e.payload['reviewer_id'].startswith('pseud-') and OWNER not in e.payload['reviewer_id']
                            for e in reviews)
+
+
+# ------------------------------------------------------------------ regression P2-2 (Codex ce41033): acceptance_criteria
+
+def test_create_writes_acceptance_criteria_from_proposal(backend):
+    """P2-2: mock Plane trước đây chỉ lưu description → AC của proposal bị mất mà Executor vẫn báo SUCCESS."""
+    t = backend.login_sandbox(OWNER, P)
+    ac = backend.get_review_view(t).find('act-demo-0001').action.payload.acceptance_criteria
+    assert ac                                                                    # seed có AC
+    submit(backend, t, [item(backend, t, 'act-demo-0001')])
+    av = backend.get_result_view(t).find('act-demo-0001')
+    wid = av.execution.plane_work_item_id
+    assert av.action.status == ActionStatus.SUCCESS and av.execution.readback.confirmed is True
+    assert store(backend).reader().get_acceptance_criteria(P, wid) == ac
+
+
+def test_edit_added_acceptance_criteria_is_written(backend):
+    t = backend.login_sandbox(MEMBER, P)
+    _, a = chat_create(backend, t, 'Tạo task kiểm thử màn hình Result, giao cho tôi')
+    assert a.payload.acceptance_criteria is None
+    edited = a.payload.model_copy(update={'acceptance_criteria': ['Hiển thị read-back', 'Có audit']})
+    resp = submit(backend, t, [item(backend, t, a.action_id, decision='EDIT', edited_payload=edited)])
+    assert resp.action_results[0].decision_status == 'PENDING_REVIEW'
+    submit(backend, t, [item(backend, t, a.action_id)])                        # duyệt rev 2 (bản đã sửa)
+    av = backend.get_result_view(t).find(a.action_id)
+    assert av.action.revision == 2 and av.action.status == ActionStatus.SUCCESS
+    assert store(backend).reader().get_acceptance_criteria(P, av.execution.plane_work_item_id) == \
+        ['Hiển thị read-back', 'Có audit']
+
+
+def test_readback_does_not_report_success_when_acceptance_criteria_lost(backend, monkeypatch):
+    """Nếu adapter ghi làm mất AC (hành vi cũ), read-back phải phát hiện: không SUCCESS, cần đối soát."""
+    original = MockPlaneWriter.create_work_item
+
+    def lossy(self, project_id, payload, *, client_ref):
+        wid = original(self, project_id, payload, client_ref=client_ref)
+        self._s.acceptance_criteria.pop(wid, None)
+        return wid
+
+    monkeypatch.setattr(MockPlaneWriter, 'create_work_item', lossy)
+    t = backend.login_sandbox(OWNER, P)
+    submit(backend, t, [item(backend, t, 'act-demo-0001')])
+    av = backend.get_result_view(t).find('act-demo-0001')
+    assert av.action.status == ActionStatus.UNKNOWN_RESULT
+    assert av.execution.readback.confirmed is False
+    assert av.execution.readback.reconciliation_status == 'NEEDS_MANUAL_CHECK'
+
+
+# ------------------------------------------------------------------ regression P2-3 (Codex ce41033): deadline parser
+
+TODAY = datetime(2026, 11, 21).date()
+
+
+def _parse(text):
+    return mock_agent.parse_request(text, today=TODAY)
+
+
+def test_date_in_title_is_not_deadline_codex_example():
+    f = _parse('Tạo task hỗ trợ tỷ lệ khung hình 16/9, hạn 28/11')
+    assert f['title'] == 'Hỗ trợ tỷ lệ khung hình 16/9'
+    assert f['due_date'].isoformat() == '2026-11-28' and f['due_error'] is None   # trước đây: 2026-09-16
+
+
+def test_date_like_text_without_deadline_context_is_ignored():
+    for text in ('Tạo task hỗ trợ tỷ lệ khung hình 16/9', 'Tạo task báo cáo quý 3/2026'):
+        f = _parse(text)
+        assert f['due_date'] is None and f['due_error'] is None, text
+
+
+@pytest.mark.parametrize('text, expected', [
+    ('Tạo task viết tài liệu, hạn 28/12/2026', '2026-12-28'),
+    ('Tạo task viết tài liệu, hạn chót ngày 05/12', '2026-12-05'),
+    ('Tạo task viết tài liệu, deadline: 30/11', '2026-11-30'),
+    ('Tạo task viết tài liệu trước ngày 05/12', '2026-12-05'),
+])
+def test_explicit_deadline_is_extracted(text, expected):
+    assert _parse(text)['due_date'].isoformat() == expected
+
+
+def test_no_deadline_gives_none():
+    f = _parse('Tạo task viết hướng dẫn cài đặt môi trường')
+    assert f['due_date'] is None and f['due_error'] is None
+
+
+def test_invalid_deadline_is_reported_and_blocks_proposal(backend):
+    f = _parse('Tạo task viết tài liệu, hạn 31/02')
+    assert f['due_date'] is None and f['due_error'] == '31/02'
+    # Chuỗi dạng ngày không hợp lệ nhưng KHÔNG phải deadline thì bỏ qua (không chặn).
+    g = _parse('Tạo task hỗ trợ tỷ lệ 32/13')
+    assert g['due_date'] is None and g['due_error'] is None
+    t = backend.login_sandbox(MEMBER, P)
+    reply, a = chat_create(backend, t, 'Tạo task viết tài liệu, hạn 31/02')
+    assert a is None and '31/02' in reply
+
+
+def test_multiple_date_like_strings_only_deadline_is_used():
+    f = _parse('Tạo task hỗ trợ tỷ lệ 16/9 và 4/3, deadline 30/11')
+    assert f['title'] == 'Hỗ trợ tỷ lệ 16/9 và 4/3' and f['due_date'].isoformat() == '2026-11-30'
+
+
+def test_codex_example_end_to_end_due_date(backend):
+    t = backend.login_sandbox(MEMBER, P)
+    _, a = chat_create(backend, t, 'Tạo task hỗ trợ tỷ lệ khung hình 16/9, hạn 28/11')
+    assert a is not None and (a.payload.due_date.month, a.payload.due_date.day) == (11, 28)

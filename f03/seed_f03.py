@@ -141,6 +141,12 @@ from shared.models import (  # noqa: E402
     WorkloadSnapshot,
     is_due_date_in_past,
 )
+from shared.hashing import compute_source_hash  # noqa: E402  D11 dung chung
+
+try:  # Quy tac dong goi Work Item dung chung F03 (B1/B2)
+    from .canonical import work_item_source_hash  # noqa: E402
+except ImportError:  # chay truc tiep: python f03/seed_f03.py
+    from canonical import work_item_source_hash  # type: ignore  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Hang so — ID seed-local (CHUA PHAI ID chuan cua Plane)
@@ -174,6 +180,62 @@ STATE_GROUP = {
     "In Progress": "in_progress",
     "Todo": "todo",
 }
+_STATE_CANONICAL = {k.casefold(): k for k in STATE_GROUP}
+
+# Snapshot F03 phai co 30–60 Work Items (pham vi WI-08).
+MIN_WORK_ITEMS = 30
+MAX_WORK_ITEMS = 60
+
+
+def normalize_state(value) -> str:
+    """'  done ' / 'IN PROGRESS' -> nhan chuan ('Done' / 'In Progress').
+    Trang thai la -> ValueError (khong im lang de state_group=None, vi
+    khi do viec Cancelled se khong bi loai va workload dem sai)."""
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    canonical = _STATE_CANONICAL.get(text.casefold())
+    if canonical is None:
+        raise ValueError(f"trang thai khong hop le: {value!r}")
+    return canonical
+
+
+def validate_dataset(members, items) -> list[str]:
+    """Kiem tra toan ven du lieu truoc khi ghi bat ky file nao.
+    Tra ve danh sach loi (rong = hop le). LUU Y: chuan hoa tai cho
+    item['state_id'] ve nhan chuan (normalize_state)."""
+    errors = []
+    member_ids = [m["member_id"] for m in members]
+    dup_m = sorted({x for x in member_ids if member_ids.count(x) > 1})
+    if dup_m:
+        errors.append(f"member_id trung: {dup_m}")
+    if any(not (x or "").strip() for x in member_ids):
+        errors.append("co member_id rong")
+    known = set(member_ids)
+    fixtures = {m["member_id"] for m in members if m.get("is_a03_fixture")}
+    wids = [it["work_item_id"] for it in items]
+    dup_w = sorted({x for x in wids if wids.count(x) > 1})
+    if dup_w:
+        errors.append(f"work_item_id trung: {dup_w}")
+    if not MIN_WORK_ITEMS <= len(items) <= MAX_WORK_ITEMS:
+        errors.append(f"so Work Item {len(items)} ngoai khoang "
+                      f"{MIN_WORK_ITEMS}-{MAX_WORK_ITEMS}")
+    for it in items:
+        wid = it["work_item_id"]
+        if not (wid or "").strip():
+            errors.append("co work_item_id rong")
+        if not (it.get("title") or "").strip():
+            errors.append(f"{wid}: title rong")
+        try:
+            it["state_id"] = normalize_state(it.get("state_id"))
+        except ValueError as exc:
+            errors.append(f"{wid}: {exc}")
+        for a in it.get("assignee_ids") or []:
+            if a not in known:
+                errors.append(f"{wid}: assignee {a!r} khong co trong Members")
+            elif a in fixtures:
+                errors.append(f"{wid}: assignee {a!r} la fixture A03")
+        # D17: gioi han 1 assignee chi ap dung cho thao tac GIAO MOI;
+        # READ phai giu nguyen lich su nhieu assignee -> khong chan o day.
+    return errors
 
 # SkillLevel (File 01 §3, D21): suy tu so nam kinh nghiem trong cot
 # "Kinh nghiem (bang chung)". Khong tu nhan EXPERT khi khong co bang
@@ -293,8 +355,10 @@ def split_skills(text: str):
 
 
 def sha256_text(text: str) -> str:
-    """D11: SHA-256 cua van ban nguon (title + description)."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    """D11: SHA-256 cua van ban nguon (title + description) da chuan hoa
+    (NFC + LF) — uy quyen cho shared.hashing.compute_source_hash de khop
+    hash voi cac nhanh khac (docs/02: chi tinh bang shared/hashing.py)."""
+    return compute_source_hash(text)
 
 
 def excerpt_of(title: str, description, limit: int = 200) -> str:
@@ -570,8 +634,8 @@ def build_skill_profiles(members, items, seeded_at: datetime):
                             "kind": "PLANE_WORK_ITEM",
                             "source_id": it["work_item_id"],
                             "project_id": PROJECT_ID,
-                            "source_hash": sha256_text(
-                                f"{it['title']}\n{it['description'] or ''}"),
+                            "source_hash": work_item_source_hash(
+                                it["title"], it["description"]),
                             "span_start": None,
                             "span_end": None,
                             "excerpt": it["title"],
@@ -663,7 +727,6 @@ def build_work_items(items, seeded_at: datetime):
     details = []
     meta = {}
     for it in items:
-        source_text = f"{it['title']}\n{it['description'] or ''}"
         updated_at = it["created_at"] or seeded_at
         details.append(WorkItemDetail.model_validate(
             {
@@ -687,7 +750,8 @@ def build_work_items(items, seeded_at: datetime):
             "work_type": it["work_type"],
             "state_group": STATE_GROUP.get(it["state_id"]),
             "note": it["note"],
-            "source_hash": sha256_text(source_text),
+            "source_hash": work_item_source_hash(it["title"],
+                                                 it["description"]),
             "excerpt": excerpt_of(it["title"], it["description"]),
             "snapshot_at": utc_z(seeded_at),
             "completed_at": (utc_z(it["completed_at"])
@@ -1002,6 +1066,13 @@ def main(argv=None) -> int:
     seeded_at = datetime.now(timezone.utc)
     source_sha256 = hashlib.sha256(excel_path.read_bytes()).hexdigest()
     members_raw, items, special_cases = read_excel(excel_path)
+    errors = validate_dataset(members_raw, items)
+    if errors:
+        print("[seed_f03] LOI du lieu nguon — khong ghi SQLite/snapshot:",
+              file=sys.stderr)
+        for e in errors:
+            print(f"  - {e}", file=sys.stderr)
+        return 3
     members = build_members(members_raw, seeded_at)
     member_meta = {
         m["member_id"]: {"email": m["email"],

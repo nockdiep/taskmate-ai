@@ -121,10 +121,9 @@ _PRIORITY = [(r'khong uu tien', Priority.NONE), (r'uu tien thap|khong gap|priori
              (r'uu tien trung binh|binh thuong|priority medium', Priority.MEDIUM)]
 # Chỉ nhận ngày đứng NGAY sau từ chỉ hạn chót ("hạn", "hạn chót", "deadline", "trước", "trước ngày", "đến hạn"…).
 # Chuỗi dạng ngày ở chỗ khác (vd. tỷ lệ "16/9" trong tiêu đề) không phải deadline (§4.3: không suy diễn deadline).
-_DATE = re.compile(r'(?<![a-z])(?:han(?:\s+chot)?|deadline|truoc)(?:\s*:)?(?:\s+(?:la|den|vao|ngay))*\s*:?\s*'
-                   r'(?<![\d/])(\d{1,2})[/-](\d{1,2})(?:[/-](\d{4}|\d{2}))?(?![\d/])')
-_REL = re.compile(r'(?:han|deadline|truoc)\s+(?:chot\s+)?(?:ngay\s+)?'
-                  r'(hom nay|ngay mai|ngay kia|thu hai|thu ba|thu tu|thu nam|thu sau|thu bay|chu nhat)')
+_DEADLINE = r'\b(?:han(?:\s+chot)?|deadline|truoc)\b\s*:?\s*(?:(?:la|den|vao|ngay)\b\s*:?\s*)*'
+_DATE = re.compile(_DEADLINE + r'(\d{1,2})[/-](\d{1,2})(?:[/-](\d{4}|\d{2}))?(?![\w/-])')
+_REL = re.compile(_DEADLINE + r'(hom nay|ngay mai|ngay kia|thu hai|thu ba|thu tu|thu nam|thu sau|thu bay|chu nhat)\b')
 _WEEKDAY = {'thu hai': 0, 'thu ba': 1, 'thu tu': 2, 'thu nam': 3, 'thu sau': 4, 'thu bay': 5, 'chu nhat': 6}
 _CYCLE = re.compile(r'(?:vao|trong|thuoc|gan)\s+(?:cycle|sprint)\s*(?P<x>[a-z0-9 ]{1,20}?)'
                     r'(?=$|[,;.]|\s+(?:giao|uu tien|han|deadline))')
@@ -169,7 +168,9 @@ def parse_request(text: str, *, today: date) -> dict[str, Any]:
         if re.search(rf'(?<![a-z]){pattern}(?![a-z])', t):
             out['priority'] = prio
             break
-    d = _DATE.search(t)
+    # A quoted title is literal text, even when it contains a deadline phrase.
+    deadline_text = fold(raw[:q.start()] + ' ; ' + raw[q.end():]) if q else t
+    d = _DATE.search(deadline_text)
     if d:
         day, month = int(d.group(1)), int(d.group(2))
         year = int(d.group(3)) if d.group(3) else today.year
@@ -179,7 +180,7 @@ def parse_request(text: str, *, today: date) -> dict[str, Any]:
         except ValueError:
             out['due_error'] = '/'.join(g for g in d.groups() if g)
     else:
-        r = _REL.search(t)
+        r = _REL.search(deadline_text)
         if r:
             w = r.group(1)
             if w in _WEEKDAY:

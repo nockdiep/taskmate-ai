@@ -50,8 +50,9 @@ ATTEMPT_TO_ACTION_STATUS = {
 }
 
 
-def _fingerprint(item) -> str:
-    return sha256_hex(canonical_json({'title': item.title, 'assignee_ids': sorted(item.assignee_ids),
+def _fingerprint(item, criteria) -> str:
+    return sha256_hex(canonical_json({'title': item.title, 'acceptance_criteria': criteria,
+                                      'assignee_ids': sorted(item.assignee_ids),
                                       'cycle_id': item.cycle_id, 'priority': item.priority.value if item.priority else None,
                                       'due_date': item.due_date.isoformat() if item.due_date else None}))
 
@@ -121,18 +122,18 @@ class MockExecutor:
                 steps.append(ExecutionStep(step='ATTACH_CYCLE', status='FAILED', error_code=e.code))
                 status, err = ExecutionAttemptStatus.PARTIAL_SUCCESS, e.code
 
-        item = self._r.get_work_item(pid, wid)
+        item, criteria = self._r.read_back(pid, wid)
         # Read-back so MỌI trường của payload đã duyệt (kể cả mô tả và tiêu chí chấp nhận): lệch bất kỳ trường
         # nào → không xác nhận, không báo SUCCESS.
         confirmed = item is not None and item.title == p.title and item.description == p.description and \
-            self._r.get_acceptance_criteria(pid, wid) == list(p.acceptance_criteria or []) and \
+            criteria == list(p.acceptance_criteria or []) and \
             item.priority == p.priority and item.due_date == p.due_date and \
             sorted(item.label_ids) == sorted(p.label_ids or []) and \
             sorted(item.assignee_ids) == sorted(p.assignee_ids or []) and \
             (item.cycle_id == p.cycle_id or status == ExecutionAttemptStatus.PARTIAL_SUCCESS)
         steps.append(ExecutionStep(step='READBACK', status='SUCCESS' if confirmed else 'FAILED'))
         readback = ReadbackResult(confirmed=confirmed, plane_work_item_id=wid, checked_at=now,
-                                  observed_fingerprint=_fingerprint(item) if item else None,
+                                  observed_fingerprint=_fingerprint(item, criteria) if item else None,
                                   reconciliation_status='SUCCESS' if confirmed else 'NEEDS_MANUAL_CHECK')
         if not confirmed and status == ExecutionAttemptStatus.SUCCESS:
             status, err = ExecutionAttemptStatus.UNKNOWN_RESULT, ErrorCode.UNKNOWN_WRITE_RESULT

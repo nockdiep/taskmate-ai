@@ -418,3 +418,14 @@ def test_edit_form_creates_new_revision(backend):
     assert not at.exception
     a = backend.get_review_view(token).find('act-demo-0001').action
     assert a.revision == 2 and a.payload.priority.value == 'medium' and a.status == ActionStatus.PENDING_REVIEW
+
+
+def test_batch_submit_widget_changes_with_displayed_payload(backend):
+    token = backend.login_sandbox(OWNER, P)
+    at = _view('review', token)
+    original_button = _batch_button(at).id
+    _edit_in_other_session(backend, token, 'act-demo-0003', description='Nội dung mới')
+    at.run()
+    assert not at.exception
+    assert _batch_button(at).id != original_button
+    assert not _batch_confirm(at).value

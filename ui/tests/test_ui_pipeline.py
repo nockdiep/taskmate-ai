@@ -556,3 +556,33 @@ def test_codex_example_end_to_end_due_date(backend):
     t = backend.login_sandbox(MEMBER, P)
     _, a = chat_create(backend, t, 'Tạo task hỗ trợ tỷ lệ khung hình 16/9, hạn 28/11')
     assert a is not None and (a.payload.due_date.month, a.payload.due_date.day) == (11, 28)
+
+
+@pytest.mark.parametrize('phrase', ['deadline 16/9', 'hạn ngày mai'])
+def test_deadline_phrase_in_quoted_title_is_literal(phrase):
+    text = f'Tạo task "Minh họa {phrase}"'
+    assert _parse(text)['due_date'] is None
+    assert _parse(text + ', hạn: ngày mai')['due_date'] == TODAY + timedelta(days=1)
+
+
+@pytest.mark.parametrize('title', ['phan ngày mai', 'deadline16/9', '9han 16/9'])
+def test_deadline_marker_must_be_a_word(title):
+    assert _parse('Tạo task ' + title)['due_date'] is None
+
+
+@pytest.mark.parametrize('clear', [None, []])
+def test_mock_update_preserves_replaces_and_clears_criteria(backend, clear):
+    from shared.models import CreateWorkItemPayload, UpdateWorkItemPayload
+
+    plane = store(backend)
+    writer, reader = plane.writer(), plane.reader()
+    wid = writer.create_work_item(P, CreateWorkItemPayload(title='Task', acceptance_criteria=['original']),
+                                  client_ref='new-item')
+    writer.update_work_item(P, UpdateWorkItemPayload(work_item_id=wid, description='edited'))
+    updated, criteria = reader.read_back(P, wid)
+    assert updated.description == 'edited' and criteria == ['original']
+    writer.update_work_item(P, UpdateWorkItemPayload(work_item_id=wid, acceptance_criteria=['replacement']))
+    assert reader.read_back(P, wid)[1] == ['replacement']
+    writer.update_work_item(P, UpdateWorkItemPayload(work_item_id=wid, acceptance_criteria=clear))
+    updated, criteria = reader.read_back(P, wid)
+    assert updated.description == 'edited' and criteria == []

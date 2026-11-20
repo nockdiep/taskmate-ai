@@ -16,6 +16,7 @@ from shared.models import (
     MemberSummary,
     PaginatedResult,
     PlaneRef,
+    UpdateWorkItemPayload,
     WorkItemSummary,
 )
 
@@ -132,6 +133,12 @@ class MockPlaneReader:
                 return None
             return list(self._s.acceptance_criteria.get(work_item_id, []))
 
+    def read_back(self, project_id: str, work_item_id: str) -> tuple[WorkItemSummary | None, list[str] | None]:
+        """Read the item and its criteria from the same version of the mock store."""
+        with self._s._lock:
+            return (self.get_work_item(project_id, work_item_id),
+                    self.get_acceptance_criteria(project_id, work_item_id))
+
     def is_done(self, project_id: str, item: WorkItemSummary) -> bool:
         self._scope(project_id)
         return item.state_id in self._s.done_state_ids
@@ -170,6 +177,19 @@ class MockPlaneWriter:
             if self._maybe_fail('CREATE_TIMEOUT'):
                 raise WriteTimeout()          # đã ghi nhưng client không nhận được phản hồi
             return wid
+
+    def update_work_item(self, project_id: str, payload: UpdateWorkItemPayload) -> None:
+        self._scope(project_id)
+        wid = payload.work_item_id
+        with self._s._lock:
+            item = self._s.work_items.get(wid)
+            if item is None:
+                raise PlaneToolError(ErrorCode.NOT_FOUND, 'work item không tồn tại')
+            patch = payload.model_dump(exclude={'operation', 'work_item_id'})
+            if 'acceptance_criteria' in patch:
+                self._s.acceptance_criteria[wid] = list(patch.pop('acceptance_criteria') or [])
+            self._s.work_items[wid] = item.model_copy(update={**patch, 'updated_at': _now()})
+            self._s.write_calls.append(('UPDATE', wid))
 
     def attach_cycle(self, project_id: str, work_item_id: str, cycle_id: str) -> None:
         self._scope(project_id)

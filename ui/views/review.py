@@ -101,26 +101,24 @@ def _render_batch_bar(group: ReviewGroup) -> None:
         seen_key = f'tm_batch_seen_{rr_id}'
         seen = st.session_state.get(seen_key)
         st.session_state[seen_key] = current
-        digest = sha256_hex(canonical_json(current))[:16]
-        with st.form(key=f'tm_batch_form_{rr_id}', border=False):
+        digest = sha256_hex(canonical_json(current))
+        with st.form(key=f'tm_batch_form_{rr_id}_{digest}', border=False):
             st.caption('Sẽ gửi MỘT submission gồm các quyết định APPROVE riêng cho: '
                        + ', '.join(common.md_code(i) for i in ids)
                        + '. Mỗi action có Approval và payload_hash riêng; action còn lại vẫn chờ.')
             # Khóa gắn với nội dung: nội dung lô đổi → ô xác nhận trở về chưa tick, phải xác nhận lại.
             confirm = st.checkbox('Tôi đã xem nội dung từng action', key=f'tm_batch_confirm_{rr_id}_{digest}')
             go = st.form_submit_button(f'✅ Duyệt tất cả ({len(ids)})', type='primary')
-        if go:
-            if seen != current:
-                st.error('Nội dung lô đã thay đổi kể từ khi bạn xem (action được sửa sang revision mới, đã có '
-                         'quyết định hoặc quyền duyệt thay đổi). KHÔNG gửi quyết định nào — hãy xem lại nội dung '
-                         'hiện tại và xác nhận lại.')
-                return
+        if seen is not None and seen != current:
+            st.error('Nội dung lô đã thay đổi kể từ khi bạn xem. Hãy xem lại các action và xác nhận lại.')
+            return
+        if go and seen == current:
             if not confirm:
                 st.error('Hãy tick xác nhận đã xem từng action trước khi duyệt cả lô.')
                 return
             items = [ReviewDecisionItem(action_id=aid, decision=ReviewDecision.APPROVE, revision=rev,
                                         reviewed_payload_hash=h) for aid, rev, h in seen]
-            key = f'batch_{rr_id}_' + '_'.join(f'{aid}r{rev}' for aid, rev, _ in seen)
+            key = f'batch_{rr_id}_{digest}'
             _submit(rr_id, items, key)
 
 

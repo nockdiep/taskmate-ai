@@ -47,7 +47,7 @@ from executor.store import (
     StoreError,
     TraceContext,
 )
-from executor.write_adapter import WritePayload, WriteResult, derive_status, readback_mismatches
+from executor.write_adapter import EXTERNAL_SOURCE, WritePayload, WriteResult, derive_status, readback_mismatches
 from shared.contracts import ToolResult
 from shared.errors import RULE_ERROR_CODE, PolicyRuleId, default_retryable
 from shared.hashing import canonical_json, sha256_hex
@@ -145,11 +145,11 @@ def _open_reader(source: ReadAdapterSource) -> Iterator[PlaneReadAdapter]:
 # ============================================================================ fingerprint
 
 def compute_work_item_fingerprint(item: WorkItemSummary) -> str:
-    """SHA-256(JCS) trạng thái nghiệp vụ của work item (mọi trường DTO trừ provenance; id list đã sắp xếp).
+    """SHA-256(JCS) trạng thái nghiệp vụ của work item (trừ provenance và định danh đối soát CREATE; id list đã sắp xếp).
 
     Gồm updated_at: mọi thay đổi trên Plane (kể cả trường payload không đụng tới) đều làm fingerprint đổi.
     F07 PHẢI tính before_state_fingerprint bằng CÙNG hàm (hoặc truyền `fingerprint_fn` tương ứng vào F08)."""
-    doc = item.model_dump(mode='json', exclude={'provenance'})
+    doc = item.model_dump(mode='json', exclude={'provenance', 'external_source', 'external_id'})
     doc['assignee_ids'] = sorted(doc.get('assignee_ids') or [])
     doc['label_ids'] = sorted(doc.get('label_ids') or [])
     return sha256_hex(canonical_json(doc))
@@ -359,13 +359,10 @@ def reconcile_unknown(action: ProposedAction, *, read_adapter: ReadAdapterSource
                 return result('NEEDS_MANUAL_CHECK', None)
             floor = started_at - clock_skew
             want = payload.title.strip()
-            cands = [i for i in res.data.items if i.title.strip() == want and i.created_at >= floor]
-            if not cands:
-                # PR-1: KHÔNG thấy item theo title KHÔNG chứng minh CREATE chưa xảy ra (item có thể đã tạo rồi bị đổi
-                # title). Read port chưa tra được theo external_id (DTO dùng chung không có trường này) → không có
-                # bằng chứng "chưa ghi" → NEEDS_MANUAL_CHECK, không bao giờ RETRY_ALLOWED cho CREATE ở đây.
-                return result('NEEDS_MANUAL_CHECK', None)
-            if len(cands) > 1:
+            external_id = f'{action.action_id}:{action.revision}'
+            cands = [i for i in res.data.items if i.external_source == EXTERNAL_SOURCE
+                     and i.external_id == external_id and i.title.strip() == want and i.created_at >= floor]
+            if len(cands) != 1:
                 return result('NEEDS_MANUAL_CHECK', None)
             item = cands[0]
             fp = fingerprint_fn(item)
@@ -378,6 +375,12 @@ def reconcile_unknown(action: ProposedAction, *, read_adapter: ReadAdapterSource
 
     if read.status != 'SUCCESS' or read.data is None or read.data.work_item_id != wid:
         return result('NEEDS_MANUAL_CHECK', None, wid)
+    # Earlier reconciliations could persist a title match as the item ID.
+    if (isinstance(payload, CreateWorkItemPayload)
+            and not any(s.step == 'CREATE' and s.status == 'SUCCESS' for s in write_steps)
+            and (read.data.external_source != EXTERNAL_SOURCE
+                 or read.data.external_id != f'{action.action_id}:{action.revision}')):
+        return result('NEEDS_MANUAL_CHECK', None)
     fp = fingerprint_fn(read.data)
     if not readback_mismatches(read.data, payload):
         return result('SUCCESS', True, wid, fp)
@@ -662,9 +665,13 @@ def reconcile_attempt(store: ExecutorStore, attempt_id: str, *, read_adapter: Re
                       ctx: TraceContext | None = None,
                       fingerprint_fn: FingerprintFn = compute_work_item_fingerprint,
                       timeout_s: float = DEFAULT_READ_TIMEOUT_S, clock: Clock | None = None,
-                      clock_skew: timedelta = DEFAULT_CLOCK_SKEW) -> Execution:
+                      clock_skew: timedelta = DEFAULT_CLOCK_SKEW,
+                      worker_confirmed_stopped: bool = False) -> Execution:
     """UNKNOWN_RESULT → RECONCILING → reconcile_unknown (CHỈ đọc) → record_reconciliation. Gọi lại được (sau crash,
     hoặc kiểm lại NEEDS_MANUAL_CHECK); mỗi lần là một sự kiện RECONCILED mới. Không bao giờ ghi Plane.
+
+    Set worker_confirmed_stopped only after an operator has confirmed that the claiming worker has exited.
+    This closes its unfinished claim as UNKNOWN_RESULT and resumes read-only reconciliation.
 
     Exception safety:
     - Chuyển RECONCILING + trace RECONCILING là MỘT transaction (`_begin_reconciliation`): lỗi → rollback, ném lỗi.
@@ -678,8 +685,13 @@ def reconcile_attempt(store: ExecutorStore, attempt_id: str, *, read_adapter: Re
       được — không cần worker riêng."""
     clock = clock or _utcnow
     ctx = ctx or new_trace_context()
-    if store.get_execution(attempt_id) is None:
+    existing = store.get_execution(attempt_id)
+    if existing is None:
         raise StoreError(ErrorCode.NOT_FOUND, 'không tìm thấy attempt')
+    if worker_confirmed_stopped and existing.status == ExecutionAttemptStatus.EXECUTING:
+        store.finish_execution(attempt_id, status=ExecutionAttemptStatus.UNKNOWN_RESULT,
+                               steps=existing.steps, ctx=ctx, error_code=ErrorCode.UNKNOWN_WRITE_RESULT,
+                               safe_message='worker stopped before recording the write result')
     # BẤT BIẾN R9 (ranh giới được hỗ trợ): token `rnd` được cấp NGAY trong transaction mở vòng, TRƯỚC lần đọc Plane
     # duy nhất bên dưới; `rb` chỉ đến từ lần đọc đó; commit/hoàn trạng thái chỉ dùng đúng `rnd`. Hàm không nhận token
     # hay read-back từ caller, và không bao giờ lấy token mới sau khi đọc → không ghép được read-back cũ với token mới.

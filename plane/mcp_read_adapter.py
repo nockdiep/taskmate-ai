@@ -266,6 +266,8 @@ def _work_item_fields(raw: dict[str, Any], *, project_id: str) -> dict[str, Any]
     cycle = raw.get('cycle_id', raw.get('cycle'))
     return {
         'work_item_id': raw['id'],
+        'external_source': raw.get('external_source'),
+        'external_id': raw.get('external_id'),
         'project_id': project_id,
         'title': raw['name'],
         'description': _description(raw),
@@ -675,6 +677,7 @@ class PlaneMCPReadAdapter:
             try:
                 session = ready.result(timeout=startup_timeout_s)
             except concurrent.futures.TimeoutError:
+                holder.cancel()  # unwind session_factory even if __aenter__ is still waiting
                 raise PlaneReadError(ErrorCode.TIMEOUT, 'khởi động MCP quá hạn') from None
             adapter = cls(session, allowed_project_ids=allowed_project_ids, _loop=loop, **adapter_kwargs)
             adapter._idle_callbacks.append(release_session)  # H-06: đóng session CHỈ khi không còn lời gọi nào

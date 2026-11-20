@@ -10,6 +10,8 @@ pip install -r requirements.txt
 pytest            # 48 test; pyproject.toml đã cấu hình pythonpath
 ```
 
+Để kết nối Plane MCP qua stdio, cài thêm SDK bằng `pip install -r plane/requirements-live.txt` và chuẩn bị Node.js cùng npx.
+
 ## Nội dung
 - `shared/models.py`: Pydantic models nền từ bộ v1.4 trước đó.
 - `shared/contracts.py`: bổ sung tối thiểu `WorkCandidate`, `ToolResult[T]` để bàn giao D0 (đề xuất cần review).

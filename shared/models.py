@@ -621,6 +621,8 @@ class MemberSummary(UtcModel):
     fetched_at: UtcDatetime
 
 class WorkItemSummary(UtcModel):
+    external_source: str | None = None
+    external_id: str | None = None
     work_item_id: PlaneWorkItemID
     project_id: PlaneProjectID
     title: NonEmptyStr

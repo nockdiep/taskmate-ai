@@ -361,3 +361,12 @@ def test_plane_package_never_imports_executor_or_uses_write_token():
                 assert not (node.module or '').startswith('executor'), py.name
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
                 assert 'PLANE_WRITE_TOKEN' not in node.value, py.name
+
+
+@pytest.mark.parametrize('method,arguments', [
+    ('search_work_items', {}),
+    ('get_work_item', {'work_item_id': 'DEV-6'}),
+])
+def test_mock_does_not_relabel_sandbox_issues_as_development(method, arguments):
+    result = call(PlaneMockAdapter('success'), method, project_id=DEV, **arguments)
+    assert result.error_code == ErrorCode.NOT_FOUND and result.data is None

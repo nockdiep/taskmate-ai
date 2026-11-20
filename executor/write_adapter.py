@@ -422,11 +422,14 @@ class _WriteFlow:
                                 code, 'không đọc được mô tả hiện tại để ghép description/acceptance_criteria '
                                       '(chưa ghi gì)')
                     body = build_update_body(payload, current_html)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise WritePreconditionError(ErrorCode.TIMEOUT, 'hết thời gian trước PATCH (request chưa gửi)')
             except WritePreconditionError as exc:
                 steps.append(_failed(name, exc.code))
                 msgs.append(exc.safe_message)
             else:
-                step, msg = self._send_patch(name, project_id, work_item_id, payload, body, self._remaining(deadline))
+                step, msg = self._send_patch(name, project_id, work_item_id, payload, body, remaining)
                 steps.append(step)
                 msgs.append(msg)
 
@@ -670,7 +673,13 @@ class MockPlaneWriteAdapter(_WriteFlow):
         self.provenance = f'mock-write:{mode}:{self.snapshot.get("dataset_version", "?")}'
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         counter = itertools.count(1)
-        self._new_id = id_factory or (lambda: str(uuid.uuid5(_MOCK_NS, f'mock-write-{next(counter)}')))
+        used_ids = set(self.snapshot.get('issue_details', {}))
+        for listing in self.snapshot.get('project_issues', {}).values():
+            rows = listing if isinstance(listing, list) else listing['results']
+            used_ids.update(row['id'] for row in rows)
+        candidates = (str(uuid.uuid5(_MOCK_NS, f'mock-write-{n}')) for n in counter)
+        available = (wid for wid in candidates if wid not in used_ids)
+        self._new_id = id_factory or available.__next__
         self._lock = threading.RLock()
         self._requests: list[dict[str, Any]] = []
         self.reads: list[dict[str, Any]] = []  # GET an toàn (không tính vào requests ghi)

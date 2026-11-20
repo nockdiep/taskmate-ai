@@ -1880,3 +1880,92 @@ def test_pr3_approval_expiry_is_checked_after_acquiring_sqlite_lock(tmp_path):
     assert store.list_executions(action.action_id) == []
     assert 'APPROVAL_CONSUMED' not in audit_types(store, action.action_id)
     store.close()
+
+
+def test_create_after_reopening_mock_snapshot_preserves_both_items():
+    first = MockPlaneWriteAdapter()
+    before = first.execute(project_id=P, payload=CreateWorkItemPayload(title='first'), timeout_s=5)
+    reopened = MockPlaneWriteAdapter(snapshot=first.snapshot)
+    after = reopened.execute(project_id=P, payload=CreateWorkItemPayload(title='second'), timeout_s=5)
+    assert before.plane_work_item_id != after.plane_work_item_id
+    with reopened.read_adapter() as reader:
+        for item, title in [(before, 'first'), (after, 'second')]:
+            result = reader.get_work_item(project_id=P, work_item_id=item.plane_work_item_id, timeout_s=5)
+            assert result.data.title == title
+
+
+@pytest.mark.parametrize('source,ref', [('taskmate', 'other:1'), ('other', 'act:1'), (None, None)])
+@pytest.mark.parametrize('saved_candidate', [False, True])
+def test_unknown_create_refuses_unrelated_or_unidentified_match(source, ref, saved_candidate):
+    writer = MockPlaneWriteAdapter()
+    action = make_action(CreateWorkItemPayload(title='identical content'), action_id='act')
+    created = writer.execute(project_id=P, payload=action.payload, timeout_s=5, external_ref=ref)
+    writer.snapshot['issue_details'][created.plane_work_item_id]['external_source'] = source
+    rb = reconcile_unknown(action, read_adapter=writer.read_adapter, started_at=NOW,
+                           plane_work_item_id=created.plane_work_item_id if saved_candidate else None)
+    assert rb.reconciliation_status == 'NEEDS_MANUAL_CHECK'
+    assert rb.plane_work_item_id is None and rb.confirmed is None
+
+
+def test_recover_claim_after_worker_exit_reconciles_without_resending(tmp_path):
+    path = tmp_path / 'worker.db'
+    store = ExecutorStore(path)
+    writer = MockPlaneWriteAdapter()
+    action = make_action(CreateWorkItemPayload(title='applied before crash'))
+    approval = approve(action)
+    f06_persist(store, action, approval)
+    claim = store.claim_execution(action_id=action.action_id, revision=1, approval_id=approval.approval_id,
+                                  ctx=TraceContext(trace_id='t', run_id='r'))
+    written = writer.execute(project_id=P, payload=action.payload, external_ref=f'{action.action_id}:1', timeout_s=5)
+    store.close()
+
+    restarted = ExecutorStore(path)
+    try:
+        with pytest.raises(StoreError):
+            reconcile_attempt(restarted, claim.attempt_id, read_adapter=writer.read_adapter)
+        assert restarted.get_execution(claim.attempt_id).status == ExecutionAttemptStatus.EXECUTING
+        ex = reconcile_attempt(restarted, claim.attempt_id, worker_confirmed_stopped=True,
+                               read_adapter=writer.read_adapter)
+        assert ex.status == ExecutionAttemptStatus.UNKNOWN_RESULT
+        assert ex.readback.reconciliation_status == 'SUCCESS'
+        assert ex.plane_work_item_id == written.plane_work_item_id
+        assert run(restarted, writer, action, approval).kind == 'DUPLICATE'
+        assert len(writer.requests) == 1
+    finally:
+        restarted.close()
+
+
+def test_update_skips_patch_when_description_get_exhausts_deadline(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    now = 0.0
+    methods = []
+
+    class Transport:
+        def send(self, method, url, **kwargs):
+            nonlocal now
+            methods.append(method)
+            now += kwargs['timeout_s']
+            return 200, json.dumps({'id': ITEM, 'description_html': '<p>old</p>'}).encode()
+
+    monkeypatch.setattr('executor.write_adapter.time', SimpleNamespace(monotonic=lambda: now))
+    writer = PlaneWriteAdapter(token='test', workspace_slug='ws', base_url='https://plane.invalid',
+                               transport=Transport())
+    result = writer.execute(project_id=P, payload=UpdateWorkItemPayload(work_item_id=ITEM, description='new'),
+                            timeout_s=1)
+    assert methods == ['GET']
+    assert result.status == ExecutionAttemptStatus.FAILED
+    assert result.steps[0].error_code == ErrorCode.TIMEOUT
+
+
+def test_external_identity_preserves_preexisting_approval_fingerprints():
+    from shared.hashing import canonical_json, sha256_hex
+
+    with MockPlaneWriteAdapter().read_adapter() as reader:
+        item = reader.get_work_item(project_id=P, work_item_id=ITEM, timeout_s=5).data
+    previous = item.model_dump(mode='json', exclude={'external_source', 'external_id', 'provenance'})
+    for field in ('assignee_ids', 'label_ids'):
+        previous[field] = sorted(previous[field])
+    identified = item.model_copy(update={'external_source': 'taskmate', 'external_id': 'act:1'})
+    assert compute_work_item_fingerprint(identified) == sha256_hex(canonical_json(previous))

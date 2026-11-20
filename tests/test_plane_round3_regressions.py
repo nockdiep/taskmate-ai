@@ -300,3 +300,25 @@ def test_l02_timeout_above_ceiling_is_validation_failed(bad):
 def test_l02_timeout_at_ceiling_accepted():
     with make(Raw({'list_states': STATES})) as a:
         assert a.list_states(project_id=SBX, page_cursor=None, timeout_s=60).status == 'SUCCESS'
+
+
+def test_connect_timeout_cancels_pending_session_startup():
+    threads = []
+    cleaned = threading.Event()
+
+    @asynccontextmanager
+    async def stalled_session():
+        threads.append(threading.current_thread())
+        try:
+            await asyncio.Event().wait()
+            yield
+        finally:
+            cleaned.set()
+
+    with pytest.raises(mra.PlaneReadError) as error:
+        with mra.PlaneMCPReadAdapter.connect(allowed_project_ids={SBX}, session_factory=stalled_session,
+                                             startup_timeout_s=0.1):
+            pytest.fail('stalled session unexpectedly initialized')
+    assert error.value.code == ErrorCode.TIMEOUT
+    assert cleaned.is_set()
+    assert len(threads) == 1 and not threads[0].is_alive()

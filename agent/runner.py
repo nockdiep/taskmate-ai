@@ -222,11 +222,12 @@ class AgentRunner:
     def _flush(self, state: AgentGraphState, emitted: int) -> int:
         if self.sink is None:
             return len(state.trace_outbox)
-        for ev in state.trace_outbox[emitted:]:
+        for index, ev in enumerate(state.trace_outbox[emitted:], start=emitted):
             try:
                 self.sink.emit(ev)
             except Exception:  # noqa: BLE001 — trace không thay thế audit (§10.1), không đổi kết quả Agent
                 log.warning('TraceSink.emit lỗi cho event %s (%s)', ev.event_id, ev.event_type.value, exc_info=True)
+                return index
         return len(state.trace_outbox)
 
     def _recursion_stop(self, state: AgentGraphState) -> AgentGraphState:

@@ -792,3 +792,12 @@ def test_H4_adapter_reports_actual_model_for_mismatch_check(monkeypatch):
     monkeypatch.setenv('LLM_API_KEY', 'sk-test-not-real')
     llm = AnthropicLLM.from_settings()
     assert llm.model_version == 'claude-sonnet-5-5' and llm._client.api_key == 'sk-test-not-real'
+
+
+@pytest.mark.parametrize('page_size,reason', [(100, 'CYCLE_AMBIGUOUS'), (1, 'CYCLE_UNRESOLVED')])
+def test_partial_or_ambiguous_cycle_name_requires_clarification(page_size, reason):
+    plane = FakePlaneRead(FakeClock(), page_size=page_size)
+    state = _ready_state(plane, cycle_text='Sprint')
+    args = {'project_id': 'proj-web'}
+    state = _observe(state, plane.list_cycles(**args, page_cursor=None, timeout_s=1), 'list_cycles', args)
+    assert check_decision(_proposal(cycle_id='cyc-12'), state).startswith(reason)

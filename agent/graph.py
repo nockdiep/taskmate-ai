@@ -62,6 +62,7 @@ from agent.routing import (
     current_draft_fp,
     effective_project_id,
     f02_assignment,
+    f02_duplicate_check_complete,
     fresh_recommendation,
     latest_f03_call,
     read_complete_for,
@@ -406,9 +407,10 @@ class _Nodes:
         timer = NodeTimer(self.d.clock)
         pending = state.pending_observation
         assert pending is not None
-        observed = dict(state.observed_records)
+        # Re-key legacy checkpoint entries from their stored project before merging a new page.
+        observed = {record_key(r.kind, r.source_id, r.project_id): r for r in state.observed_records.values()}
         for r in pending.records:
-            observed[record_key(r.kind, r.source_id)] = r
+            observed[record_key(r.kind, r.source_id, r.project_id)] = r
         upd: dict[str, Any] = {
             'observations': [*state.observations, pending.observation],
             'observed_records': observed,
@@ -677,7 +679,6 @@ class _Nodes:
         spec = d.proposal
         ex: F02Extraction = state.f02_extraction  # guard đã bảo đảm
         excluded = set(spec.f02_exclude_extract_ids)
-        read_complete = read_complete_for(state, 'search_work_items', project_id, require_visible=True, current_draft=True)
         snapshot_at = latest_observation_time(state)
         limitations: list[str] = []
         actions: list[ProposedAction] = []
@@ -685,6 +686,7 @@ class _Nodes:
             if item.extract_id in excluded:
                 limitations.append(f'{item.extract_id}: đã có Work Item trùng → không đề xuất tạo mới')
                 continue
+            read_complete = f02_duplicate_check_complete(state, project_id, item.title)
             assignee, resolution = f02_assignment(state, project_id, item.assignee_text)
             if resolution in (AssignmentResolution.EXPLICIT_AMBIGUOUS, AssignmentResolution.EXPLICIT_NOT_FOUND):
                 limitations.append(f'{item.extract_id}: người được nêu chưa xác định duy nhất/không thuộc project → '

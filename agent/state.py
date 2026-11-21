@@ -7,6 +7,7 @@ Quy tắc với LangGraph (đã kiểm chứng bằng spike khi bắt đầu WI-
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
@@ -192,7 +193,9 @@ class AgentGraphState(AgentState):
     trace_outbox: list[EventEnvelope] = Field(default_factory=list)
 
 
-def record_key(kind: str, source_id: str) -> str:
+def record_key(kind: str, source_id: str, project_id: str | None = None) -> str:
+    if kind == 'MEMBER':
+        return f'{kind}:' + json.dumps([project_id, source_id], ensure_ascii=False)
     return f'{kind}:{source_id}'
 
 

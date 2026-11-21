@@ -527,11 +527,13 @@ def test_f02_duplicate_exclusion_must_be_backed_by_observed_search_result():
         if ctx.f02_extraction is None:
             return D('RUN_F02_EXTRACTION', 'trích', intent=Intent.MEETING_TO_WORK)
         if not ctx.observations:
-            return T('search_work_items', project_id='proj-web', query='JWT')
+            return T('search_work_items', project_id='proj-web', query=jwt)
         jwt_id = next(i['extract_id'] for i in ctx.f02_extraction['items'] if 'JWT' in i['title'])
         if not attempts:  # lần 1: bỏ mục mà không nêu bằng chứng trùng → veto
             attempts.append(1)
             return D('BUILD_PROPOSAL', 'bỏ JWT', intent=Intent.MEETING_TO_WORK, proposal={'f02_exclude_extract_ids': [jwt_id]})
+        if len(ctx.observations) == 1:
+            return T('search_work_items', project_id='proj-web', query=Q_DOC)
         if len(attempts) == 1:  # lần 2: bằng chứng bịa (wi-999 chưa đọc) → veto
             attempts.append(2)
             return D('BUILD_PROPOSAL', 'bịa', intent=Intent.MEETING_TO_WORK, proposal={
@@ -822,3 +824,56 @@ def test_f02_fingerprint_changes_with_candidates():
     b = sanitize_f02(F02ExtractionLLM.model_validate({'items': F02_GOOD['items'][:1]}), meeting,
                      reference_date=date(2026, 11, 19), new_id=new_id)
     assert f02_fingerprint(a) != f02_fingerprint(b) and f02_fingerprint(None) is None
+
+
+@pytest.mark.parametrize('first_search_fails', [True, False])
+def test_meeting_search_for_one_extract_does_not_cover_another(first_search_fails):
+    clock = FakeClock()
+    plane = FakePlaneRead(clock)
+
+    def search(query):
+        return T('search_work_items', project_id='proj-web', query=query)
+
+    script = F02_SCRIPT[:2]
+    if first_search_fails:
+        plane.errors['search_work_items'] = [ErrorCode.FORBIDDEN]
+        script.append(search(Q_PAY))
+    script.extend([search(Q_DOC), PROPOSE_F02, search(None if first_search_fails else Q_PAY), PROPOSE_F02])
+    h = Harness(ScriptedLLM(script, f02=[F02_GOOD]), plane=plane, clock=clock)
+    state = h.meeting()
+    assert ('BUILD_PROPOSAL', False, 'F02_DUP_CHECK_INCOMPLETE') in h.steps()
+    assert state.wait_state == WaitState.PENDING_REVIEW
+    assert len(state.draft_actions) == 2 and all(a.read_complete for a in state.draft_actions)
+
+
+def test_shared_member_retains_project_specific_eligibility():
+    from agent.routing import f02_assignment
+
+    clock = FakeClock()
+    plane = FakePlaneRead(clock)
+    member = next(m for m in plane.data['members']['proj-web'] if m['member_id'] == 'mem-linh')
+    plane.data['members']['proj-mobile'].append({**member, 'eligible': False})
+    script = [T('list_projects'), T('list_members', project_id='proj-web'), T('list_members', project_id='proj-mobile'),
+              D('ANSWER_READ_ONLY', answer_text='Đã đọc danh sách.')]
+    h = Harness(ScriptedLLM(script), clock=clock, plane=plane)
+    state = h.chat('Xem thành viên hai project', project_id=None)
+    assert f02_assignment(state, 'proj-web', 'Linh') == ('mem-linh', AssignmentResolution.EXPLICIT_RESOLVED)
+    assert f02_assignment(state, 'proj-mobile', 'Linh') == (None, AssignmentResolution.EXPLICIT_NOT_FOUND)
+
+
+@pytest.mark.parametrize('event_type', ['agent.step', 'agent.run.finished'])
+def test_transient_trace_failure_retries_in_order_in_same_turn(event_type):
+    h = Harness(ScriptedLLM([D('ANSWER_READ_ONLY', answer_text='Đã ghi nhận.')]))
+    delivered = h.sink.emit
+    failures = []
+
+    def fail_once(event):
+        if event.event_type.value == event_type and not failures:
+            failures.append(event.event_id)
+            raise OSError('temporary failure')
+        delivered(event)
+
+    h.sink.emit = fail_once
+    state = h.chat()
+    assert failures and state.stop_reason == StopReason.ANSWER_READ_ONLY
+    assert [e.event_id for e in h.sink.events] == [e.event_id for e in state.trace_outbox]

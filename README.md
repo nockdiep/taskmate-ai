@@ -10,6 +10,8 @@ pip install -r requirements.txt
 pytest            # 48 test; pyproject.toml đã cấu hình pythonpath
 ```
 
+Để kết nối Plane MCP qua stdio, cài thêm SDK bằng `pip install -r plane/requirements-live.txt` và chuẩn bị Node.js cùng npx.
+
 ## Nội dung
 - `shared/models.py`: Pydantic models nền từ bộ v1.4 trước đó.
 - `shared/contracts.py`: bổ sung tối thiểu `WorkCandidate`, `ToolResult[T]` để bàn giao D0 (đề xuất cần review).
@@ -20,5 +22,6 @@ pytest            # 48 test; pyproject.toml đã cấu hình pythonpath
 - `docs/01`–`07`: phạm vi, kiến trúc, rủi ro, nghiệm thu, GitHub, quyết định, tin nhắn nhóm.
 - `tests/`: unit + contract tests cho shared (gồm test vector hash); chưa thay thế integration tests của các nhánh.
 - `docs/09_REVIEW_FIXES.md`: các lỗi đã vá sau review và thay đổi các nhánh cần biết.
+- `docs/10_PLANE_SETUP.md`: **WI-26** — Cấu hình Plane Cloud, biến môi trường (`USE_MOCK_PLANE`, `PLANE_API_TOKEN`, `PLANE_MCP_SERVER_VERSION=0.1.5`, `PLANE_WRITE_TOKEN` cho F08) và bảng xử lý lỗi thường gặp.
 
 **Trạng thái:** D02 chưa khóa; Plane Gate chưa chạy; không có live Plane credentials; LLM ID chưa được gọi thử. Không commit `.env`. Mọi Plane WRITE phải qua F08 riêng biệt.

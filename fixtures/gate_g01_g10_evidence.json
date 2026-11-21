@@ -1,0 +1,692 @@
+{
+  "G02_schemas": {
+    "list_states": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "description": "The uuid identifier of the project to get states for"
+        }
+      },
+      "required": [
+        "project_id"
+      ]
+    },
+    "list_labels": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "description": "The uuid identifier of the project to get labels for"
+        }
+      },
+      "required": [
+        "project_id"
+      ]
+    },
+    "get_workspace_members": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {}
+    },
+    "get_projects": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {}
+    },
+    "list_project_issues": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "description": "The uuid identifier of the project to get issues for"
+        }
+      },
+      "required": [
+        "project_id"
+      ]
+    },
+    "get_issue_using_readable_identifier": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "project_identifier": {
+          "type": "string",
+          "description": "The readable identifier of the project (e.g., 'FIRST' for FIRST-123)"
+        },
+        "issue_identifier": {
+          "type": "string",
+          "description": "The issue number (e.g., '123' for FIRST-123)"
+        }
+      },
+      "required": [
+        "project_identifier",
+        "issue_identifier"
+      ]
+    },
+    "list_cycles": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "description": "The uuid identifier of the project to get cycles for"
+        }
+      },
+      "required": [
+        "project_id"
+      ]
+    }
+  },
+  "G03_projects": [
+    {
+      "name": "Sandbox",
+      "id": "9157857c-39e9-443f-ac09-e0b3d03ca9b3",
+      "identifier": "SBX",
+      "description": "Thử nghiệm, có thể xóa/làm hỏng thoải mái",
+      "project_lead": null
+    },
+    {
+      "name": "Development",
+      "id": "8e609f62-a4ab-4945-b48b-02440cfa0145",
+      "identifier": "DEV",
+      "description": "Chuẩn bị cho phần làm thật, chưa nhập dữ liệu thật",
+      "project_lead": null
+    },
+    {
+      "name": "chuyen de thuc te",
+      "id": "a8c49e38-042c-4585-a5f8-ea9a67f38b66",
+      "identifier": "CHUYE",
+      "description": "Welcome to the Plane Demo Project! This project throws you into the driver’s seat of Plane, work management software. Through curated work items, you’ll uncover key features, pick up best practices, and see how Plane can streamline your team’s workflow. Whether you’re a startup hungry to scale or an enterprise sharpening efficiency, this demo is your launchpad to mastering Plane. Jump in and see what it can do!",
+      "project_lead": null
+    }
+  ],
+  "G03_members": [
+    {
+      "id": "9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+      "first_name": "Member",
+      "last_name": "1",
+      "email": "member1@example.com",
+      "avatar": "",
+      "avatar_url": null,
+      "display_name": "member_1",
+      "role": 15,
+      "role_slug": "member",
+      "is_active": true,
+      "is_bot": false
+    },
+    {
+      "id": "fd14a82b-8b78-491b-a8f3-2b90666b4a40",
+      "first_name": "Member",
+      "last_name": "2",
+      "email": "member2@example.com",
+      "avatar": "",
+      "avatar_url": null,
+      "display_name": "member_2",
+      "role": 15,
+      "role_slug": "member",
+      "is_active": true,
+      "is_bot": false
+    },
+    {
+      "id": "94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+      "first_name": "Member",
+      "last_name": "3",
+      "email": "member3@example.com",
+      "avatar": "",
+      "avatar_url": null,
+      "display_name": "member_3",
+      "role": 15,
+      "role_slug": "member",
+      "is_active": true,
+      "is_bot": false
+    },
+    {
+      "id": "1c994749-4378-4c19-90ba-259c13c2a0ce",
+      "first_name": "Member",
+      "last_name": "4",
+      "email": "member4@example.com",
+      "avatar": "",
+      "avatar_url": null,
+      "display_name": "member_4",
+      "role": 15,
+      "role_slug": "member",
+      "is_active": true,
+      "is_bot": false
+    },
+    {
+      "id": "95e13251-2e55-475f-be8e-b534abfda3af",
+      "first_name": "Plane",
+      "last_name": "",
+      "email": "plane-bot@example.com",
+      "avatar": "",
+      "avatar_url": null,
+      "display_name": "Plane",
+      "role": 20,
+      "role_slug": "admin",
+      "is_active": true,
+      "is_bot": true
+    },
+    {
+      "id": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+      "first_name": "Member",
+      "last_name": "5",
+      "email": "member5@example.com",
+      "avatar": "",
+      "avatar_url": null,
+      "display_name": "member_5",
+      "role": 20,
+      "role_slug": "owner",
+      "is_active": true,
+      "is_bot": false
+    }
+  ],
+  "G04_list_states": {
+    "grouped_by": null,
+    "sub_grouped_by": null,
+    "total_count": 6,
+    "next_cursor": "1000:1:0",
+    "prev_cursor": "1000:-1:1",
+    "next_page_results": false,
+    "prev_page_results": false,
+    "count": 6,
+    "total_pages": 1,
+    "total_results": 6,
+    "total_groups": null,
+    "next_group_offset": null,
+    "sub_total_groups": null,
+    "sub_next_group_offset": null,
+    "extra_stats": null,
+    "results": [
+      {
+        "id": "581db3c6-b00c-496b-a49b-c87cba1137df",
+        "deleted_by": null,
+        "deleted_at": null,
+        "created_at": "2026-11-18T02:28:10.977401Z",
+        "updated_at": "2026-11-18T02:28:10.977413Z",
+        "name": "Backlog",
+        "description": "",
+        "color": "#60646C",
+        "sequence": 15000,
+        "group": "backlog",
+        "is_triage": false,
+        "default": true,
+        "external_source": null,
+        "external_id": null,
+        "created_by": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+        "updated_by": null,
+        "workspace": "15f48655-6fec-4b11-89ad-00a6e70554ea",
+        "project": "9157857c-39e9-443f-ac09-e0b3d03ca9b3"
+      },
+      {
+        "id": "c19ea9f6-b006-4a69-8dca-96b9e6b04c22",
+        "deleted_by": null,
+        "deleted_at": null,
+        "created_at": "2026-11-18T02:28:10.977447Z",
+        "updated_at": "2026-11-18T02:28:10.977450Z",
+        "name": "Todo",
+        "description": "",
+        "color": "#60646C",
+        "sequence": 25000,
+        "group": "unstarted",
+        "is_triage": false,
+        "default": false,
+        "external_source": null,
+        "external_id": null,
+        "created_by": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+        "updated_by": null,
+        "workspace": "15f48655-6fec-4b11-89ad-00a6e70554ea",
+        "project": "9157857c-39e9-443f-ac09-e0b3d03ca9b3"
+      },
+      {
+        "id": "a1357254-739c-48a3-8171-339467fb6037",
+        "deleted_by": null,
+        "deleted_at": null,
+        "created_at": "2026-11-18T02:28:10.977469Z",
+        "updated_at": "2026-11-18T02:28:10.977472Z",
+        "name": "In Progress",
+        "description": "",
+        "color": "#F59E0B",
+        "sequence": 35000,
+        "group": "started",
+        "is_triage": false,
+        "default": false,
+        "external_source": null,
+        "external_id": null,
+        "created_by": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+        "updated_by": null,
+        "workspace": "15f48655-6fec-4b11-89ad-00a6e70554ea",
+        "project": "9157857c-39e9-443f-ac09-e0b3d03ca9b3"
+      },
+      {
+        "id": "6e6a1cec-6785-476b-8077-fa7f1b1676e6",
+        "deleted_by": null,
+        "deleted_at": null,
+        "created_at": "2026-11-18T02:28:10.977489Z",
+        "updated_at": "2026-11-18T02:28:10.977491Z",
+        "name": "Done",
+        "description": "",
+        "color": "#46A758",
+        "sequence": 45000,
+        "group": "completed",
+        "is_triage": false,
+        "default": false,
+        "external_source": null,
+        "external_id": null,
+        "created_by": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+        "updated_by": null,
+        "workspace": "15f48655-6fec-4b11-89ad-00a6e70554ea",
+        "project": "9157857c-39e9-443f-ac09-e0b3d03ca9b3"
+      },
+      {
+        "id": "503ac4ba-ade7-449a-95a8-26eaa5b1c67a",
+        "deleted_by": null,
+        "deleted_at": null,
+        "created_at": "2026-11-18T02:28:10.977507Z",
+        "updated_at": "2026-11-18T02:28:10.977509Z",
+        "name": "Cancelled",
+        "description": "",
+        "color": "#9AA4BC",
+        "sequence": 55000,
+        "group": "cancelled",
+        "is_triage": false,
+        "default": false,
+        "external_source": null,
+        "external_id": null,
+        "created_by": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+        "updated_by": null,
+        "workspace": "15f48655-6fec-4b11-89ad-00a6e70554ea",
+        "project": "9157857c-39e9-443f-ac09-e0b3d03ca9b3"
+      },
+      {
+        "id": "c6a596b6-9594-4a4b-9950-20a1713488d5",
+        "deleted_by": null,
+        "deleted_at": null,
+        "created_at": "2026-11-18T04:08:41.617584Z",
+        "updated_at": "2026-11-18T04:08:41.617597Z",
+        "name": "Review",
+        "description": "",
+        "color": "#f59e0b",
+        "sequence": 70000,
+        "group": "started",
+        "is_triage": false,
+        "default": false,
+        "external_source": null,
+        "external_id": null,
+        "created_by": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+        "updated_by": null,
+        "workspace": "15f48655-6fec-4b11-89ad-00a6e70554ea",
+        "project": "9157857c-39e9-443f-ac09-e0b3d03ca9b3"
+      }
+    ]
+  },
+  "G04_list_labels": {
+    "grouped_by": null,
+    "sub_grouped_by": null,
+    "total_count": 4,
+    "next_cursor": "1000:1:0",
+    "prev_cursor": "1000:-1:1",
+    "next_page_results": false,
+    "prev_page_results": false,
+    "count": 4,
+    "total_pages": 1,
+    "total_results": 4,
+    "total_groups": null,
+    "next_group_offset": null,
+    "sub_total_groups": null,
+    "sub_next_group_offset": null,
+    "extra_stats": null,
+    "results": [
+      {
+        "id": "cd34a913-ad24-4619-98af-778141609ca5",
+        "deleted_by": null,
+        "deleted_at": null,
+        "created_at": "2026-11-18T04:20:09.997954Z",
+        "updated_at": "2026-11-18T04:20:09.997967Z",
+        "name": "Attachments",
+        "description": "",
+        "color": "#9900EF",
+        "sort_order": 135535,
+        "external_source": null,
+        "external_id": null,
+        "created_by": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+        "updated_by": null,
+        "workspace": "15f48655-6fec-4b11-89ad-00a6e70554ea",
+        "project": "9157857c-39e9-443f-ac09-e0b3d03ca9b3",
+        "parent": null
+      },
+      {
+        "id": "fd4ab1f3-0c55-4657-a974-2853a9939cf4",
+        "deleted_by": null,
+        "deleted_at": null,
+        "created_at": "2026-11-18T03:14:45.655852Z",
+        "updated_at": "2026-11-18T03:14:45.655860Z",
+        "name": "cycle-test",
+        "description": "",
+        "color": "#7BDCB5",
+        "sort_order": 125535,
+        "external_source": null,
+        "external_id": null,
+        "created_by": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+        "updated_by": null,
+        "workspace": "15f48655-6fec-4b11-89ad-00a6e70554ea",
+        "project": "9157857c-39e9-443f-ac09-e0b3d03ca9b3",
+        "parent": null
+      },
+      {
+        "id": "03ea7900-172a-45e8-97ce-4aed57a4016b",
+        "deleted_by": null,
+        "deleted_at": null,
+        "created_at": "2026-11-18T03:14:36.360469Z",
+        "updated_at": "2026-11-18T03:14:36.360482Z",
+        "name": "ui",
+        "description": "",
+        "color": "#FF6900",
+        "sort_order": 115535,
+        "external_source": null,
+        "external_id": null,
+        "created_by": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+        "updated_by": null,
+        "workspace": "15f48655-6fec-4b11-89ad-00a6e70554ea",
+        "project": "9157857c-39e9-443f-ac09-e0b3d03ca9b3",
+        "parent": null
+      },
+      {
+        "id": "1dc17463-5d18-4402-84a2-b6e4dd14bf41",
+        "deleted_by": null,
+        "deleted_at": null,
+        "created_at": "2026-11-18T03:14:14.638128Z",
+        "updated_at": "2026-11-18T03:14:14.638143Z",
+        "name": "test",
+        "description": "",
+        "color": "#8ED1FC",
+        "sort_order": 105535,
+        "external_source": null,
+        "external_id": null,
+        "created_by": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+        "updated_by": null,
+        "workspace": "15f48655-6fec-4b11-89ad-00a6e70554ea",
+        "project": "9157857c-39e9-443f-ac09-e0b3d03ca9b3",
+        "parent": null
+      }
+    ]
+  },
+  "G04_list_cycles": {
+    "grouped_by": null,
+    "sub_grouped_by": null,
+    "total_count": 1,
+    "next_cursor": "1000:1:0",
+    "prev_cursor": "1000:-1:1",
+    "next_page_results": false,
+    "prev_page_results": false,
+    "count": 1,
+    "total_pages": 1,
+    "total_results": 1,
+    "total_groups": null,
+    "next_group_offset": null,
+    "sub_total_groups": null,
+    "sub_next_group_offset": null,
+    "extra_stats": null,
+    "results": [
+      {
+        "id": "31e6b9c9-ebdd-4e00-8d1d-f8b90e939240",
+        "deleted_by": null,
+        "deleted_at": null,
+        "total_issues": 1,
+        "cancelled_issues": 0,
+        "completed_issues": 0,
+        "started_issues": 0,
+        "unstarted_issues": 1,
+        "backlog_issues": 0,
+        "created_at": "2026-11-18T03:53:12.699365Z",
+        "updated_at": "2026-11-18T03:53:12.699378Z",
+        "name": "Cycle thử 1",
+        "description": "",
+        "start_date": "2026-11-18T03:53:12.681288Z",
+        "end_date": "2026-11-25T23:59:00Z",
+        "view_props": {},
+        "sort_order": 65535,
+        "external_source": null,
+        "external_id": null,
+        "progress_snapshot": {},
+        "archived_at": null,
+        "logo_props": {},
+        "timezone": "UTC",
+        "version": 2,
+        "created_by": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+        "updated_by": null,
+        "project": "9157857c-39e9-443f-ac09-e0b3d03ca9b3",
+        "workspace": "15f48655-6fec-4b11-89ad-00a6e70554ea",
+        "owned_by": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3"
+      }
+    ]
+  },
+  "G04_list_project_issues": {
+    "total_count": 7,
+    "count": 7,
+    "results": [
+      {
+        "id": "03a045bc-f4d6-4820-8f52-4eb22bec0da3",
+        "name": "Việc con A",
+        "sequence_id": 7,
+        "state": {
+          "id": "581db3c6-b00c-496b-a49b-c87cba1137df",
+          "name": null,
+          "color": null,
+          "group": null
+        },
+        "priority": {
+          "id": "none",
+          "label": null,
+          "key": null
+        },
+        "created_at": "2026-11-18T04:15:51.005926Z",
+        "updated_at": "2026-11-18T04:15:51.005942Z"
+      },
+      {
+        "id": "5a9f4826-c005-4618-875b-2fbfebf74586",
+        "name": "Việc con B",
+        "sequence_id": 6,
+        "state": {
+          "id": "581db3c6-b00c-496b-a49b-c87cba1137df",
+          "name": null,
+          "color": null,
+          "group": null
+        },
+        "priority": {
+          "id": "none",
+          "label": null,
+          "key": null
+        },
+        "created_at": "2026-11-18T04:15:50.973091Z",
+        "updated_at": "2026-11-18T04:15:50.973105Z"
+      },
+      {
+        "id": "ddb52851-ed8a-4c2e-bfa3-719cb3373451",
+        "name": "Thử việc con, bình luận và đính kèm",
+        "sequence_id": 5,
+        "state": {
+          "id": "581db3c6-b00c-496b-a49b-c87cba1137df",
+          "name": null,
+          "color": null,
+          "group": null
+        },
+        "priority": {
+          "id": "none",
+          "label": null,
+          "key": null
+        },
+        "created_at": "2026-11-18T04:15:50.370352Z",
+        "updated_at": "2026-11-18T04:15:50.370366Z"
+      },
+      {
+        "id": "9665c7c6-f87c-47d0-aa45-058a183688a0",
+        "name": "Thử đổi State và Label",
+        "sequence_id": 4,
+        "state": {
+          "id": "c6a596b6-9594-4a4b-9950-20a1713488d5",
+          "name": null,
+          "color": null,
+          "group": null
+        },
+        "priority": {
+          "id": "none",
+          "label": null,
+          "key": null
+        },
+        "created_at": "2026-11-18T04:04:19.056770Z",
+        "updated_at": "2026-11-18T04:09:12.880257Z"
+      },
+      {
+        "id": "d5eebde6-86fe-4790-b4c2-d159e84bfff0",
+        "name": "Thử Cycle",
+        "sequence_id": 3,
+        "state": {
+          "id": "c19ea9f6-b006-4a69-8dca-96b9e6b04c22",
+          "name": null,
+          "color": null,
+          "group": null
+        },
+        "priority": {
+          "id": "none",
+          "label": null,
+          "key": null
+        },
+        "created_at": "2026-11-18T03:56:20.811964Z",
+        "updated_at": "2026-11-18T03:56:20.811976Z"
+      },
+      {
+        "id": "c4466e44-8d1b-416b-88fa-2c4f8c03fa71",
+        "name": "Thử gán người và hạn chót",
+        "sequence_id": 2,
+        "state": {
+          "id": "a1357254-739c-48a3-8171-339467fb6037",
+          "name": null,
+          "color": null,
+          "group": null
+        },
+        "priority": {
+          "id": "high",
+          "label": null,
+          "key": null
+        },
+        "created_at": "2026-11-18T03:50:06.262623Z",
+        "updated_at": "2026-11-18T03:50:06.262641Z"
+      },
+      {
+        "id": "fa881169-d99e-4337-bb76-b7a942a3912d",
+        "name": "Thử tạo Work Item cơ bản",
+        "sequence_id": 1,
+        "state": {
+          "id": "c19ea9f6-b006-4a69-8dca-96b9e6b04c22",
+          "name": null,
+          "color": null,
+          "group": null
+        },
+        "priority": {
+          "id": "none",
+          "label": null,
+          "key": null
+        },
+        "created_at": "2026-11-18T03:26:19.126015Z",
+        "updated_at": "2026-11-18T03:26:32.053444Z"
+      }
+    ]
+  },
+  "G04_issue_detail_sample": {
+    "id": "03a045bc-f4d6-4820-8f52-4eb22bec0da3",
+    "deleted_by": null,
+    "deleted_at": null,
+    "assignees": [],
+    "labels": [],
+    "type_id": null,
+    "parent": "ddb52851-ed8a-4c2e-bfa3-719cb3373451",
+    "cycle_id": null,
+    "created_at": "2026-11-18T04:15:51.005926Z",
+    "updated_at": "2026-11-18T04:15:51.005942Z",
+    "created_via": null,
+    "updated_via": null,
+    "point": null,
+    "name": "Việc con A",
+    "description_html": "<p></p>",
+    "description_stripped": "",
+    "description_binary": null,
+    "priority": "none",
+    "start_date": null,
+    "target_date": null,
+    "sequence_id": 7,
+    "sort_order": 85535,
+    "completed_at": null,
+    "archived_at": null,
+    "last_activity_at": "2026-11-18T04:15:51.176227Z",
+    "is_draft": false,
+    "external_source": null,
+    "external_id": null,
+    "min_assignee_first_name": null,
+    "min_label_name": null,
+    "min_module_name": null,
+    "priority_rank": 4,
+    "state_group": "backlog",
+    "created_by": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+    "updated_by": null,
+    "project": "9157857c-39e9-443f-ac09-e0b3d03ca9b3",
+    "workspace": "15f48655-6fec-4b11-89ad-00a6e70554ea",
+    "state": "581db3c6-b00c-496b-a49b-c87cba1137df",
+    "estimate_point": null,
+    "type": null
+  },
+  "G07_write_isolation": {
+    "total_mcp_tools": 47,
+    "allowed_read_tools": [
+      "get_issue_using_readable_identifier",
+      "get_projects",
+      "get_workspace_members",
+      "list_cycles",
+      "list_labels",
+      "list_project_issues",
+      "list_states"
+    ],
+    "blocked_tools_count": 40,
+    "blocked_sample": [
+      "list_issue_types",
+      "get_issue_type",
+      "create_issue_type",
+      "update_issue_type",
+      "delete_issue_type",
+      "get_state",
+      "create_state",
+      "update_state",
+      "delete_state",
+      "get_label"
+    ]
+  },
+  "G08_not_found_check": {
+    "is_error": false,
+    "response": "Request failed: Request failed with status code 404"
+  },
+  "G09_token_owner": {
+    "id": "9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+    "first_name": "Member",
+    "last_name": "1",
+    "avatar": "",
+    "avatar_url": null,
+    "display_name": "member_1"
+  },
+  "G10_seed_feasibility": {
+    "member_count": 6,
+    "display_names": [
+      "member_1",
+      "member_2",
+      "member_3",
+      "member_4",
+      "Plane",
+      "member_5"
+    ],
+    "duplicate_display_names": [],
+    "past_timestamps_writable": false,
+    "note": "Plane Cloud Free tự đóng dấu created_at/completed_at theo giờ server; dùng snapshot JSON cho eval lịch sử đúng hạn."
+  }
+}

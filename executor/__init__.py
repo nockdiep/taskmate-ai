@@ -22,6 +22,7 @@ from executor.service import (
     new_trace_context,
     read_back,
     reconcile_attempt,
+    reconcile_execution,
     reconcile_unknown,
 )
 from executor.write_adapter import (
@@ -39,5 +40,5 @@ __all__ = [
     'StoreError', 'TraceContext',
     'ExecutionOutcome', 'GuardResult', 'PlaneReadAdapter', 'check_pre_write', 'compute_work_item_fingerprint',
     'TrustedStateMissing', 'baseline_approval_checks', 'execute_approved_action', 'new_trace_context', 'read_back', 'reconcile_attempt',
-    'reconcile_unknown',
+    'reconcile_execution', 'reconcile_unknown',
 ]

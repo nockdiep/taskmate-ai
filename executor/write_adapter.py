@@ -52,6 +52,7 @@ from urllib.parse import quote
 
 from pydantic import Field, model_validator
 
+from plane.mcp_read_adapter import error_code_for_status
 from plane.mock_adapter import DEFAULT_SNAPSHOT, PlaneMockAdapter, load_fixture
 from shared.errors import default_retryable
 from shared.models import (
@@ -607,9 +608,7 @@ class PlaneWriteAdapter(_WriteFlow):
             logger.warning('F08 GET mô tả hiện tại lỗi: %s', type(exc).__name__)
             return None, ErrorCode.UPSTREAM_ERROR
         if not 200 <= status < 300:
-            code = {401: ErrorCode.AUTH_FAILED, 403: ErrorCode.FORBIDDEN, 404: ErrorCode.NOT_FOUND,
-                    429: ErrorCode.RATE_LIMITED, 408: ErrorCode.TIMEOUT, 504: ErrorCode.TIMEOUT}
-            return None, code.get(status, ErrorCode.UPSTREAM_ERROR)
+            return None, error_code_for_status(status)  # cùng bảng mã READ của plane/ (G08, WI-18)
         try:
             data = json.loads(raw.decode('utf-8'))
         except (UnicodeDecodeError, ValueError):
@@ -650,7 +649,8 @@ class MockPlaneWriteAdapter(_WriteFlow):
                  (`partial_error_code`) → PARTIAL_SUCCESS. ATTACH_CYCLE đứng riêng cũng FAILED. Op khác: OK.
     - unknown    step đầu tiên giả lập timeout sau khi gửi → UNKNOWN_RESULT + UNKNOWN_WRITE_RESULT, các step sau
                  SKIPPED. `unknown_applied=True` (mặc định): server THỰC SỰ đã ghi (ca nguy hiểm nhất cho blind
-                 retry); False: server chưa ghi.
+                 retry); False: server chưa ghi. `unknown_step='ATTACH_CYCLE'` (WI-18): CREATE thành công bình
+                 thường, chỉ bước ATTACH_CYCLE bị timeout sau khi gửi (UNKNOWN_RESULT có plane_work_item_id).
     - read-back  như success, rồi đọc lại qua PlaneMockAdapter và so với payload → thêm step READBACK
                  (khớp: SUCCESS; lệch/không đọc được: UNKNOWN).
 
@@ -661,9 +661,13 @@ class MockPlaneWriteAdapter(_WriteFlow):
     def __init__(self, mode: MockWriteMode = 'success', *, snapshot: dict[str, Any] | None = None,
                  snapshot_path: str | Path = DEFAULT_SNAPSHOT, unknown_applied: bool = True,
                  partial_error_code: ErrorCode = ErrorCode.VALIDATION_FAILED,
+                 unknown_step: Literal['first', 'ATTACH_CYCLE'] = 'first',
                  clock: Callable[[], datetime] | None = None, id_factory: Callable[[], str] | None = None):
         if mode not in MOCK_WRITE_MODES:
             raise ValueError(f'mode phải là một trong {MOCK_WRITE_MODES}')
+        if unknown_step not in ('first', 'ATTACH_CYCLE'):
+            raise ValueError("unknown_step phải là 'first' hoặc 'ATTACH_CYCLE'")
+        self.unknown_step = unknown_step
         if partial_error_code == ErrorCode.UNKNOWN_WRITE_RESULT:
             raise ValueError('partial_error_code phải là lỗi dứt khoát, không phải UNKNOWN_WRITE_RESULT')
         self.mode = mode
@@ -738,6 +742,12 @@ class MockPlaneWriteAdapter(_WriteFlow):
                                'outcome': outcome, 'applied': applied})
 
     def _first_unknown(self) -> bool:
+        """CREATE/UPDATE/ASSIGN (luôn là step đầu) có giả lập UNKNOWN không."""
+        return self.mode == 'unknown' and self.unknown_step == 'first'
+
+    def _attach_unknown(self) -> bool:
+        """ATTACH_CYCLE giả lập UNKNOWN: khi nó là step đầu (ATTACH đứng riêng) hoặc unknown_step='ATTACH_CYCLE'.
+        Với CREATE+cycle ở unknown_step='first', CREATE đã UNKNOWN nên ATTACH bị SKIPPED, không tới đây."""
         return self.mode == 'unknown'
 
     # ---- hooks
@@ -828,11 +838,11 @@ class MockPlaneWriteAdapter(_WriteFlow):
                 self._record('ATTACH_CYCLE', project_id, work_item_id, 'FAILED', False)
                 return (_failed('ATTACH_CYCLE', self.partial_error_code),
                         'tạo work item thành công nhưng gắn cycle thất bại')
-            apply = not self._first_unknown() or self.unknown_applied
+            apply = not self._attach_unknown() or self.unknown_applied
             if apply:
                 detail['cycle_id'] = cycle_id
                 self._touch(project_id, detail, _iso(self._clock()))
-            if self._first_unknown():
+            if self._attach_unknown():
                 self._record('ATTACH_CYCLE', project_id, work_item_id, 'UNKNOWN', apply)
                 return _unknown('ATTACH_CYCLE'), _UNKNOWN_MSG
             self._record('ATTACH_CYCLE', project_id, work_item_id, 'SUCCESS', True)

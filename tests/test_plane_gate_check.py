@@ -124,3 +124,140 @@ def test_main_never_echoes_api_key(monkeypatch, capsys):
     assert main(['--project-identifier', 'SBX']) == 2
     captured = capsys.readouterr()
     assert 'SECRET123' not in captured.err + captured.out
+
+
+# ============================================================================ WI-18 — probe G08 opt-in (403 / 429)
+
+from plane.gate_check import RATE_LIMIT_PROBE_MAX  # noqa: E402
+
+FORBIDDEN_PID = 'project-without-access'
+
+
+@dataclass
+class ProbeRaw(Raw):
+    """Raw + list_states của project không có quyền → 403; get_user → 429 kể từ lần gọi thứ `limit_after + 1`."""
+    limit_after: int | None = None
+    user_error: str | None = None
+    user_calls: int = 0
+
+    async def call_tool(self, name, arguments=None):
+        if name == 'list_states' and (arguments or {}).get('project_id') == FORBIDDEN_PID:
+            self.calls.append(name)
+            return _R([_B('Request failed: Request failed with status code 403')])
+        if name == 'get_user':
+            self.user_calls += 1
+            if self.user_error is not None and self.user_calls > 1:  # lần 1 là G09
+                self.calls.append(name)
+                return _R([_B(self.user_error)])
+            if self.limit_after is not None and self.user_calls > self.limit_after:
+                self.calls.append(name)
+                return _R([_B('Request failed: Request failed with status code 429')])
+        return await super().call_tool(name, arguments)
+
+
+def run_probe(raw: ProbeRaw, **kw):
+    return asyncio.run(collect(AllowlistedSession(raw, allowlist=GATE_READ_TOOLS), list_tools=_list_tools,
+                               project_identifier='SBX', clock=lambda: datetime(2026, 11, 20, tzinfo=timezone.utc),
+                               **kw))
+
+
+def test_wi18_probes_are_off_by_default():
+    out, raw = run_collect()
+    assert out['G08']['forbidden_403'].startswith('NOT_TESTED')
+    assert out['G08']['rate_limited_429'].startswith('NOT_TESTED')
+    assert raw.calls.count('get_user') == 1 and 'list_states' not in raw.calls
+
+
+def test_wi18_forbidden_probe_records_403_only():
+    raw = ProbeRaw()
+    out = run_probe(raw, forbidden_project_id=FORBIDDEN_PID)
+    assert out['G08']['forbidden_403'] == {'status': 'OBSERVED', 'tool': 'list_states', 'error': 'FORBIDDEN',
+                                           'unexpected_data': False}
+    assert raw.calls.count('list_states') == 1
+
+
+def test_wi18_rate_limit_probe_stops_at_first_429():
+    raw = ProbeRaw(limit_after=3)  # G09 dùng lần 1; probe gửi lần 2,3 OK, lần 4 → 429
+    out = run_probe(raw, rate_limit_probe=10)
+    probe = out['G08']['rate_limited_429']
+    assert probe['stop_reason'] == 'RATE_LIMITED' and probe['first_429_at'] == 3 and probe['requests_sent'] == 3
+    assert raw.user_calls == 4  # dừng NGAY ở 429 đầu tiên, không gửi thêm
+
+
+def test_wi18_rate_limit_probe_respects_requested_limit_without_429():
+    raw = ProbeRaw()
+    out = run_probe(raw, rate_limit_probe=5)
+    probe = out['G08']['rate_limited_429']
+    assert probe == {'status': 'OBSERVED', 'tool': 'get_user', 'max_requests': 5, 'requests_sent': 5,
+                     'first_429_at': None, 'stop_reason': 'LIMIT_REACHED_NO_429', 'other_error': None}
+    assert raw.user_calls == 6
+
+
+def test_wi18_rate_limit_probe_stops_on_other_error():
+    raw = ProbeRaw(user_error='Request failed with status code 401')
+    out = run_probe(raw, rate_limit_probe=10)
+    probe = out['G08']['rate_limited_429']
+    assert probe['stop_reason'] == 'OTHER_ERROR' and probe['other_error'] == 'AUTH_FAILED'
+    assert probe['requests_sent'] == 1
+
+
+@pytest.mark.parametrize('bad', [0, -1, RATE_LIMIT_PROBE_MAX + 1, True, 2.5, '5'])
+def test_wi18_rate_limit_probe_has_hard_cap(bad):
+    with pytest.raises(ValueError):
+        run_probe(ProbeRaw(), rate_limit_probe=bad)
+
+
+def test_wi18_cli_rejects_probe_above_cap(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(['--project-identifier', 'SBX', '--rate-limit-probe', str(RATE_LIMIT_PROBE_MAX + 1)])
+    assert exc.value.code == 2
+
+
+# ============================================================================ schema tool: mcp < 2 (inputSchema) và mcp >= 2 (input_schema)
+
+from plane.gate_check import _tool_input_schema  # noqa: E402
+
+_SCHEMA = {'type': 'object', 'properties': {'project_id': {'type': 'string'}}}
+
+
+@dataclass
+class ToolV2:
+    """Giống mcp.types.Tool của mcp 2.x: thuộc tính `input_schema` (alias JSON "inputSchema"), không có `inputSchema`."""
+    name: str
+    input_schema: dict | None
+
+
+@dataclass
+class ToolV1:
+    """Giống mcp.types.Tool của mcp 1.x: thuộc tính `inputSchema`."""
+    name: str
+    inputSchema: dict | None
+
+
+def collect_with_tools(tools):
+    async def list_tools():
+        return tools
+    return asyncio.run(collect(AllowlistedSession(Raw(), allowlist=GATE_READ_TOOLS), list_tools=list_tools,
+                               project_identifier='SBX',
+                               clock=lambda: datetime(2026, 11, 21, tzinfo=timezone.utc)))
+
+
+def test_gate_check_reads_input_schema_of_mcp2_tool_objects():
+    assert not hasattr(ToolV2('x', _SCHEMA), 'inputSchema')  # đúng tình huống gây schema=null ở gate run 2026-11-21
+    out = collect_with_tools([ToolV2(n, _SCHEMA) for n in ALL_TOOLS])
+    assert out['G02']['allowlist_input_schemas'] == {n: _SCHEMA for n in READ_TOOL_ALLOWLIST}
+    assert out['G08']['pagination_continuation'] == 'NOT_SUPPORTED_BY_TOOL_SCHEMA'
+
+
+@pytest.mark.parametrize('tool', [ToolV1('t', _SCHEMA), ToolV2('t', _SCHEMA), {'name': 't', 'inputSchema': _SCHEMA},
+                                  {'name': 't', 'input_schema': _SCHEMA}],
+                         ids=['mcp1-object', 'mcp2-object', 'json-dict', 'snake-dict'])
+def test_tool_input_schema_is_version_compatible(tool):
+    assert _tool_input_schema(tool) == _SCHEMA
+
+
+def test_missing_schema_is_reported_as_null_and_keeps_team_pagination_format():
+    """Schema thiếu vẫn hiện `null` ở G02 (để reviewer thấy); G08 giữ format chung của nhóm."""
+    out = collect_with_tools([ToolV2(n, None) for n in ALL_TOOLS])
+    assert all(v is None for v in out['G02']['allowlist_input_schemas'].values())
+    assert out['G08']['pagination_continuation'] == 'NOT_SUPPORTED_BY_TOOL_SCHEMA'

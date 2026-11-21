@@ -3,7 +3,13 @@
 Điểm vào:
 - `execute_approved_action(action, approval, ...)`  thực thi MỘT revision đã được duyệt, đúng một lần.
 - `reconcile_unknown(action, ...)`                 đối soát một lần ghi không rõ kết quả bằng read-back (thuần đọc).
-- `reconcile_attempt(store, attempt_id, ...)`      chạy lại đối soát cho attempt UNKNOWN_RESULT (sau crash / kiểm lại).
+- `reconcile_attempt(store, attempt_id, ...)`      chạy lại đối soát cho attempt UNKNOWN_RESULT (sau crash / kiểm lại),
+                                                   hoặc PARTIAL_SUCCESS đang NEEDS_MANUAL_CHECK (WI-18, D18).
+- `reconcile_execution(store, action_id=, revision=, request_fingerprint=, ...)`  facade Contracts §7 (WI-18).
+
+G08 (WI-18): mọi kết luận đối soát kèm chẩn đoán an toàn trong trace RECONCILED (vd. 'READ_ERROR:RATE_LIMITED',
+'FIELD_MISMATCH:[cycle_id]'). Giới hạn đã biết (G06, ngoài phạm vi WI-18): MCP 0.1.5 đọc `cycle_id = null` cho item
+đã ở trong cycle → ATTACH_CYCLE / CREATE kèm cycle trên Plane thật dừng an toàn ở NEEDS_MANUAL_CHECK.
 
 Quy tắc an toàn (SPEC §6.1, §7.2, §8, §9; Contracts §7; D20, D25) — fail-closed (L-1):
 1. Dependency contract với F06: F06 backend (nguồn Approval đáng tin) PHẢI lưu action (status APPROVED) và Approval
@@ -299,11 +305,22 @@ def _readback_payload(payload: WritePayload, *, partial: bool) -> WritePayload:
     return payload
 
 
-def read_back(action: ProposedAction, plane_work_item_id: str, *, read_adapter: ReadAdapterSource,
-              partial: bool = False, timeout_s: float = DEFAULT_READ_TIMEOUT_S,
-              fingerprint_fn: FingerprintFn = compute_work_item_fingerprint,
-              clock: Clock | None = None) -> tuple[ReadbackResult, ExecutionStep]:
-    """Đọc lại item sau khi ghi → (ReadbackResult, step READBACK). Lệch/không đọc được → step UNKNOWN."""
+def _read_failure_code(read: ToolResult[Any] | None) -> str:
+    """Mã chẩn đoán an toàn cho một lần đọc không dùng được (G08): không chứa message/response thô."""
+    if read is None:
+        return 'READ_EXCEPTION'
+    if read.status == 'ERROR':
+        return f'READ_ERROR:{(read.error_code or ErrorCode.UPSTREAM_ERROR).value}'
+    return 'READ_INCOMPLETE'
+
+
+def _field_mismatch(fields: list[str]) -> str:
+    return f'FIELD_MISMATCH:[{",".join(fields)}]'
+
+
+def _read_back_detail(action: ProposedAction, plane_work_item_id: str, *, read_adapter: ReadAdapterSource,
+                      partial: bool, timeout_s: float, fingerprint_fn: FingerprintFn,
+                      clock: Clock | None) -> tuple[ReadbackResult, ExecutionStep, list[str]]:
     payload = _readback_payload(action.payload, partial=partial)
     try:
         with _open_reader(read_adapter) as reader:
@@ -314,7 +331,8 @@ def read_back(action: ProposedAction, plane_work_item_id: str, *, read_adapter: 
         read = None
     if read is None or read.status != 'SUCCESS' or read.data is None:
         rb = ReadbackResult(confirmed=None, plane_work_item_id=plane_work_item_id, checked_at=_now_from(clock))
-        return rb, ExecutionStep(step='READBACK', status='UNKNOWN', error_code=ErrorCode.UNKNOWN_WRITE_RESULT)
+        return (rb, ExecutionStep(step='READBACK', status='UNKNOWN', error_code=ErrorCode.UNKNOWN_WRITE_RESULT),
+                [_read_failure_code(read)])
     bad = readback_mismatches(read.data, payload)
     if read.data.work_item_id != plane_work_item_id:
         bad.append('work_item_id')  # đọc lại phải đúng object vừa ghi, không chỉ "nội dung giống"
@@ -324,7 +342,77 @@ def read_back(action: ProposedAction, plane_work_item_id: str, *, read_adapter: 
                         observed_fingerprint=fingerprint_fn(read.data), checked_at=_now_from(clock))
     step = (ExecutionStep(step='READBACK', status='SUCCESS') if not bad else
             ExecutionStep(step='READBACK', status='UNKNOWN', error_code=ErrorCode.UNKNOWN_WRITE_RESULT))
+    return rb, step, ([_field_mismatch(bad)] if bad else ['MATCHED'])
+
+
+def read_back(action: ProposedAction, plane_work_item_id: str, *, read_adapter: ReadAdapterSource,
+              partial: bool = False, timeout_s: float = DEFAULT_READ_TIMEOUT_S,
+              fingerprint_fn: FingerprintFn = compute_work_item_fingerprint,
+              clock: Clock | None = None) -> tuple[ReadbackResult, ExecutionStep]:
+    """Đọc lại item sau khi ghi → (ReadbackResult, step READBACK). Lệch/không đọc được → step UNKNOWN."""
+    rb, step, _ = _read_back_detail(action, plane_work_item_id, read_adapter=read_adapter, partial=partial,
+                                    timeout_s=timeout_s, fingerprint_fn=fingerprint_fn, clock=clock)
     return rb, step
+
+
+def _reconcile_detail(action: ProposedAction, *, read_adapter: ReadAdapterSource, started_at: datetime,
+                      plane_work_item_id: str | None,
+                      write_steps: list[ExecutionStep] | tuple[ExecutionStep, ...],
+                      timeout_s: float, fingerprint_fn: FingerprintFn, clock: Clock | None,
+                      clock_skew: timedelta) -> tuple[ReadbackResult, list[str]]:
+    """Lõi của reconcile_unknown: (ReadbackResult, chẩn đoán). Chẩn đoán (WI-18, G08) là mã lý do an toàn:
+    MATCHED | UNCHANGED_SINCE_APPROVAL | NO_CANDIDATE | AMBIGUOUS_CANDIDATES | IDENTITY_MISMATCH | IDENTITY_UNPROVEN |
+    READ_ERROR:<ErrorCode> | READ_INCOMPLETE | FIELD_MISMATCH:[<trường>,...]."""
+    payload = action.payload
+    any_write_ok = _write_step_succeeded(write_steps)
+    now = _now_from(clock)
+
+    def result(status: ReconciliationStatus, confirmed: bool | None, diag: str, wid: str | None = None,
+               fp: str | None = None) -> tuple[ReadbackResult, list[str]]:
+        return ReadbackResult(confirmed=confirmed, plane_work_item_id=wid, observed_fingerprint=fp, checked_at=now,
+                              reconciliation_status=status), [diag]
+
+    with _open_reader(read_adapter) as reader:
+        if isinstance(payload, CreateWorkItemPayload) and plane_work_item_id is None:
+            res = reader.search_work_items(project_id=action.project_id, query=payload.title, timeout_s=timeout_s)
+            if res.status != 'SUCCESS' or res.data is None or not res.data.complete:
+                return result('NEEDS_MANUAL_CHECK', None, _read_failure_code(res))
+            floor = started_at - clock_skew
+            want = payload.title.strip()
+            external_id = f'{action.action_id}:{action.revision}'
+            cands = [i for i in res.data.items if i.external_source == EXTERNAL_SOURCE
+                     and i.external_id == external_id and i.title.strip() == want and i.created_at >= floor]
+            if len(cands) != 1:
+                return result('NEEDS_MANUAL_CHECK', None, 'NO_CANDIDATE' if not cands else 'AMBIGUOUS_CANDIDATES')
+            item = cands[0]
+            fp = fingerprint_fn(item)
+            bad = readback_mismatches(item, payload)  # type: ignore[arg-type]  # cùng trường với WorkItemDetail
+            if not bad:
+                return result('SUCCESS', True, 'MATCHED', item.work_item_id, fp)
+            # item có thật: tuyệt đối không tạo lại
+            return result('NEEDS_MANUAL_CHECK', False, _field_mismatch(bad), item.work_item_id, fp)
+
+        wid = plane_work_item_id or _target_work_item_id(payload)
+        read = reader.get_work_item(project_id=action.project_id, work_item_id=wid, timeout_s=timeout_s)
+
+    if read.status != 'SUCCESS' or read.data is None:
+        return result('NEEDS_MANUAL_CHECK', None, _read_failure_code(read), wid)
+    if read.data.work_item_id != wid:
+        return result('NEEDS_MANUAL_CHECK', None, 'IDENTITY_MISMATCH', wid)
+    # Earlier reconciliations could persist a title match as the item ID.
+    if (isinstance(payload, CreateWorkItemPayload)
+            and not any(s.step == 'CREATE' and s.status == 'SUCCESS' for s in write_steps)
+            and (read.data.external_source != EXTERNAL_SOURCE
+                 or read.data.external_id != f'{action.action_id}:{action.revision}')):
+        return result('NEEDS_MANUAL_CHECK', None, 'IDENTITY_UNPROVEN')
+    fp = fingerprint_fn(read.data)
+    bad = readback_mismatches(read.data, payload)
+    if not bad:
+        return result('SUCCESS', True, 'MATCHED', wid, fp)
+    if (not isinstance(payload, CreateWorkItemPayload) and not any_write_ok
+            and action.before_state_fingerprint is not None and fp == action.before_state_fingerprint):
+        return result('RETRY_ALLOWED', False, 'UNCHANGED_SINCE_APPROVAL', wid, fp)
+    return result('NEEDS_MANUAL_CHECK', False, _field_mismatch(bad), wid, fp)
 
 
 def reconcile_unknown(action: ProposedAction, *, read_adapter: ReadAdapterSource, started_at: datetime,
@@ -334,60 +422,20 @@ def reconcile_unknown(action: ProposedAction, *, read_adapter: ReadAdapterSource
                       fingerprint_fn: FingerprintFn = compute_work_item_fingerprint,
                       clock: Clock | None = None,
                       clock_skew: timedelta = DEFAULT_CLOCK_SKEW) -> ReadbackResult:
-    """Đối soát lần ghi UNKNOWN bằng read-back (CHỈ đọc, không bao giờ ghi lại).
+    """Đối soát lần ghi UNKNOWN (hoặc PARTIAL cần kiểm tra lại) bằng read-back (CHỈ đọc, không bao giờ ghi lại).
 
     Trả ReadbackResult với reconciliation_status ∈ {'SUCCESS','RETRY_ALLOWED','NEEDS_MANUAL_CHECK'}:
-    - SUCCESS            trạng thái trên Plane khớp payload.
+    - SUCCESS            trạng thái trên Plane khớp ĐỦ payload (CREATE kèm cycle: phải có cả cycle_id).
     - RETRY_ALLOWED      chứng minh được CHƯA ghi gì: UPDATE/ASSIGN/ATTACH item vẫn y hệt before_state_fingerprint VÀ
                          không step ghi nào báo SUCCESS. CREATE KHÔNG BAO GIỜ RETRY_ALLOWED: không thấy item theo
                          title không phải bằng chứng (PR-1). Retry vẫn phải qua revision + approval mới.
     - NEEDS_MANUAL_CHECK mọi trường hợp còn lại (đọc lỗi/thiếu, nhiều ứng viên, item tồn tại nhưng lệch, ...).
+    Lý do chi tiết (chẩn đoán) được `reconcile_attempt` ghi vào trace RECONCILED.
     """
-    payload = action.payload
-    any_write_ok = _write_step_succeeded(write_steps)
-    now = _now_from(clock)
-
-    def result(status: ReconciliationStatus, confirmed: bool | None, wid: str | None = None,
-               fp: str | None = None) -> ReadbackResult:
-        return ReadbackResult(confirmed=confirmed, plane_work_item_id=wid, observed_fingerprint=fp, checked_at=now,
-                              reconciliation_status=status)
-
-    with _open_reader(read_adapter) as reader:
-        if isinstance(payload, CreateWorkItemPayload) and plane_work_item_id is None:
-            res = reader.search_work_items(project_id=action.project_id, query=payload.title, timeout_s=timeout_s)
-            if res.status != 'SUCCESS' or res.data is None or not res.data.complete:
-                return result('NEEDS_MANUAL_CHECK', None)
-            floor = started_at - clock_skew
-            want = payload.title.strip()
-            external_id = f'{action.action_id}:{action.revision}'
-            cands = [i for i in res.data.items if i.external_source == EXTERNAL_SOURCE
-                     and i.external_id == external_id and i.title.strip() == want and i.created_at >= floor]
-            if len(cands) != 1:
-                return result('NEEDS_MANUAL_CHECK', None)
-            item = cands[0]
-            fp = fingerprint_fn(item)
-            if not readback_mismatches(item, payload):  # type: ignore[arg-type]  # cùng trường với WorkItemDetail
-                return result('SUCCESS', True, item.work_item_id, fp)
-            return result('NEEDS_MANUAL_CHECK', False, item.work_item_id, fp)  # item có thật: tuyệt đối không tạo lại
-
-        wid = plane_work_item_id or _target_work_item_id(payload)
-        read = reader.get_work_item(project_id=action.project_id, work_item_id=wid, timeout_s=timeout_s)
-
-    if read.status != 'SUCCESS' or read.data is None or read.data.work_item_id != wid:
-        return result('NEEDS_MANUAL_CHECK', None, wid)
-    # Earlier reconciliations could persist a title match as the item ID.
-    if (isinstance(payload, CreateWorkItemPayload)
-            and not any(s.step == 'CREATE' and s.status == 'SUCCESS' for s in write_steps)
-            and (read.data.external_source != EXTERNAL_SOURCE
-                 or read.data.external_id != f'{action.action_id}:{action.revision}')):
-        return result('NEEDS_MANUAL_CHECK', None)
-    fp = fingerprint_fn(read.data)
-    if not readback_mismatches(read.data, payload):
-        return result('SUCCESS', True, wid, fp)
-    if (not isinstance(payload, CreateWorkItemPayload) and not any_write_ok
-            and action.before_state_fingerprint is not None and fp == action.before_state_fingerprint):
-        return result('RETRY_ALLOWED', False, wid, fp)
-    return result('NEEDS_MANUAL_CHECK', False, wid, fp)
+    rb, _ = _reconcile_detail(action, read_adapter=read_adapter, started_at=started_at,
+                              plane_work_item_id=plane_work_item_id, write_steps=write_steps, timeout_s=timeout_s,
+                              fingerprint_fn=fingerprint_fn, clock=clock, clock_skew=clock_skew)
+    return rb
 
 
 # ============================================================================ kết quả service
@@ -624,6 +672,7 @@ def execute_approved_action(
     steps = list(write.steps)
     status, error_code, wid = write.status, write.error_code, write.plane_work_item_id
     readback: ReadbackResult | None = None
+    rb_diag: list[str] = []
     partial = status == ExecutionAttemptStatus.PARTIAL_SUCCESS
     if status in (ExecutionAttemptStatus.SUCCESS, ExecutionAttemptStatus.PARTIAL_SUCCESS) and wid:
         adapter_rb = next((s for s in steps if s.step == 'READBACK'), None)
@@ -631,8 +680,9 @@ def execute_approved_action(
             readback = ReadbackResult(confirmed=adapter_rb.status == 'SUCCESS', plane_work_item_id=wid,
                                       checked_at=clock())
         else:
-            readback, rb_step = read_back(claim.action, wid, read_adapter=read_adapter, partial=partial,
-                                          timeout_s=read_timeout_s, fingerprint_fn=fingerprint_fn, clock=clock)
+            readback, rb_step, rb_diag = _read_back_detail(claim.action, wid, read_adapter=read_adapter,
+                                                           partial=partial, timeout_s=read_timeout_s,
+                                                           fingerprint_fn=fingerprint_fn, clock=clock)
             steps.append(rb_step)
             if not partial:  # SUCCESS + read-back lệch/không đọc được → UNKNOWN_RESULT → đối soát
                 status = derive_status(steps)
@@ -656,7 +706,7 @@ def execute_approved_action(
         execution = store.record_reconciliation(
             claim.attempt_id, ctx=ctx,
             readback=readback.model_copy(update={'reconciliation_status': 'NEEDS_MANUAL_CHECK'}),
-            expect_action_status=ActionStatus.PARTIAL_SUCCESS)
+            expect_action_status=ActionStatus.PARTIAL_SUCCESS, diagnostic=rb_diag or None)
 
     return outcome('EXECUTED', execution=execution, write_result=write, validation=validation)
 
@@ -668,7 +718,11 @@ def reconcile_attempt(store: ExecutorStore, attempt_id: str, *, read_adapter: Re
                       clock_skew: timedelta = DEFAULT_CLOCK_SKEW,
                       worker_confirmed_stopped: bool = False) -> Execution:
     """UNKNOWN_RESULT → RECONCILING → reconcile_unknown (CHỈ đọc) → record_reconciliation. Gọi lại được (sau crash,
-    hoặc kiểm lại NEEDS_MANUAL_CHECK); mỗi lần là một sự kiện RECONCILED mới. Không bao giờ ghi Plane.
+    hoặc kiểm lại NEEDS_MANUAL_CHECK); mỗi lần là một sự kiện RECONCILED mới (kèm `diagnostic`). Không bao giờ ghi Plane.
+
+    WI-18 (quyết định A, D18): attempt PARTIAL_SUCCESS mà action đang NEEDS_MANUAL_CHECK cũng đối soát lại được — so
+    với ĐỦ payload: khớp (vd. người vận hành đã gắn cycle thủ công) → SUCCESS; còn lại → NEEDS_MANUAL_CHECK. Action
+    PARTIAL_SUCCESS đã xác nhận bị từ chối: bước thiếu đi qua ProposedAction ATTACH_CYCLE mới + F07/F06.
 
     Set worker_confirmed_stopped only after an operator has confirmed that the claiming worker has exited.
     This closes its unfinished claim as UNKNOWN_RESULT and resumes read-only reconciliation.
@@ -698,18 +752,20 @@ def reconcile_attempt(store: ExecutorStore, attempt_id: str, *, read_adapter: Re
     execution, before, rnd = store._begin_reconciliation(attempt_id, ctx=ctx)
     try:
         try:
-            rb = reconcile_unknown(before, read_adapter=read_adapter, started_at=execution.started_at,
-                                   plane_work_item_id=execution.plane_work_item_id, write_steps=execution.steps,
-                                   timeout_s=timeout_s, fingerprint_fn=fingerprint_fn, clock=clock,
-                                   clock_skew=clock_skew)
+            rb, diag = _reconcile_detail(before, read_adapter=read_adapter, started_at=execution.started_at,
+                                         plane_work_item_id=execution.plane_work_item_id,
+                                         write_steps=execution.steps, timeout_s=timeout_s,
+                                         fingerprint_fn=fingerprint_fn, clock=clock, clock_skew=clock_skew)
         except Exception as exc:  # noqa: BLE001 — đọc lỗi bất ngờ: không kết luận được → NEEDS_MANUAL_CHECK
             logger.warning('F08 đối soát ném %s → NEEDS_MANUAL_CHECK', type(exc).__name__)
             rb = ReadbackResult(confirmed=None, plane_work_item_id=execution.plane_work_item_id, checked_at=clock(),
                                 reconciliation_status='NEEDS_MANUAL_CHECK')
+            diag = [f'RECONCILE_EXCEPTION:{type(exc).__name__}']
         # CAS + fencing: chỉ ghi nếu action VẪN RECONCILING VÀ vòng của mình vẫn là vòng hiện tại; ngược lại nhận
         # Execution ĐÃ LƯU (của bên thắng / của vòng mới), không ghi gì
         return store._record_reconciliation(attempt_id, readback=rb, ctx=ctx,
-                                            expect_action_status=ActionStatus.RECONCILING, round=rnd)
+                                            expect_action_status=ActionStatus.RECONCILING, round=rnd,
+                                            diagnostic=diag)
     except BaseException:
         if before.status != ActionStatus.RECONCILING:
             try:
@@ -720,10 +776,35 @@ def reconcile_attempt(store: ExecutorStore, attempt_id: str, *, read_adapter: Re
         raise
 
 
+def reconcile_execution(store: ExecutorStore, *, action_id: str, revision: int, request_fingerprint: str,
+                        read_adapter: ReadAdapterSource, ctx: TraceContext | None = None,
+                        fingerprint_fn: FingerprintFn = compute_work_item_fingerprint,
+                        timeout_s: float = DEFAULT_READ_TIMEOUT_S, clock: Clock | None = None,
+                        clock_skew: timedelta = DEFAULT_CLOCK_SKEW) -> Execution:
+    """Facade theo Contracts v1.4 §7: reconcile_unknown(action_id, revision, request_fingerprint, Plane read access).
+
+    Tra claim của (action_id, revision); `request_fingerprint` phải khớp ĐÚNG fingerprint đã lưu trước WRITE (cả ở
+    claim lẫn attempt) — lệch nghĩa là caller đang đối soát một request khác → StoreError, không đổi gì, không đọc
+    Plane. Khớp → `reconcile_attempt` (CHỈ đọc, fencing, CAS như thường)."""
+    _check_timeout(timeout_s, 'timeout_s')
+    if not isinstance(request_fingerprint, str) or not request_fingerprint:
+        raise StoreError(ErrorCode.VALIDATION_FAILED, 'request_fingerprint bắt buộc')
+    claim = store.get_claim(action_id, revision)
+    if claim is None:
+        raise StoreError(ErrorCode.NOT_FOUND, 'không có execution claim cho (action_id, revision)')
+    execution = store.get_execution(claim['attempt_id'])
+    if (execution is None or claim['request_fingerprint'] != request_fingerprint
+            or execution.request_fingerprint != request_fingerprint):
+        raise StoreError(ErrorCode.VALIDATION_FAILED, 'request_fingerprint không khớp request đã claim')
+    return reconcile_attempt(store, claim['attempt_id'], read_adapter=read_adapter, ctx=ctx,
+                             fingerprint_fn=fingerprint_fn, timeout_s=timeout_s, clock=clock, clock_skew=clock_skew)
+
+
 __all__ = [
     'PlaneReadAdapter', 'WriteAdapter', 'ReadAdapterSource', 'RevalidateFn', 'FingerprintFn', 'ReconciliationStatus',
     'OutcomeKind', 'ExecutionOutcome', 'GuardResult', 'TrustedStateMissing', 'compute_work_item_fingerprint',
     'baseline_approval_checks',
-    'check_pre_write', 'read_back', 'reconcile_unknown', 'reconcile_attempt', 'execute_approved_action',
+    'check_pre_write', 'read_back', 'reconcile_unknown', 'reconcile_attempt', 'reconcile_execution',
+    'execute_approved_action',
     'new_trace_context', 'DEFAULT_WRITE_TIMEOUT_S', 'DEFAULT_READ_TIMEOUT_S',
 ]

@@ -194,6 +194,10 @@ _REOPENABLE_ACTION_STATUSES = frozenset({ActionStatus.RETRY_ALLOWED.value, Actio
 """Trạng thái của một revision ĐÃ claim cho phép revision mới cùng action_id được claim: chứng minh chưa ghi gì."""
 _RECONCILABLE_ACTION_STATUSES = frozenset({ActionStatus.UNKNOWN_RESULT, ActionStatus.RECONCILING,
                                            ActionStatus.NEEDS_MANUAL_CHECK})
+_RECONCILABLE_PARTIAL_ACTION_STATUSES = frozenset({ActionStatus.NEEDS_MANUAL_CHECK, ActionStatus.RECONCILING})
+"""WI-18 (quyết định A, D18): attempt PARTIAL_SUCCESS chỉ được đối soát lại khi action đang NEEDS_MANUAL_CHECK (read-back
+lệch phần đã ghi) — hoặc RECONCILING (tham gia lại vòng sau crash). Action PARTIAL_SUCCESS đã xác nhận thì KHÔNG: bước
+thiếu (ATTACH_CYCLE) phải đi qua ProposedAction mới + F07/F06, F08 không tự sinh proposal."""
 _RECONCILE_TO_ACTION_STATUS = {
     'SUCCESS': ActionStatus.SUCCESS,
     'RETRY_ALLOWED': ActionStatus.RETRY_ALLOWED,
@@ -666,8 +670,9 @@ class ExecutorStore:
     def _begin_reconciliation(self, attempt_id: str, *,
                              ctx: TraceContext) -> tuple[Execution, ProposedAction, ReconcileRound]:
         """NGUYÊN TỬ (một BEGIN IMMEDIATE): kiểm tra attempt UNKNOWN_RESULT + action ∈ {UNKNOWN_RESULT, RECONCILING,
-        NEEDS_MANUAL_CHECK}; cấp/nhận fencing token của VÒNG đối soát; chuyển action → RECONCILING; ghi trace. Lỗi bất
-        kỳ → rollback (không cấp token, không đổi trạng thái).
+        NEEDS_MANUAL_CHECK} — hoặc (WI-18) attempt PARTIAL_SUCCESS + action ∈ {NEEDS_MANUAL_CHECK, RECONCILING}; cấp/nhận
+        fencing token của VÒNG đối soát; chuyển action → RECONCILING; ghi trace. Lỗi bất kỳ → rollback (không cấp token,
+        không đổi trạng thái).
 
         Vòng (fencing token = ReconcileRound):
         - action UNKNOWN_RESULT / NEEDS_MANUAL_CHECK → RECONCILING: MỞ VÒNG MỚI, generation = max + 1 (đơn điệu, không
@@ -679,10 +684,15 @@ class ExecutorStore:
         now = self._now()
         with self.transaction() as db:
             execution = self._load_execution(db, attempt_id)
-            if execution.status != ExecutionAttemptStatus.UNKNOWN_RESULT:
-                raise StoreError(ErrorCode.VALIDATION_FAILED, 'chỉ đối soát attempt UNKNOWN_RESULT')
+            if execution.status == ExecutionAttemptStatus.UNKNOWN_RESULT:
+                allowed = _RECONCILABLE_ACTION_STATUSES
+            elif execution.status == ExecutionAttemptStatus.PARTIAL_SUCCESS:
+                allowed = _RECONCILABLE_PARTIAL_ACTION_STATUSES
+            else:
+                raise StoreError(ErrorCode.VALIDATION_FAILED,
+                                 'chỉ đối soát attempt UNKNOWN_RESULT hoặc PARTIAL_SUCCESS cần kiểm tra')
             action = self._load_action(db, execution.action_id, execution.revision)
-            if action.status not in _RECONCILABLE_ACTION_STATUSES:
+            if action.status not in allowed:
                 raise StoreError(ErrorCode.VALIDATION_FAILED,
                                  f'action đã ở trạng thái {action.status.value}, không đối soát lại')
             rnd = self._current_round(db, action.action_id, action.revision)
@@ -699,6 +709,7 @@ class ExecutorStore:
             self._insert_trace(db, self._event(
                 f'f08:{action.action_id}:r{action.revision}:reconciling:{uuid.uuid4().hex}', now, ctx, action,
                 {'phase': 'RECONCILING', 'revision': action.revision, 'attempt_id': attempt_id,
+                 'attempt_status': execution.status.value,
                  'previous_status': action.status.value, 'round_generation': rnd.generation,
                  'round_joined': joined}))
         return execution, action, rnd
@@ -718,18 +729,24 @@ class ExecutorStore:
             return cur.rowcount == 1
 
     def record_reconciliation(self, attempt_id: str, *, readback: ReadbackResult, ctx: TraceContext,
-                              expect_action_status: ActionStatus) -> Execution:
+                              expect_action_status: ActionStatus,
+                              diagnostic: list[str] | None = None) -> Execution:
         """API công khai: ghi kết quả đối soát NGOÀI vòng (vd. PARTIAL_SUCCESS có read-back lệch, ngay sau WRITE trong
         cùng execute_approved_action). Kết quả của một vòng đối soát (expect RECONCILING) KHÔNG được ghi qua đây — chỉ qua
         `executor.service.reconcile_attempt`, nơi token và read-back được sinh trong cùng một lời gọi (R9)."""
         if ActionStatus(expect_action_status) == ActionStatus.RECONCILING:
             raise ValueError('kết quả vòng đối soát chỉ được ghi qua executor.service.reconcile_attempt')
         return self._record_reconciliation(attempt_id, readback=readback, ctx=ctx,
-                                           expect_action_status=expect_action_status, round=None)
+                                           expect_action_status=expect_action_status, round=None,
+                                           diagnostic=diagnostic)
 
     def _record_reconciliation(self, attempt_id: str, *, readback: ReadbackResult, ctx: TraceContext,
-                               expect_action_status: ActionStatus, round: ReconcileRound | None) -> Execution:
+                               expect_action_status: ActionStatus, round: ReconcileRound | None,
+                               diagnostic: list[str] | None = None) -> Execution:
         """NỘI BỘ. Ghi kết quả đối soát cho attempt ĐÃ kết thúc (thường UNKNOWN_RESULT/PARTIAL_SUCCESS).
+
+        `diagnostic` (WI-18, G08): mã lý do an toàn (vd. 'READ_ERROR:RATE_LIMITED', 'FIELD_MISMATCH:[cycle_id]') — chỉ
+        ghi vào payload trace RECONCILED (không chứa giá trị trường, token hay response thô).
 
         attempt.status giữ nguyên (lịch sử thật của lần ghi); action.status theo readback.reconciliation_status.
         RETRY_ALLOWED không mở lại claim: retry cần revision + approval mới.
@@ -770,13 +787,16 @@ class ExecutorStore:
             self._update_execution(db, updated, expect_status=current.status.value)
             seq = db.execute("SELECT COUNT(*) FROM trace_events WHERE event_id LIKE ?",
                              (f'f08:{attempt_id}:reconciled:%',)).fetchone()[0] + 1
-            event = self._event(f'f08:{attempt_id}:reconciled:{seq}', now, ctx, action, {
+            body: dict[str, Any] = {
                 'phase': 'RECONCILED', 'attempt_id': attempt_id, 'revision': action.revision,
                 'attempt_status': current.status.value, 'confirmed': readback.confirmed,
                 'reconciliation_status': readback.reconciliation_status,
                 'plane_work_item_id': updated.plane_work_item_id,
                 'round_generation': round.generation if round else None,
-            })
+            }
+            if diagnostic:
+                body['diagnostic'] = [str(d) for d in diagnostic]
+            event = self._event(f'f08:{attempt_id}:reconciled:{seq}', now, ctx, action, body)
             self._insert_trace(db, event)
             self._insert_audit(db, AuditEvent(
                 audit_id=f'audit:{attempt_id}:{AuditType.RECONCILED.value}:{seq}', event_id=event.event_id,

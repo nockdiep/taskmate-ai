@@ -4,7 +4,8 @@ Chạy (cần token thật — người có quyền quyết định chạy; scri
     pip install -r plane/requirements-live.txt
     set PLANE_API_KEY / PLANE_WORKSPACE_SLUG / PLANE_MCP_SERVER_VERSION (+ PLANE_API_HOST_URL nếu cần)
     python -m plane.gate_check --project-identifier SBX --out fixtures/gate_run_<ngày>.json \
-        [--expect-projects N --expect-members N] [--skip-invalid-token]
+        [--expect-projects N --expect-members N] [--skip-invalid-token] \
+        [--forbidden-project-id ID] [--rate-limit-probe N]   # G08 403/429 — opt-in, mặc định tắt (WI-18)
 
 Script chỉ GHI NHẬN quan sát (OBSERVED / NOT_TESTED / ERROR); không tự kết luận PASS. Reviewer đối chiếu với
 SPEC §9.2 và cập nhật ADR-001. Đầu ra không chứa email, tên hiển thị hay token (chỉ ID, số đếm, kiểu dữ liệu).
@@ -36,6 +37,46 @@ from plane.mcp_read_adapter import (
 GATE_READ_TOOLS: frozenset[str] = READ_TOOL_ALLOWLIST | {'get_user'}
 INVALID_TOKEN = 'taskmate-gate-invalid-token'  # cố ý sai, dùng cho G08/401
 SCHEMA = 'wi07.gate_run.v1'
+RATE_LIMIT_PROBE_MAX = 60
+"""Trần cứng số request của probe 429 (WI-18, quyết định C). Probe opt-in, chỉ gọi `get_user` (đọc), dừng ở lỗi đầu tiên."""
+RATE_LIMIT_PROBE_TOOL = 'get_user'
+
+
+def _check_probe_count(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= RATE_LIMIT_PROBE_MAX:
+        raise ValueError(f'rate_limit_probe phải là số nguyên trong [1, {RATE_LIMIT_PROBE_MAX}]')
+    return value
+
+
+async def g08_forbidden_probe(session: AllowlistedSession, project_id: str) -> dict[str, Any]:
+    """403 (G08): đọc `list_states` của một project mà token KHÔNG có quyền (người chạy chỉ định). Chỉ ghi mã lỗi."""
+    data, err = await _json_call(session, 'list_states', {'project_id': project_id})
+    return {'status': 'OBSERVED', 'tool': 'list_states', 'error': err,
+            'unexpected_data': data is not None}  # có data = token đọc được project đó → không phải ca 403
+
+
+async def g08_rate_limit_probe(session: AllowlistedSession, max_requests: int) -> dict[str, Any]:
+    """429 (G08): gửi TUẦN TỰ tối đa `max_requests` (≤ RATE_LIMIT_PROBE_MAX) lời gọi đọc `get_user`; DỪNG NGAY ở 429
+    đầu tiên (hoặc lỗi khác đầu tiên). Không song song, không retry. Không có 429 trong giới hạn ≠ Plane không giới hạn."""
+    max_requests = _check_probe_count(max_requests)  # type: ignore[assignment]
+    sent = 0
+    first_429_at: int | None = None
+    stop_reason = 'LIMIT_REACHED_NO_429'
+    other_error: str | None = None
+    for i in range(1, max_requests + 1):  # type: ignore[operator]
+        sent = i
+        _, err = await _json_call(session, RATE_LIMIT_PROBE_TOOL)
+        if err == 'RATE_LIMITED':
+            first_429_at, stop_reason = i, 'RATE_LIMITED'
+            break
+        if err is not None:
+            other_error, stop_reason = err, 'OTHER_ERROR'
+            break
+    return {'status': 'OBSERVED', 'tool': RATE_LIMIT_PROBE_TOOL, 'max_requests': max_requests,
+            'requests_sent': sent, 'first_429_at': first_429_at, 'stop_reason': stop_reason,
+            'other_error': other_error}
 
 
 async def _json_call(session: AllowlistedSession, tool: str, args: dict[str, Any] | None = None,
@@ -58,6 +99,17 @@ async def _json_call(session: AllowlistedSession, tool: str, args: dict[str, Any
         return data, None
     code = classify_error_text(text)
     return None, code.value if code else 'UNPARSEABLE'
+
+
+def _tool_input_schema(tool: Any) -> Any:
+    """Input schema của một tool từ `list_tools`, tương thích mọi phiên bản SDK `mcp`:
+    - mcp < 2: `Tool.inputSchema`; mcp >= 2: `Tool.input_schema` (alias JSON vẫn là "inputSchema").
+    - dict (JSON thô): khóa "inputSchema" (chuẩn giao thức) hoặc "input_schema"."""
+    if isinstance(tool, dict):
+        value = tool.get('inputSchema')
+        return value if value is not None else tool.get('input_schema')
+    value = getattr(tool, 'input_schema', None)
+    return value if value is not None else getattr(tool, 'inputSchema', None)
 
 
 def _shape(raw: Any) -> dict[str, Any]:
@@ -110,8 +162,13 @@ async def collect(
     max_details: int = 10,
     expect_projects: int | None = None,
     expect_members: int | None = None,
+    forbidden_project_id: str | None = None,
+    rate_limit_probe: int | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> dict[str, Any]:
+    rate_limit_probe = _check_probe_count(rate_limit_probe)
+    if forbidden_project_id is not None and (not isinstance(forbidden_project_id, str) or not forbidden_project_id):
+        raise ValueError('forbidden_project_id phải là chuỗi không rỗng')
     out: dict[str, Any] = {'schema': SCHEMA, 'run_at': clock().isoformat().replace('+00:00', 'Z'),
                            'mode': 'LIVE_READ_ONLY', 'verdicts': 'NOT_COMPUTED: reviewer quyết định theo SPEC §9.2'}
 
@@ -126,7 +183,7 @@ async def collect(
     for t in tools:
         name = getattr(t, 'name', None) or (t.get('name') if isinstance(t, dict) else None)
         if name in READ_TOOL_ALLOWLIST:
-            schemas[name] = getattr(t, 'inputSchema', None) or (t.get('inputSchema') if isinstance(t, dict) else None)
+            schemas[name] = _tool_input_schema(t)
     out['G02'] = {'status': 'OBSERVED', 'tool_count': len(names), 'tools': names,
                   'allowlist_missing': sorted(READ_TOOL_ALLOWLIST - set(names)),
                   'allowlist_input_schemas': schemas,
@@ -192,8 +249,11 @@ async def collect(
             g08['invalid_token'] = f'STARTUP:{type(exc).__name__}'
     else:
         g08['invalid_token'] = 'NOT_TESTED'
-    g08['forbidden_403'] = 'NOT_TESTED: cần project mà token không có quyền'
-    g08['rate_limited_429'] = 'NOT_TESTED: không cố ý gây quá tải'
+    if forbidden_project_id is not None:
+        g08['forbidden_403'] = await g08_forbidden_probe(session, forbidden_project_id)
+    else:
+        g08['forbidden_403'] = 'NOT_TESTED: cần project mà token không có quyền (--forbidden-project-id)'
+    g08['rate_limited_429'] = 'NOT_TESTED: không cố ý gây quá tải (opt-in --rate-limit-probe N)'
     g08['pagination_continuation'] = ('NOT_SUPPORTED_BY_TOOL_SCHEMA' if not any(
         'cursor' in json.dumps(s or {}) or 'page' in json.dumps(s or {}) for s in schemas.values()) else 'SCHEMA_HAS_PAGING')
     out['G08'] = g08
@@ -215,6 +275,10 @@ async def collect(
                   'past_timestamps_settable': 'NOT_TESTED: cần WRITE (G05/F08)',
                   'can_create_duplicate_display_name': 'NOT_TESTED: cần đổi tên tài khoản (thao tác ngoài API đọc)'}
 
+    # G08 429 (opt-in) — sau mọi phép đo khác để giới hạn tốc độ (nếu bị chạm) không ảnh hưởng G03/G04/G09
+    if rate_limit_probe is not None:
+        out['G08']['rate_limited_429'] = await g08_rate_limit_probe(session, rate_limit_probe)
+
     # G08 timeout phía client — chạy CUỐI: hủy một request đang bay, không dùng session sau đó nữa
     _, to = await _json_call(session, 'get_projects', timeout_s=0.001)
     out['G08']['client_timeout'] = to
@@ -230,7 +294,15 @@ async def _main_async(args: argparse.Namespace) -> dict[str, Any]:
         return await collect(guard, list_tools=raw.list_tools, project_identifier=args.project_identifier,
                              server_info=server_info, invalid_token_session=bad_factory,
                              max_details=args.max_details, expect_projects=args.expect_projects,
-                             expect_members=args.expect_members)
+                             expect_members=args.expect_members, forbidden_project_id=args.forbidden_project_id,
+                             rate_limit_probe=args.rate_limit_probe)
+
+
+def _probe_arg(raw: str) -> int:
+    try:
+        return _check_probe_count(int(raw))  # type: ignore[return-value]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'phải là số nguyên trong [1, {RATE_LIMIT_PROBE_MAX}]') from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -241,6 +313,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument('--expect-projects', type=int, help='số project đếm thủ công trên Plane UI (G03)')
     p.add_argument('--expect-members', type=int, help='số workspace member đếm thủ công trên Plane UI (G03)')
     p.add_argument('--skip-invalid-token', action='store_true', help='bỏ thử 401 bằng token sai')
+    p.add_argument('--forbidden-project-id', default=None,
+                   help='G08/403 (opt-in): project_id mà token KHÔNG có quyền; chỉ gọi list_states (đọc)')
+    p.add_argument('--rate-limit-probe', type=_probe_arg, default=None, metavar='N',
+                   help=f'G08/429 (opt-in): tối đa N ≤ {RATE_LIMIT_PROBE_MAX} lời gọi get_user tuần tự, dừng ở 429 đầu tiên')
     args = p.parse_args(argv)
     try:
         result = asyncio.run(_main_async(args))

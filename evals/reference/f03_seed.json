@@ -1,0 +1,1246 @@
+{
+ "seed_version": "f03-seed-v0.1",
+ "reference_date": "2026-11-18",
+ "evidence_snapshot_at": "2026-11-18T09:00:00Z",
+ "sources": {
+  "WI-03": {
+   "file": "Dữ liệu giả lập.xlsx",
+   "sha256": "5cbc9b09f109094568f03e4d0530e51bcf28b32f4cdfbd0aa6980886dfd00d96"
+  },
+  "evals-synthetic": {
+   "file": "scripts/build_f03_assignee.py",
+   "note": "Chỉ dùng cho eval; xem evals/README.md"
+  }
+ },
+ "projects": {
+  "proj-minishop": {
+   "name": "MiniShop",
+   "work_item_prefixes": [
+    "MS",
+    "MSX"
+   ]
+  },
+  "proj-other": {
+   "name": "Giao vận (dự án khác, giả lập)",
+   "work_item_prefixes": [
+    "OT"
+   ]
+  }
+ },
+ "members": {
+  "MEM-01": {
+   "display_name": "Trần Quốc Hưng",
+   "role": "Project Manager",
+   "plane_role": "Admin",
+   "provenance": "WI-03",
+   "memberships": {
+    "proj-minishop": {
+     "status": "active",
+     "eligible": true,
+     "ineligible_reason": null
+    }
+   },
+   "leave": null
+  },
+  "MEM-02": {
+   "display_name": "Nguyễn Thu Hà",
+   "role": "Backend Developer (trưởng nhóm backend)",
+   "plane_role": "Member",
+   "provenance": "WI-03",
+   "memberships": {
+    "proj-minishop": {
+     "status": "active",
+     "eligible": true,
+     "ineligible_reason": null
+    }
+   },
+   "leave": null
+  },
+  "MEM-03": {
+   "display_name": "Lê Quang Khoa",
+   "role": "Backend / DevOps Engineer",
+   "plane_role": "Member",
+   "provenance": "WI-03",
+   "memberships": {
+    "proj-minishop": {
+     "status": "active",
+     "eligible": true,
+     "ineligible_reason": null
+    }
+   },
+   "leave": null
+  },
+  "MEM-04": {
+   "display_name": "Phạm Bảo Anh",
+   "role": "Frontend Developer",
+   "plane_role": "Member",
+   "provenance": "WI-03",
+   "memberships": {
+    "proj-minishop": {
+     "status": "active",
+     "eligible": true,
+     "ineligible_reason": null
+    }
+   },
+   "leave": null
+  },
+  "MEM-05": {
+   "display_name": "Võ Thanh Tùng",
+   "role": "Mobile Developer",
+   "plane_role": "Member",
+   "provenance": "WI-03",
+   "memberships": {
+    "proj-minishop": {
+     "status": "active",
+     "eligible": true,
+     "ineligible_reason": null
+    },
+    "proj-other": {
+     "status": "active",
+     "eligible": true,
+     "ineligible_reason": null
+    }
+   },
+   "leave": {
+    "start": "2026-11-19",
+    "end": "2026-11-20"
+   }
+  },
+  "MEM-06": {
+   "display_name": "Đặng Mai Phương",
+   "role": "QA Engineer",
+   "plane_role": "Member",
+   "provenance": "WI-03",
+   "memberships": {
+    "proj-minishop": {
+     "status": "active",
+     "eligible": true,
+     "ineligible_reason": null
+    }
+   },
+   "leave": null
+  },
+  "MEM-07": {
+   "display_name": "Hoàng Minh Đức",
+   "role": "Data Engineer (mới tham gia 16/11)",
+   "plane_role": "Member",
+   "memberships": {
+    "proj-minishop": {
+     "status": "active",
+     "eligible": true,
+     "ineligible_reason": null
+    }
+   },
+   "leave": null,
+   "provenance": "evals-synthetic"
+  },
+  "MEM-08": {
+   "display_name": "Bùi Ngọc Lan",
+   "role": "iOS Developer",
+   "plane_role": "Member",
+   "memberships": {
+    "proj-minishop": {
+     "status": "active",
+     "eligible": true,
+     "ineligible_reason": null
+    }
+   },
+   "leave": null,
+   "provenance": "evals-synthetic"
+  },
+  "MEM-09": {
+   "display_name": "Trịnh Văn Nam",
+   "role": "Mobile Developer (đã rời dự án)",
+   "plane_role": "Member",
+   "memberships": {
+    "proj-minishop": {
+     "status": "inactive",
+     "eligible": false,
+     "ineligible_reason": "Đã rời dự án ngày 31/10/2026 (membership inactive)."
+    }
+   },
+   "leave": null,
+   "provenance": "evals-synthetic"
+  },
+  "MEM-10": {
+   "display_name": "Lý Thu Trang",
+   "role": "Đại diện khách hàng",
+   "plane_role": "Guest",
+   "memberships": {
+    "proj-minishop": {
+     "status": "active",
+     "eligible": false,
+     "ineligible_reason": "Guest trên Plane, không được nhận việc."
+    }
+   },
+   "leave": null,
+   "provenance": "evals-synthetic"
+  },
+  "MEM-11": {
+   "display_name": "Ngô Thị Hoa",
+   "role": "Mobile Developer (dự án Giao vận)",
+   "plane_role": "Member",
+   "memberships": {
+    "proj-other": {
+     "status": "active",
+     "eligible": true,
+     "ineligible_reason": null
+    }
+   },
+   "leave": null,
+   "provenance": "evals-synthetic"
+  }
+ },
+ "work_items": {
+  "MS-1": {
+   "project_id": "proj-minishop",
+   "title": "Thiết kế schema CSDL cho đơn hàng và sản phẩm",
+   "description": "Thiết kế các bảng sản phẩm, đơn hàng, chi tiết đơn hàng và khóa ngoại; có sơ đồ ERD kèm theo.",
+   "state": "Done",
+   "priority": "High",
+   "assignee_ids": [
+    "MEM-02"
+   ],
+   "labels": [
+    "Backend"
+   ],
+   "target_date": "2026-10-16",
+   "completed_at": "2026-10-15",
+   "provenance": "WI-03"
+  },
+  "MS-2": {
+   "project_id": "proj-minishop",
+   "title": "Xây dựng API đăng ký và đăng nhập bằng email",
+   "description": "API đăng ký, đăng nhập, làm mới token; mật khẩu băm bằng bcrypt; trả mã lỗi chuẩn.",
+   "state": "Done",
+   "priority": "High",
+   "assignee_ids": [
+    "MEM-02"
+   ],
+   "labels": [
+    "Backend",
+    "Feature"
+   ],
+   "target_date": "2026-10-21",
+   "completed_at": "2026-10-21",
+   "provenance": "WI-03"
+  },
+  "MS-3": {
+   "project_id": "proj-minishop",
+   "title": "Thiết lập pipeline CI/CD cho môi trường staging",
+   "description": "Tự động build, chạy test và triển khai lên staging khi merge vào nhánh develop.",
+   "state": "Done",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-03"
+   ],
+   "labels": [
+    "DevOps"
+   ],
+   "target_date": "2026-10-22",
+   "completed_at": "2026-10-23",
+   "provenance": "WI-03"
+  },
+  "MS-4": {
+   "project_id": "proj-minishop",
+   "title": "Dựng màn hình danh sách sản phẩm (web)",
+   "description": "Hiển thị danh sách sản phẩm dạng lưới, có phân trang và ô tìm kiếm cơ bản.",
+   "state": "Done",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-04"
+   ],
+   "labels": [
+    "Frontend",
+    "Feature"
+   ],
+   "target_date": "2026-10-23",
+   "completed_at": "2026-10-22",
+   "provenance": "WI-03"
+  },
+  "MS-5": {
+   "project_id": "proj-minishop",
+   "title": "Màn hình đăng nhập và đăng ký trên ứng dụng di động",
+   "description": "Hai màn hình đăng nhập/đăng ký, kiểm tra dữ liệu nhập, lưu token an toàn trên thiết bị.",
+   "state": "Done",
+   "priority": "High",
+   "assignee_ids": [
+    "MEM-05"
+   ],
+   "labels": [
+    "Mobile",
+    "Feature"
+   ],
+   "target_date": "2026-11-03",
+   "completed_at": "2026-11-03",
+   "provenance": "WI-03"
+  },
+  "MS-6": {
+   "project_id": "proj-minishop",
+   "title": "API quản lý giỏ hàng",
+   "description": "API thêm, sửa, xóa sản phẩm trong giỏ; tính tổng tiền và áp dụng quy tắc tồn kho tối thiểu.",
+   "state": "Done",
+   "priority": "High",
+   "assignee_ids": [
+    "MEM-02"
+   ],
+   "labels": [
+    "Backend"
+   ],
+   "target_date": "2026-11-04",
+   "completed_at": "2026-11-04",
+   "provenance": "WI-03"
+  },
+  "MS-7": {
+   "project_id": "proj-minishop",
+   "title": "Viết bộ test case cho luồng đăng nhập",
+   "description": "Soạn test case cho đăng ký, đăng nhập, quên mật khẩu, khóa tài khoản sau 5 lần sai.",
+   "state": "Done",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-06"
+   ],
+   "labels": [
+    "QA"
+   ],
+   "target_date": "2026-10-30",
+   "completed_at": "2026-10-29",
+   "provenance": "WI-03"
+  },
+  "MS-8": {
+   "project_id": "proj-minishop",
+   "title": "Cache danh sách sản phẩm bằng Redis",
+   "description": "Dùng Redis cache danh sách sản phẩm phổ biến, thời gian sống 5 phút, tự xóa cache khi sản phẩm thay đổi.",
+   "state": "Done",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-03"
+   ],
+   "labels": [
+    "Backend",
+    "Tech-debt"
+   ],
+   "target_date": "2026-11-05",
+   "completed_at": "2026-11-06",
+   "provenance": "WI-03"
+  },
+  "MS-9": {
+   "project_id": "proj-minishop",
+   "title": "Màn hình giỏ hàng và thanh toán (web)",
+   "description": "Giao diện giỏ hàng, nhập địa chỉ giao hàng, chọn phương thức thanh toán và xác nhận đơn.",
+   "state": "Done",
+   "priority": "High",
+   "assignee_ids": [
+    "MEM-04"
+   ],
+   "labels": [
+    "Frontend",
+    "Feature"
+   ],
+   "target_date": "2026-11-06",
+   "completed_at": "2026-11-06",
+   "provenance": "WI-03"
+  },
+  "MS-10": {
+   "project_id": "proj-minishop",
+   "title": "Tự động hóa test API đăng nhập bằng Postman",
+   "description": "Tạo collection Postman chạy tự động các test đăng nhập, tích hợp vào pipeline CI.",
+   "state": "Done",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-06"
+   ],
+   "labels": [
+    "QA"
+   ],
+   "target_date": "2026-11-05",
+   "completed_at": "2026-11-05",
+   "provenance": "WI-03"
+  },
+  "MS-11": {
+   "project_id": "proj-minishop",
+   "title": "Tích hợp cổng thanh toán VNPay (môi trường sandbox)",
+   "description": "Kết nối VNPay sandbox: tạo link thanh toán, nhận callback IPN, cập nhật trạng thái đơn.",
+   "state": "Done",
+   "priority": "Urgent",
+   "assignee_ids": [
+    "MEM-02"
+   ],
+   "labels": [
+    "Backend",
+    "Feature"
+   ],
+   "target_date": "2026-11-06",
+   "completed_at": "2026-11-06",
+   "provenance": "WI-03"
+  },
+  "MS-12": {
+   "project_id": "proj-minishop",
+   "title": "Gửi thông báo đẩy cho khách khi trạng thái đơn hàng thay đổi",
+   "description": "Khách hàng nhận thông báo đẩy trên ứng dụng khi đơn chuyển sang: đã xác nhận, đang giao, đã giao.",
+   "state": "Done",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-05"
+   ],
+   "labels": [
+    "Mobile",
+    "Feature"
+   ],
+   "target_date": "2026-11-06",
+   "completed_at": "2026-11-06",
+   "provenance": "WI-03"
+  },
+  "MS-13": {
+   "project_id": "proj-minishop",
+   "title": "Màn hình theo dõi trạng thái đơn hàng (mobile)",
+   "description": "Hiển thị tiến trình đơn hàng theo các mốc, cập nhật theo thời gian thực. Còn thiếu xử lý khi mất mạng.",
+   "state": "In Progress",
+   "priority": "High",
+   "assignee_ids": [
+    "MEM-05"
+   ],
+   "labels": [
+    "Mobile",
+    "Feature"
+   ],
+   "target_date": "2026-11-17",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-14": {
+   "project_id": "proj-minishop",
+   "title": "Trang quản lý đơn hàng cho chủ shop (web)",
+   "description": "Bảng đơn hàng có lọc theo trạng thái và ngày, xem chi tiết, đổi trạng thái đơn.",
+   "state": "In Progress",
+   "priority": "High",
+   "assignee_ids": [
+    "MEM-04"
+   ],
+   "labels": [
+    "Frontend",
+    "Feature"
+   ],
+   "target_date": "2026-11-19",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-15": {
+   "project_id": "proj-minishop",
+   "title": "API tìm kiếm và lọc sản phẩm",
+   "description": "Tìm theo tên, danh mục, khoảng giá; sắp xếp theo giá và ngày tạo; có chỉ mục CSDL phù hợp.",
+   "state": "In Progress",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-03"
+   ],
+   "labels": [
+    "Backend",
+    "Feature"
+   ],
+   "target_date": "2026-11-18",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-16": {
+   "project_id": "proj-minishop",
+   "title": "API quản lý đơn hàng (tạo, cập nhật trạng thái, hủy)",
+   "description": "API tạo đơn từ giỏ hàng, cập nhật trạng thái theo quy trình, hủy đơn và hoàn kho. Đang chờ xác nhận quy tắc hủy đơn từ khách hàng.",
+   "state": "In Progress",
+   "priority": "Urgent",
+   "assignee_ids": [
+    "MEM-02"
+   ],
+   "labels": [
+    "Backend",
+    "Feature"
+   ],
+   "target_date": "2026-11-16",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-17": {
+   "project_id": "proj-minishop",
+   "title": "Sửa lỗi không đăng nhập được bằng Google trên Android",
+   "description": "Người dùng Android chọn đăng nhập Google thì ứng dụng quay về màn hình đăng nhập, không báo lỗi. Cần tái hiện và sửa.",
+   "state": "In Progress",
+   "priority": "High",
+   "assignee_ids": [
+    "MEM-05"
+   ],
+   "labels": [
+    "Bug",
+    "Mobile"
+   ],
+   "target_date": "2026-11-19",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-18": {
+   "project_id": "proj-minishop",
+   "title": "Tích hợp VNPay môi trường production",
+   "description": "Chuyển cấu hình sang production, kiểm tra chữ ký, đối soát giao dịch cuối ngày.",
+   "state": "In Progress",
+   "priority": "Urgent",
+   "assignee_ids": [
+    "MEM-02"
+   ],
+   "labels": [
+    "Backend",
+    "Feature"
+   ],
+   "target_date": "2026-11-20",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-19": {
+   "project_id": "proj-minishop",
+   "title": "Tối ưu truy vấn báo cáo doanh thu (chậm hơn 5 giây)",
+   "description": "Truy vấn tổng hợp doanh thu theo tháng chạy hơn 5 giây với 100.000 đơn; cần giảm xuống dưới 1 giây.",
+   "state": "In Progress",
+   "priority": "High",
+   "assignee_ids": [
+    "MEM-03"
+   ],
+   "labels": [
+    "Backend",
+    "Tech-debt"
+   ],
+   "target_date": "2026-11-12",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-20": {
+   "project_id": "proj-minishop",
+   "title": "Màn hình báo cáo doanh thu theo ngày và tuần (web)",
+   "description": "Biểu đồ cột doanh thu theo ngày/tuần, bộ lọc khoảng thời gian, hiển thị tổng và so sánh kỳ trước.",
+   "state": "In Progress",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-04"
+   ],
+   "labels": [
+    "Frontend",
+    "Feature"
+   ],
+   "target_date": null,
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-21": {
+   "project_id": "proj-minishop",
+   "title": "Viết test case cho luồng đặt hàng và thanh toán",
+   "description": "Test case cho giỏ hàng, đặt hàng, thanh toán VNPay thành công/thất bại/hết hạn.",
+   "state": "In Progress",
+   "priority": "High",
+   "assignee_ids": [
+    "MEM-06"
+   ],
+   "labels": [
+    "QA"
+   ],
+   "target_date": "2026-11-17",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-22": {
+   "project_id": "proj-minishop",
+   "title": "Xuất báo cáo doanh thu ra file Excel",
+   "description": "Nút Xuất Excel trên màn hình báo cáo, file gồm các cột ngày, số đơn, doanh thu.",
+   "state": "In Progress",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-04"
+   ],
+   "labels": [
+    "Frontend",
+    "Feature"
+   ],
+   "target_date": "2026-11-20",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-23": {
+   "project_id": "proj-minishop",
+   "title": "Chuẩn bị kế hoạch Sprint 13 và buổi họp review",
+   "description": "Tổng hợp việc còn lại, chốt phạm vi Sprint 13, chuẩn bị tài liệu họp review với khách hàng.",
+   "state": "In Progress",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-01"
+   ],
+   "labels": [
+    "Docs"
+   ],
+   "target_date": "2026-11-20",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-24": {
+   "project_id": "proj-minishop",
+   "title": "Màn hình quản lý tồn kho (web)",
+   "description": "Danh sách tồn kho, nhập/xuất kho thủ công, cảnh báo khi dưới mức tối thiểu.",
+   "state": "Todo",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-04"
+   ],
+   "labels": [
+    "Frontend",
+    "Feature"
+   ],
+   "target_date": "2026-12-03",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-25": {
+   "project_id": "proj-minishop",
+   "title": "API cập nhật tồn kho tự động khi có đơn mới",
+   "description": "Trừ tồn kho khi đơn được xác nhận, hoàn kho khi hủy; xử lý đồng thời bằng khóa dòng.",
+   "state": "Todo",
+   "priority": "High",
+   "assignee_ids": [
+    "MEM-02"
+   ],
+   "labels": [
+    "Backend",
+    "Feature"
+   ],
+   "target_date": "2026-12-01",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-26": {
+   "project_id": "proj-minishop",
+   "title": "Kiểm thử hiệu năng API với 500 người dùng đồng thời",
+   "description": null,
+   "state": "Todo",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-06"
+   ],
+   "labels": [
+    "QA"
+   ],
+   "target_date": "2026-12-02",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-27": {
+   "project_id": "proj-minishop",
+   "title": "Hỗ trợ nhiều ảnh cho sản phẩm trên mobile",
+   "description": "Xem ảnh sản phẩm dạng trượt ngang, phóng to ảnh, tải ảnh theo kích thước phù hợp mạng.",
+   "state": "Todo",
+   "priority": "Low",
+   "assignee_ids": [
+    "MEM-05"
+   ],
+   "labels": [
+    "Mobile",
+    "Feature"
+   ],
+   "target_date": "2026-12-04",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-28": {
+   "project_id": "proj-minishop",
+   "title": "Thiết lập giám sát lỗi và cảnh báo (Sentry)",
+   "description": "Cài Sentry cho backend và web, gửi cảnh báo qua email khi lỗi nghiêm trọng tăng đột biến.",
+   "state": "Todo",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-03"
+   ],
+   "labels": [
+    "DevOps"
+   ],
+   "target_date": "2026-11-13",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-29": {
+   "project_id": "proj-minishop",
+   "title": "Viết tài liệu hướng dẫn sử dụng API cho đối tác",
+   "description": "Tài liệu mô tả các API đăng nhập, sản phẩm, đơn hàng kèm ví dụ yêu cầu/phản hồi.",
+   "state": "Todo",
+   "priority": "Medium",
+   "assignee_ids": [],
+   "labels": [
+    "Docs"
+   ],
+   "target_date": "2026-12-02",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-30": {
+   "project_id": "proj-minishop",
+   "title": "Khắc phục lỗi ứng dụng bị treo khi mở giỏ hàng trống",
+   "description": "Ứng dụng mobile bị treo khi mở giỏ hàng chưa có sản phẩm. Ảnh hưởng người dùng mới, cần xử lý gấp.",
+   "state": "Todo",
+   "priority": "Urgent",
+   "assignee_ids": [],
+   "labels": [
+    "Bug",
+    "Mobile"
+   ],
+   "target_date": "2026-11-20",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-31": {
+   "project_id": "proj-minishop",
+   "title": "Đăng nhập Google bị lỗi trên Android 14",
+   "description": "QA ghi nhận: trên máy Android 14, bấm đăng nhập bằng Google không vào được ứng dụng.",
+   "state": "Todo",
+   "priority": "High",
+   "assignee_ids": [
+    "MEM-03"
+   ],
+   "labels": [
+    "Bug",
+    "Mobile"
+   ],
+   "target_date": "2026-11-20",
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-32": {
+   "project_id": "proj-minishop",
+   "title": "Tính năng khuyến mãi",
+   "description": "Làm tính năng khuyến mãi.",
+   "state": "Backlog",
+   "priority": "None",
+   "assignee_ids": [],
+   "labels": [
+    "Feature"
+   ],
+   "target_date": null,
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-33": {
+   "project_id": "proj-minishop",
+   "title": "Gửi thông báo đẩy cho chủ shop khi có đơn mới",
+   "description": "Chủ shop nhận thông báo đẩy ngay khi có đơn hàng mới, bấm vào mở thẳng chi tiết đơn.",
+   "state": "Backlog",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-05"
+   ],
+   "labels": [
+    "Mobile",
+    "Feature"
+   ],
+   "target_date": null,
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-34": {
+   "project_id": "proj-minishop",
+   "title": "Cho phép khách đánh giá sản phẩm",
+   "description": "Khách đã mua có thể chấm sao từ 1 đến 5 và viết bình luận ngắn.",
+   "state": "Backlog",
+   "priority": "Low",
+   "assignee_ids": [
+    "MEM-04"
+   ],
+   "labels": [
+    "Frontend",
+    "Feature"
+   ],
+   "target_date": null,
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-35": {
+   "project_id": "proj-minishop",
+   "title": "Cho phép export doanh thu theo ngày sang file Excel",
+   "description": "Chủ shop muốn tải doanh thu từng ngày về dạng Excel để gửi cho kế toán.",
+   "state": "Backlog",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-02"
+   ],
+   "labels": [
+    "Feature"
+   ],
+   "target_date": null,
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-36": {
+   "project_id": "proj-minishop",
+   "title": "Cải thiện giao diện",
+   "description": null,
+   "state": "Backlog",
+   "priority": "None",
+   "assignee_ids": [],
+   "labels": [
+    "Frontend"
+   ],
+   "target_date": null,
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-37": {
+   "project_id": "proj-minishop",
+   "title": "Hỗ trợ đa ngôn ngữ (Việt/Anh)",
+   "description": "Chuyển đổi ngôn ngữ trên web và mobile, lưu lựa chọn theo tài khoản.",
+   "state": "Backlog",
+   "priority": "Low",
+   "assignee_ids": [],
+   "labels": [
+    "Frontend",
+    "Mobile",
+    "Feature"
+   ],
+   "target_date": null,
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-38": {
+   "project_id": "proj-minishop",
+   "title": "Đồng bộ dữ liệu offline cho ứng dụng di động",
+   "description": "Yêu cầu chưa chốt: chưa rõ chỉ đồng bộ danh sách sản phẩm hay cả đơn hàng. Cần hỏi lại khách hàng.",
+   "state": "Backlog",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-05"
+   ],
+   "labels": [
+    "Mobile",
+    "Feature"
+   ],
+   "target_date": null,
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-39": {
+   "project_id": "proj-minishop",
+   "title": "Tích hợp ví MoMo",
+   "description": "Đã hủy ngày 10/11: khách hàng chốt chỉ dùng VNPay ở giai đoạn đầu.",
+   "state": "Cancelled",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-02"
+   ],
+   "labels": [
+    "Backend",
+    "Feature"
+   ],
+   "target_date": null,
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MS-40": {
+   "project_id": "proj-minishop",
+   "title": "Màn hình chat trực tiếp với khách hàng",
+   "description": "Đã hủy ngày 5/11: nằm ngoài phạm vi MVP đã thống nhất với khách hàng.",
+   "state": "Cancelled",
+   "priority": "Low",
+   "assignee_ids": [
+    "MEM-04"
+   ],
+   "labels": [
+    "Frontend",
+    "Feature"
+   ],
+   "target_date": null,
+   "completed_at": null,
+   "provenance": "WI-03"
+  },
+  "MSX-1": {
+   "project_id": "proj-minishop",
+   "title": "Màn hình đăng nhập bằng Apple ID trên iOS",
+   "description": "Thêm nút đăng nhập Apple ID cho bản iOS, lưu token vào Keychain.",
+   "state": "Done",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-08"
+   ],
+   "labels": [
+    "Mobile",
+    "Feature"
+   ],
+   "target_date": "2026-10-30",
+   "completed_at": "2026-10-29",
+   "provenance": "evals-synthetic"
+  },
+  "MSX-2": {
+   "project_id": "proj-minishop",
+   "title": "Sửa lỗi ứng dụng crash khi mở giỏ hàng trống (bản thử nghiệm Android)",
+   "description": "Bản thử nghiệm nội bộ bị crash khi giỏ hàng chưa có sản phẩm; đã thêm kiểm tra null.",
+   "state": "Done",
+   "priority": "High",
+   "assignee_ids": [
+    "MEM-09"
+   ],
+   "labels": [
+    "Bug",
+    "Mobile"
+   ],
+   "target_date": "2026-10-21",
+   "completed_at": "2026-10-20",
+   "provenance": "evals-synthetic"
+  },
+  "MSX-3": {
+   "project_id": "proj-minishop",
+   "title": "Viết tài liệu API sản phẩm cho đối tác (bản nháp v0)",
+   "description": "Bản nháp mô tả API danh sách và chi tiết sản phẩm kèm ví dụ yêu cầu/phản hồi.",
+   "state": "Done",
+   "priority": "Low",
+   "assignee_ids": [
+    "MEM-09"
+   ],
+   "labels": [
+    "Docs"
+   ],
+   "target_date": "2026-10-26",
+   "completed_at": "2026-10-25",
+   "provenance": "evals-synthetic"
+  },
+  "OT-1": {
+   "project_id": "proj-other",
+   "title": "Sửa lỗi đăng nhập Google trên Android (ứng dụng tài xế)",
+   "description": "Tài xế không đăng nhập được bằng Google trên Android 14; cập nhật cấu hình OAuth.",
+   "state": "Done",
+   "priority": "High",
+   "assignee_ids": [
+    "MEM-11"
+   ],
+   "labels": [
+    "Bug",
+    "Mobile"
+   ],
+   "target_date": "2026-11-06",
+   "completed_at": "2026-11-05",
+   "provenance": "evals-synthetic"
+  },
+  "OT-2": {
+   "project_id": "proj-other",
+   "title": "Tích hợp bản đồ theo dõi đơn giao hàng trên mobile",
+   "description": "Hiển thị vị trí tài xế theo thời gian thực trên bản đồ trong ứng dụng khách.",
+   "state": "Done",
+   "priority": "Medium",
+   "assignee_ids": [
+    "MEM-05"
+   ],
+   "labels": [
+    "Mobile",
+    "Feature"
+   ],
+   "target_date": "2026-10-28",
+   "completed_at": "2026-10-28",
+   "provenance": "evals-synthetic"
+  }
+ },
+ "skills": {
+  "SK-MEM01-01": {
+   "member_id": "MEM-01",
+   "project_id": "proj-minishop",
+   "skill": "Quản lý dự án",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM01-02": {
+   "member_id": "MEM-01",
+   "project_id": "proj-minishop",
+   "skill": "Scrum",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM01-03": {
+   "member_id": "MEM-01",
+   "project_id": "proj-minishop",
+   "skill": "Lập kế hoạch sprint",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM01-04": {
+   "member_id": "MEM-01",
+   "project_id": "proj-minishop",
+   "skill": "Phân tích nghiệp vụ",
+   "level": "INTERMEDIATE",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM02-01": {
+   "member_id": "MEM-02",
+   "project_id": "proj-minishop",
+   "skill": "Node.js",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM02-02": {
+   "member_id": "MEM-02",
+   "project_id": "proj-minishop",
+   "skill": "PostgreSQL",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM02-03": {
+   "member_id": "MEM-02",
+   "project_id": "proj-minishop",
+   "skill": "REST API",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM02-04": {
+   "member_id": "MEM-02",
+   "project_id": "proj-minishop",
+   "skill": "Tích hợp thanh toán",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM02-05": {
+   "member_id": "MEM-02",
+   "project_id": "proj-minishop",
+   "skill": "Thiết kế CSDL",
+   "level": "INTERMEDIATE",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM03-01": {
+   "member_id": "MEM-03",
+   "project_id": "proj-minishop",
+   "skill": "Python/Django",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM03-02": {
+   "member_id": "MEM-03",
+   "project_id": "proj-minishop",
+   "skill": "Redis",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM03-03": {
+   "member_id": "MEM-03",
+   "project_id": "proj-minishop",
+   "skill": "CI/CD",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM03-04": {
+   "member_id": "MEM-03",
+   "project_id": "proj-minishop",
+   "skill": "Docker",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM03-05": {
+   "member_id": "MEM-03",
+   "project_id": "proj-minishop",
+   "skill": "Tối ưu truy vấn SQL",
+   "level": "INTERMEDIATE",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM04-01": {
+   "member_id": "MEM-04",
+   "project_id": "proj-minishop",
+   "skill": "React",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM04-02": {
+   "member_id": "MEM-04",
+   "project_id": "proj-minishop",
+   "skill": "TypeScript",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM04-03": {
+   "member_id": "MEM-04",
+   "project_id": "proj-minishop",
+   "skill": "Giao diện responsive",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM04-04": {
+   "member_id": "MEM-04",
+   "project_id": "proj-minishop",
+   "skill": "Biểu đồ báo cáo (Chart.js)",
+   "level": "INTERMEDIATE",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM05-01": {
+   "member_id": "MEM-05",
+   "project_id": "proj-minishop",
+   "skill": "React Native",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM05-02": {
+   "member_id": "MEM-05",
+   "project_id": "proj-minishop",
+   "skill": "Android",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM05-03": {
+   "member_id": "MEM-05",
+   "project_id": "proj-minishop",
+   "skill": "Thông báo đẩy",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM05-04": {
+   "member_id": "MEM-05",
+   "project_id": "proj-minishop",
+   "skill": "Đăng nhập OAuth (Google)",
+   "level": "INTERMEDIATE",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM06-01": {
+   "member_id": "MEM-06",
+   "project_id": "proj-minishop",
+   "skill": "Thiết kế test case",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM06-02": {
+   "member_id": "MEM-06",
+   "project_id": "proj-minishop",
+   "skill": "Postman",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM06-03": {
+   "member_id": "MEM-06",
+   "project_id": "proj-minishop",
+   "skill": "Kiểm thử tự động",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM06-04": {
+   "member_id": "MEM-06",
+   "project_id": "proj-minishop",
+   "skill": "Kiểm thử hiệu năng (k6)",
+   "level": "INTERMEDIATE",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "WI-03"
+  },
+  "SK-MEM07-01": {
+   "member_id": "MEM-07",
+   "project_id": "proj-minishop",
+   "skill": "BigQuery",
+   "level": "INTERMEDIATE",
+   "provenance": "self_reported",
+   "updated_at": "2025-02-15T00:00:00Z",
+   "source": "evals-synthetic"
+  },
+  "SK-MEM07-02": {
+   "member_id": "MEM-07",
+   "project_id": "proj-minishop",
+   "skill": "Python ETL",
+   "level": "INTERMEDIATE",
+   "provenance": "self_reported",
+   "updated_at": "2025-02-15T00:00:00Z",
+   "source": "evals-synthetic"
+  },
+  "SK-MEM08-01": {
+   "member_id": "MEM-08",
+   "project_id": "proj-minishop",
+   "skill": "Swift",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "evals-synthetic"
+  },
+  "SK-MEM08-02": {
+   "member_id": "MEM-08",
+   "project_id": "proj-minishop",
+   "skill": "iOS",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "evals-synthetic"
+  },
+  "SK-MEM08-03": {
+   "member_id": "MEM-08",
+   "project_id": "proj-minishop",
+   "skill": "React Native",
+   "level": "BEGINNER",
+   "provenance": "self_reported",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "evals-synthetic"
+  },
+  "SK-MEM09-01": {
+   "member_id": "MEM-09",
+   "project_id": "proj-minishop",
+   "skill": "React Native",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-10-01T00:00:00Z",
+   "source": "evals-synthetic"
+  },
+  "SK-MEM11-01": {
+   "member_id": "MEM-11",
+   "project_id": "proj-other",
+   "skill": "Android",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "evals-synthetic"
+  },
+  "SK-MEM11-02": {
+   "member_id": "MEM-11",
+   "project_id": "proj-other",
+   "skill": "Đăng nhập OAuth (Google)",
+   "level": "ADVANCED",
+   "provenance": "seed_demo",
+   "updated_at": "2026-11-10T00:00:00Z",
+   "source": "evals-synthetic"
+  }
+ }
+}

@@ -31,9 +31,11 @@ from shared.models import (
     ContractError,
     CreateWorkItemPayload,
     ErrorCode,
+    Execution,
     InternalID,
     NonEmptyStr,
     Operation,
+    OperationPayload,
     PermissionSnapshot,
     Priority,
     ProposalBatch,
@@ -102,6 +104,7 @@ class ReviewOutcomeItem(StrictModel):
     approval_id: InternalID | None = None
     reviewer_ref: str | None = None
     decided_at: UtcDatetime | None = None
+    edited_payload: OperationPayload | None = None
 
 
 class ReviewOutcome(StrictModel):
@@ -122,6 +125,56 @@ class ReviewServicePort(Protocol):
                          now: datetime) -> ReviewDecisionResponse: ...
 
     def get_outcome(self, review_request_id: str) -> ReviewOutcome | None: ...
+
+    def get_approval(self, approval_id: str) -> Approval | None: ...
+
+
+class ExecutionClaimMismatch(RuntimeError):
+    """Execution không gắn được vào đúng durable claim (action_id, revision, approval_id) đang STARTED."""
+
+
+class ApprovalNotFoundError(RuntimeError):
+    """Approval ID không tồn tại trong durable review store; không approval nào được thay đổi."""
+
+
+class ApprovalConsumptionError(RuntimeError):
+    """Approval không đủ invariant để consume; không approval nào được thay đổi."""
+
+
+@runtime_checkable
+class ExecutionStorePort(Protocol):
+    """Durable execution claim (Contracts §7: claim unique(action_id, revision), approval_id tham chiếu approval đã dùng,
+    no blind retry). Tách khỏi ReviewServicePort để F06 review-only (InMemoryReviewService, Agent ngày 3) vẫn thỏa
+    ReviewServicePort; graph fail closed khi có F08 mà không có store này.
+
+    - claim_execution: True chỉ khi claim MỚI được tạo; claim đã tồn tại → False (không bao giờ gọi lại F08).
+    - save_execution: chỉ ghi vào claim STARTED khớp tuyệt đối action_id + revision + approval_id; ngược lại raise
+      ExecutionClaimMismatch.
+    - get_execution: Execution đã gắn claim, None nếu chưa có (claim STARTED = kết quả chưa biết).
+    - is_claimed: đọc thuần (không tạo claim) — True nếu đã có claim cho (action_id, revision)."""
+
+    def claim_execution(self, action: ProposedAction, approval: Approval, *, now: datetime) -> bool: ...
+
+    def is_claimed(self, action_id: str, revision: int) -> bool: ...
+
+    def get_execution(self, action_id: str, revision: int) -> Execution | None: ...
+
+    def save_execution(self, execution: Execution) -> None: ...
+
+    def consume_approval(self, approval_id: str, *, now: datetime) -> None: ...
+
+
+@runtime_checkable
+class ApprovedActionValidatorPort(Protocol):
+    def revalidate_approved_action(self, action: ProposedAction, approval: Approval, *,
+                                   actor: ReviewerContext, now: datetime) -> ValidationResult: ...
+
+
+@runtime_checkable
+class ExecutorPort(Protocol):
+    def execute_approved_action(self, action: ProposedAction, approval: Approval,
+                                validation: ValidationResult, *, actor: ReviewerContext,
+                                now: datetime) -> Execution: ...
 
 
 # ----------------------------------------------------------------------------- MOCK F07
@@ -244,6 +297,7 @@ class InMemoryReviewService:
         self._reviews: dict[str, _Review] = {}
         self._open_index: dict[tuple[str, str], str] = {}
         self._lock = threading.Lock()
+        self._allow_edit = False
 
     # -- API
 
@@ -277,6 +331,13 @@ class InMemoryReviewService:
     def approvals(self, review_request_id: str) -> list[Approval]:
         r = self._reviews.get(review_request_id)
         return list(r.approvals) if r else []
+
+    def get_approval(self, approval_id: str) -> Approval | None:
+        for review in self._reviews.values():
+            for approval in review.approvals:
+                if approval.approval_id == approval_id:
+                    return approval
+        return None
 
     def get_outcome(self, review_request_id: str) -> ReviewOutcome | None:
         with self._lock:
@@ -355,8 +416,8 @@ class InMemoryReviewService:
             elif item.revision != action.revision or item.reviewed_payload_hash != action.payload_hash \
                     or r.request.payload_hashes.get(item.action_id) != action.payload_hash:
                 code = ErrorCode.APPROVAL_INVALID  # revision/hash cũ (F07-APPROVAL-001)
-            elif item.decision == ReviewDecision.EDIT:
-                code = ErrorCode.VALIDATION_FAILED  # EDIT chưa hỗ trợ ngày 3 (fail-closed)
+            elif item.decision == ReviewDecision.EDIT and not self._allow_edit:
+                code = ErrorCode.VALIDATION_FAILED
             else:
                 ok, _ = reviewer_allowed(action, reviewer, now)
                 if not ok:
@@ -369,7 +430,8 @@ class InMemoryReviewService:
                                       taskmate_role=reviewer.taskmate_role.value,
                                       plane_role='WRITE' if reviewer.plane_can_write else 'READ',
                                       required_approval_role=r.request.required_roles_by_action[item.action_id],
-                                      permissions=['review:decide'], allowed=True, checked_at=now,
+                                      permissions=['review:decide', f'plane_member:{reviewer.plane_member_id}'],
+                                      allowed=True, checked_at=now,
                                       policy_version=MOCK_POLICY_VERSION)
             r.approvals.append(Approval(
                 approval_id=approval_id, review_request_id=r.request.review_request_id,
@@ -381,9 +443,11 @@ class InMemoryReviewService:
             r.decisions[item.action_id] = ReviewOutcomeItem(
                 action_id=item.action_id, decision=item.decision, revision=item.revision,
                 reviewed_payload_hash=item.reviewed_payload_hash, approval_id=approval_id,
-                reviewer_ref=pseudonymize(reviewer.session_user_id), decided_at=now)
+                reviewer_ref=pseudonymize(reviewer.session_user_id), decided_at=now,
+                edited_payload=item.edited_payload)
             accepted += 1
-            status = ActionStatus.APPROVED if item.decision == ReviewDecision.APPROVE else ActionStatus.REJECTED
+            status = (ActionStatus.APPROVED if item.decision == ReviewDecision.APPROVE else
+                      ActionStatus.REJECTED if item.decision == ReviewDecision.REJECT else ActionStatus.PENDING_REVIEW)
             results.append(ReviewActionResult(action_id=item.action_id, decision_status=status.value))
         if len(r.decisions) == len(r.actions):
             self._set_status(r, 'COMPLETED')

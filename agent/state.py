@@ -27,6 +27,7 @@ from shared.models import (
     ProposalBatch,
     ProposedAction,
     ReviewRequest,
+    Execution,
     ValidationResult,
     InternalID,
     NonEmptyStr,
@@ -189,6 +190,7 @@ class AgentGraphState(AgentState):
     validator_rejected_actions: list[ProposedAction] = Field(default_factory=list)
     review_request: ReviewRequest | None = None
     review_outcome: ReviewOutcome | None = None
+    executions: list[Execution] = Field(default_factory=list)
 
     trace_outbox: list[EventEnvelope] = Field(default_factory=list)
 

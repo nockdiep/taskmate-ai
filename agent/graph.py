@@ -21,6 +21,7 @@ Ngày 3: review service là in-memory (MOCK) → chưa có durable resume PENDIN
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from langgraph.graph import END, START, StateGraph
@@ -36,8 +37,12 @@ from agent.f02 import (
 )
 from agent.f05 import F05_PROMPT_VERSION, F05Extraction, build_f05_result, extract_chat_request, to_work_item_draft
 from agent.hitl import (
+    ApprovedActionValidatorPort,
+    ExecutionStorePort,
+    ExecutorPort,
     REVIEW_INTERRUPT_SCHEMA,
     ProposalValidatorPort,
+    ReviewerContext,
     ReviewResumePayload,
     ReviewServicePort,
     review_summary,
@@ -102,12 +107,15 @@ from shared.errors import PolicyRuleId
 from shared.models import (
     BUSINESS_TIMEZONE,
     ActionStatus,
+    ApproverRole,
     AssignmentResolution,
     Clarification,
     ContractError,
     CreateWorkItemPayload,
     DuplicateCandidate,
     ErrorCode,
+    Execution,
+    ExecutionAttemptStatus,
     Intent,
     MessageRef,
     Operation,
@@ -119,8 +127,17 @@ from shared.models import (
     SourceFeature,
     StopReason,
     ToolBudget,
+    ValidationResult,
     WaitState,
 )
+
+_EXECUTION_TO_ACTION_STATUS = {
+    ExecutionAttemptStatus.EXECUTING: ActionStatus.EXECUTING,
+    ExecutionAttemptStatus.SUCCESS: ActionStatus.SUCCESS,
+    ExecutionAttemptStatus.PARTIAL_SUCCESS: ActionStatus.PARTIAL_SUCCESS,
+    ExecutionAttemptStatus.UNKNOWN_RESULT: ActionStatus.UNKNOWN_RESULT,
+    ExecutionAttemptStatus.FAILED: ActionStatus.FAILED,
+}
 
 PROMPT_VERSION = f'{ROUTER_PROMPT_VERSION}+{F05_PROMPT_VERSION}+{F02_PROMPT_VERSION}'
 F07_NOT_WIRED_MESSAGE = 'F07 Validator/F06 Review chưa được nối: proposal giữ ở DRAFT, không chuyển sang review (fail closed)'
@@ -140,6 +157,13 @@ class AgentDeps:
     """F07 validate_proposal. None → proposal giữ DRAFT, run BLOCKED (fail closed, hành vi ngày 2)."""
     review: ReviewServicePort | None = None
     """F06 Review Service. None → không có PENDING_REVIEW, run BLOCKED (fail closed)."""
+    approval_validator: ApprovedActionValidatorPort | None = None
+    """F07 revalidation boundary immediately before F08."""
+    executor: ExecutorPort | None = None
+    """F08 boundary; owns Plane WRITE credentials."""
+    execution_store: ExecutionStorePort | None = None
+    """Durable execution claim. None → dùng `review` nếu nó hiện thực ExecutionStorePort (SQLiteReviewService);
+    có F08 mà không có store → fail closed, không gọi F08."""
 
 
 class _Nodes:
@@ -816,9 +840,7 @@ class _Nodes:
         return apply_update(state, {'review_outcome': outcome})
 
     def apply_review(self, state: AgentGraphState) -> dict[str, Any]:
-        """Continuation sau review (§6, §10.2 "resume tạo continuation cùng thread/action"): áp quyết định ĐÃ được
-        service xác thực vào từng action, kiểm lại revision/hash (fail closed → INVALIDATED). APPROVED ≠ EXECUTED:
-        không gọi F07 revalidate/F08 ở ngày 3. Run kết thúc COMPLETED."""
+        """Apply durable decisions; APPROVE crosses F07 again before F08, EDIT re-enters review."""
         outcome = state.review_outcome
         assert outcome is not None
         new_run = new_id()
@@ -836,6 +858,8 @@ class _Nodes:
         by_id = {i.action_id: i for i in outcome.items}
         errors = list(state.errors)
         actions: list[ProposedAction] = []
+        executions = list(state.executions)
+        edited: list[ProposedAction] = []
         for a in state.draft_actions:
             if a.status != ActionStatus.PENDING_REVIEW:
                 actions.append(a)
@@ -843,27 +867,203 @@ class _Nodes:
             it = by_id.get(a.action_id)
             if it is None or it.decision is None:
                 status = ActionStatus.EXPIRED if outcome.status == 'EXPIRED' else ActionStatus.INVALIDATED
+                out = _with_status(a, status)
             elif it.revision != a.revision or it.reviewed_payload_hash != a.payload_hash or not a.hash_is_valid():
                 status = ActionStatus.INVALIDATED
                 errors.append(ContractError(code=ErrorCode.APPROVAL_INVALID, safe_message='quyết định không khớp revision/hash',
                                             policy_rule_id=PolicyRuleId.APPROVAL_001.value, retryable=False,
                                             details={'action_id': a.action_id}))
+                out = _with_status(a, status)
             elif it.decision == ReviewDecision.APPROVE:
-                status = ActionStatus.APPROVED
+                status = self._apply_approve(a, it, outcome, now=now, errors=errors, executions=executions)
+                out = _with_status(a, status)
             elif it.decision == ReviewDecision.REJECT:
                 status = ActionStatus.REJECTED
+                out = _with_status(a, status)
+            elif it.decision == ReviewDecision.EDIT and it.edited_payload is not None \
+                    and it.edited_payload.operation == a.operation:
+                out, status = self._apply_edit(a, it, state, now=now, errors=errors)
+                if status == ActionStatus.VALIDATED:
+                    edited.append(out)
             else:
-                status = ActionStatus.INVALIDATED  # EDIT chưa hỗ trợ ngày 3
-            actions.append(_with_status(a, status))
+                status = ActionStatus.INVALIDATED
+                out = _with_status(a, status)
+            actions.append(out)
             events.append(trace.f06_review(tmp, now, review_request_id=outcome.review_request_id, batch_id=a.batch_id,
                                            action_id=a.action_id, decision=it.decision.value if it and it.decision else None,
                                            payload_hash=a.payload_hash, reviewer_ref=it.reviewer_ref if it else None,
                                            result_status=status.value))
         req = state.review_request
         upd = {**base, 'draft_actions': actions, 'errors': errors, 'trace_outbox': events,
-               'pending_stop': StopReason.COMPLETED,
+               'executions': executions, 'pending_stop': None if edited else StopReason.COMPLETED,
                'review_request': req.model_copy(update={'status': outcome.status}) if req else None}
+        if edited:
+            batch = ProposalBatch(batch_id=new_id(), project_id=edited[0].project_id,
+                                  source_feature=edited[0].source_feature,
+                                  action_ids=[a.action_id for a in edited], created_at=now)
+            ids = set(batch.action_ids)
+            upd['draft_actions'] = [_with(a, batch_id=batch.batch_id) if a.action_id in ids else a for a in actions]
+            upd.update({'proposal_batch': batch, 'review_request': None, 'review_request_id': None,
+                        'review_outcome': None})
         return apply_update(state, upd)
+
+    def _execution_store(self) -> ExecutionStorePort | None:
+        if self.d.execution_store is not None:
+            return self.d.execution_store
+        return self.d.review if isinstance(self.d.review, ExecutionStorePort) else None
+
+    def _apply_approve(self, a: ProposedAction, it: Any, outcome: Any, *, now: datetime,
+                       errors: list[ContractError], executions: list[Execution]) -> ActionStatus:
+        """APPROVE: durable approval → (recovery | F07 revalidate → claim → F08 → bind Execution to claim).
+
+        Fail closed. Once F08 has been invoked, a non-bindable result is UNKNOWN_RESULT (never assumed FAILED, never
+        retried); the STARTED claim keeps blocking any further WRITE until reconciliation."""
+        def err(code: ErrorCode, message: str, *, rule: str | None = None) -> None:
+            errors.append(ContractError(code=code, safe_message=message, policy_rule_id=rule, retryable=False,
+                                        details={'action_id': a.action_id}))
+
+        def invalid() -> ActionStatus:
+            err(ErrorCode.APPROVAL_INVALID, 'không có approval durable hợp lệ', rule=PolicyRuleId.APPROVAL_001.value)
+            return ActionStatus.INVALIDATED
+
+        def unknown(message: str, code: ErrorCode = ErrorCode.UNKNOWN_WRITE_RESULT) -> ActionStatus:
+            err(code, message)
+            return ActionStatus.UNKNOWN_RESULT
+
+        def bound(execution: Any, approval_id: str) -> bool:
+            return (isinstance(execution, Execution) and execution.action_id == a.action_id
+                    and execution.revision == a.revision and execution.approval_id == approval_id)
+
+        def record(execution: Execution) -> ActionStatus:
+            if not any(x.action_id == execution.action_id and x.revision == execution.revision for x in executions):
+                executions.append(execution)
+            return _EXECUTION_TO_ACTION_STATUS[execution.status]
+
+        approval = self.d.review.get_approval(it.approval_id) if it.approval_id else None
+        # Identity of the durable approval must match the exact action revision being processed.
+        if (approval is None or approval.approval_id != it.approval_id
+                or approval.action_id != a.action_id or approval.revision != a.revision
+                or approval.reviewed_payload_hash != a.payload_hash
+                or approval.decision != ReviewDecision.APPROVE
+                or approval.review_request_id != outcome.review_request_id
+                or approval.project_id != a.project_id or approval.operation != a.operation):
+            return invalid()
+
+        store = self._execution_store()
+        if store is not None:
+            try:
+                prior = store.get_execution(a.action_id, a.revision)
+                started = prior is None and store.is_claimed(a.action_id, a.revision)
+            except Exception as exc:  # noqa: BLE001 — cannot tell whether a WRITE happened
+                return unknown(f'không đọc được execution claim ({type(exc).__name__}); không gọi F08, cần reconciliation')
+            if prior is not None:
+                # Recovery: the durable record is authoritative; F07/F08 are not called again.
+                if not bound(prior, approval.approval_id):
+                    return unknown('execution durable thuộc approval/action khác; không gọi lại F08, cần reconciliation',
+                                   ErrorCode.APPROVAL_INVALID)
+                if approval.consumed_at is None:
+                    try:
+                        store.consume_approval(approval.approval_id, now=now)
+                    except Exception as exc:  # durable result remains authoritative; no F07/F08 retry
+                        err(ErrorCode.UPSTREAM_ERROR,
+                            f'không backfill consumed_at khi recovery ({type(exc).__name__})')
+                return record(prior)
+            if started:
+                # STARTED claim without bound result (F08 crashed/timeout/output mismatch): stays UNKNOWN_RESULT even
+                # if the approval has since expired — never reported as a NO-WRITE terminal state, never retried.
+                return unknown('F08 đã được claim nhưng chưa có kết quả; cần reconciliation')
+
+        # No durable execution yet: approval must still be live before anything can be executed.
+        if (approval.invalidated_at is not None or approval.consumed_at is not None
+                or approval.expires_at is None or now >= approval.expires_at
+                or not approval.permission_snapshot.allowed):
+            return invalid()
+        if self.d.approval_validator is None and self.d.executor is None:
+            return ActionStatus.APPROVED  # Agent ngày 3: APPROVED ≠ EXECUTED
+        if self.d.approval_validator is None or self.d.executor is None or store is None:
+            err(ErrorCode.UPSTREAM_ERROR, 'thiếu F07 revalidate, F08 hoặc execution store; fail closed')
+            return ActionStatus.INVALIDATED
+
+        member = next((p.split(':', 1)[1] for p in approval.permission_snapshot.permissions
+                       if p.startswith('plane_member:')), approval.actor_id)
+        actor = ReviewerContext(session_user_id=approval.actor_id, plane_member_id=member,
+                                project_id=approval.project_id,
+                                taskmate_role=ApproverRole(approval.permission_snapshot.taskmate_role),
+                                plane_can_write=approval.permission_snapshot.allowed)
+        try:
+            validation = self.d.approval_validator.revalidate_approved_action(a, approval, actor=actor, now=now)
+        except Exception as exc:  # noqa: BLE001
+            err(ErrorCode.UPSTREAM_ERROR, f'F07 revalidate lỗi ({type(exc).__name__}); không gọi F08')
+            return ActionStatus.INVALIDATED
+        if not (isinstance(validation, ValidationResult) and validation.passed
+                and validation.action_id == a.action_id and validation.revision == a.revision):
+            before = len(errors)
+            if isinstance(validation, ValidationResult):
+                errors.extend(validation.errors)
+            if len(errors) == before:
+                err(ErrorCode.VALIDATION_FAILED, 'kết quả F07 revalidate không khớp action/revision; không gọi F08')
+            return ActionStatus.INVALIDATED
+
+        try:
+            claimed = store.claim_execution(a, approval, now=now)
+        except Exception as exc:  # noqa: BLE001 — F08 not invoked; a committed claim is detected on recovery
+            err(ErrorCode.UPSTREAM_ERROR, f'không claim được execution ({type(exc).__name__}); không gọi F08')
+            return ActionStatus.INVALIDATED
+        if not claimed:
+            return unknown('F08 đã được claim nhưng chưa có kết quả; cần reconciliation')
+
+        try:
+            execution = self.d.executor.execute_approved_action(
+                _with_status(a, ActionStatus.APPROVED), approval, validation, actor=actor, now=now)
+        except Exception as exc:  # noqa: BLE001 — claim stays STARTED; never retried blindly
+            return unknown(f'F08 không trả kết quả chắc chắn ({type(exc).__name__}); cần reconciliation')
+        if not bound(execution, approval.approval_id):
+            # Executor output is not trusted: do not persist, consume, record or re-invoke F08.
+            return unknown('F08 trả Execution không khớp action_id/revision/approval_id của claim; '
+                           'không lưu, không gọi lại F08, cần reconciliation')
+        try:
+            store.save_execution(execution)
+        except Exception as exc:  # noqa: BLE001
+            return unknown(f'không gắn được Execution vào claim ({type(exc).__name__}); cần reconciliation')
+        try:
+            store.consume_approval(approval.approval_id, now=now)
+        except Exception as exc:  # noqa: BLE001 — Execution is durable; the claim already blocks a second WRITE
+            err(ErrorCode.UPSTREAM_ERROR, f'không ghi consumed_at cho approval ({type(exc).__name__})')
+        return record(execution)
+
+    def _apply_edit(self, a: ProposedAction, it: Any, state: AgentGraphState, *, now: datetime,
+                    errors: list[ContractError]) -> tuple[ProposedAction, ActionStatus]:
+        """EDIT → revision+1 with recomputed hash → F07 validate. Fail closed: any failure (incl. validator exception)
+        returns INVALIDATED with a structured error; no new review request, no F08."""
+        def err(code: ErrorCode, message: str) -> None:
+            errors.append(ContractError(code=code, safe_message=message, retryable=False,
+                                        details={'action_id': a.action_id}))
+        try:
+            revised = a.model_copy(update={'payload': it.edited_payload, 'revision': a.revision + 1,
+                                           'status': ActionStatus.DRAFT})
+            revised = _with(revised, payload_hash=compute_payload_hash(
+                action_id=revised.action_id, project_id=revised.project_id, operation=revised.operation,
+                revision=revised.revision, payload=revised.payload))
+        except Exception as exc:  # noqa: BLE001
+            err(ErrorCode.VALIDATION_FAILED, f'payload EDIT không hợp lệ ({type(exc).__name__})')
+            return _with_status(a, ActionStatus.INVALIDATED), ActionStatus.INVALIDATED
+        try:
+            vr = self.d.validator.validate_proposal(
+                revised, session_user_id=state.session_user_id, session_member_id=state.session_member_id,
+                project_id=revised.project_id, now=now)
+        except Exception as exc:  # noqa: BLE001
+            err(ErrorCode.UPSTREAM_ERROR, f'F07 validate sau EDIT lỗi ({type(exc).__name__}); '
+                                          'không mở review mới, không gọi F08')
+            return _with_status(revised, ActionStatus.INVALIDATED), ActionStatus.INVALIDATED
+        if (isinstance(vr, ValidationResult) and vr.passed
+                and vr.action_id == revised.action_id and vr.revision == revised.revision):
+            return _with_status(revised, ActionStatus.VALIDATED), ActionStatus.VALIDATED
+        before = len(errors)
+        if isinstance(vr, ValidationResult):
+            errors.extend(vr.errors)
+        if len(errors) == before:
+            err(ErrorCode.VALIDATION_FAILED, 'kết quả F07 sau EDIT không khớp action/revision')
+        return _with_status(revised, ActionStatus.INVALIDATED), ActionStatus.INVALIDATED
 
     def finish(self, state: AgentGraphState) -> dict[str, Any]:
         timer = NodeTimer(self.d.clock)
@@ -910,6 +1110,10 @@ class _Nodes:
     @staticmethod
     def after_request_review(state: AgentGraphState) -> str:
         return 'finish' if state.pending_stop is not None else 'wait_review'
+
+    @staticmethod
+    def after_apply_review(state: AgentGraphState) -> str:
+        return 'request_review' if state.review_request is None and state.proposal_batch is not None else 'finish'
 
     @staticmethod
     def after_execute(state: AgentGraphState) -> str:
@@ -1059,6 +1263,7 @@ def build_graph(deps: AgentDeps, *, checkpointer: Any | None = None):
                             {'request_review': 'request_review', 'reason_and_route': 'reason_and_route', 'finish': 'finish'})
     g.add_conditional_edges('request_review', n.after_request_review, {'wait_review': 'wait_review', 'finish': 'finish'})
     g.add_edge('wait_review', 'apply_review')
-    g.add_edge('apply_review', 'finish')
+    g.add_conditional_edges('apply_review', n.after_apply_review,
+                            {'request_review': 'request_review', 'finish': 'finish'})
     g.add_edge('finish', END)
     return g.compile(checkpointer=checkpointer)

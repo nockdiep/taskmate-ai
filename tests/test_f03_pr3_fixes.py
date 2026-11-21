@@ -639,3 +639,53 @@ def test_contract_and_isolation_baseline_behaviour(env):
     with pytest.raises(ValueError):
         recommend_assignees(_inp().model_copy(update={"project_id": "proj-other"}), store=env["store"],
                             llm_mode="mock", backend="fts")
+
+
+def test_cold_embedding_load_is_bounded_by_member_deadline(env, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from f03 import rag_index
+
+    entered = threading.Event()
+    release = threading.Event()
+    exited = threading.Event()
+    env["persist"].mkdir()
+    collection = SimpleNamespace(metadata={"embedding_model": rag_index.default_paths()["embedding_model"]})
+    monkeypatch.setattr(rag_index, "get_client", lambda path: SimpleNamespace(get_collection=lambda name: collection))
+    monkeypatch.setattr(recommend, "_RETRIEVAL_THREAD_SLOTS", threading.BoundedSemaphore(1))
+
+    def cold_load(model):
+        entered.set()
+        try:
+            release.wait(3)
+            raise RuntimeError("simulated model load failure")
+        finally:
+            exited.set()
+
+    monkeypatch.setattr(rag_index, "get_embedding_model", cold_load)
+    def run():
+        return recommend_assignees(_inp(), store=env["store"], backend="chroma", llm_mode="mock",
+                                   budget=F03Budget(timeout_s=0.2))
+
+    try:
+        start = time.monotonic()
+        rec = run()
+        assert entered.is_set() and time.monotonic() - start < 0.8
+        assert not rec.data_complete and not rec.retrieval_coverage.read_complete
+        assert rec.evaluated_member_ids == [] and rec.candidates == []
+        assert any("timeout" in msg for msg in rec.retrieval_coverage.limitations)
+        assert any("capacity" in msg for msg in run().retrieval_coverage.limitations)
+        _assert_contract(rec)
+    finally:
+        release.set()
+        assert exited.wait(1)
+
+
+def test_only_auto_falls_back_when_chroma_index_is_missing(env):
+    # Both modes use the same valid FTS database and missing Chroma directory.
+    with pytest.raises(FileNotFoundError, match="Chroma"):
+        recommend_assignees(_inp(), store=env["store"], backend="chroma", llm_mode="mock")
+
+    rec = recommend_assignees(_inp(), store=env["store"], backend="auto", llm_mode="mock")
+    assert rec.candidates
+    assert any("SQLite FTS fallback" in msg for msg in rec.retrieval_coverage.limitations)

@@ -48,6 +48,8 @@ import json
 import sys
 import threading
 import time
+from concurrent.futures import Future, wait
+from functools import partial
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -156,7 +158,8 @@ try:
         tokenize,
         validate_ranked_candidates,
     )
-    from .rag_index import load_snapshot, retrieve_with_fallback, snapshot_expected
+    from .rag_index import (load_snapshot, retrieve_similar_work_evidence,
+                            retrieve_with_fallback, snapshot_expected)
     from .fts_fallback import (
         retrieve_similar_work_evidence as _fts_retrieve,
     )
@@ -178,7 +181,7 @@ except ImportError:  # chay truc tiep: python f03/recommend.py
         validate_ranked_candidates,
     )
     from rag_index import (  # type: ignore[no-redef]
-        load_snapshot, retrieve_with_fallback, snapshot_expected)
+        load_snapshot, retrieve_similar_work_evidence, retrieve_with_fallback, snapshot_expected)
     from fts_fallback import (  # type: ignore[no-redef]
         retrieve_similar_work_evidence as _fts_retrieve,
     )
@@ -207,6 +210,47 @@ MAX_INFLIGHT_RANK_THREADS = 4
 _RANK_THREAD_SLOTS = threading.BoundedSemaphore(MAX_INFLIGHT_RANK_THREADS)
 
 
+# Stalled retrievals must not consume the slots reserved for ranking.
+_RETRIEVAL_THREAD_SLOTS = threading.BoundedSemaphore(4)
+
+
+class _WorkerBusy(Exception):
+    pass
+
+
+class _WorkerDeadline(Exception):
+    pass
+
+
+def _call_until(call, deadline, slots, name):
+    """Wait only until the absolute deadline. The worker owns its slot until it exits."""
+    if time.monotonic() >= deadline:
+        raise _WorkerDeadline
+    if not slots.acquire(blocking=False):
+        raise _WorkerBusy
+    result = Future()
+
+    def target():
+        try:
+            if time.monotonic() >= deadline:
+                raise _WorkerDeadline
+            result.set_result(call())
+        except BaseException as exc:
+            result.set_exception(exc)
+        finally:
+            slots.release()
+
+    try:
+        threading.Thread(target=target, name=name, daemon=True).start()
+    except BaseException:
+        slots.release()
+        raise
+    wait([result], timeout=max(0, deadline - time.monotonic()))
+    if not result.done() or time.monotonic() >= deadline:
+        raise _WorkerDeadline
+    return result.result()
+
+
 class RankWorkerCapacityError(LLMTimeoutError):
     """Khong tao them worker vi cac ranker blocking truoc van con song."""
 
@@ -219,41 +263,21 @@ def _rank_within(client, request: RankingRequest, timeout_s: float) -> list:
     - Ranker/adapter KHONG ton trong timeout: cho toi da timeout_s roi bo
       ket qua den muon (thread daemon; Python khong dung cuong buc thread).
     Loi/timeout/sai kieu -> LLMError (LLMTimeoutError khi het gio)."""
-    if timeout_s <= 0:
-        raise LLMTimeoutError("het ngan sach F03 truoc khi goi ranker")
-    if not _RANK_THREAD_SLOTS.acquire(blocking=False):
-        raise RankWorkerCapacityError(
-            "ranker worker limit reached after earlier blocking calls")
-    box: dict = {}
-    done = threading.Event()
-
-    def target() -> None:
-        try:
-            if isinstance(client, ClaudeClient):
-                box["value"] = client.rank(request, max_candidates=3,
-                                           timeout_s=timeout_s)
-            else:
-                box["value"] = client.rank(request, max_candidates=3)
-        except BaseException as exc:  # noqa: BLE001
-            box["error"] = exc
-        finally:
-            _RANK_THREAD_SLOTS.release()
-            done.set()
-
-    worker = threading.Thread(target=target, name="f03-ranker", daemon=True)
+    kwargs = {"max_candidates": 3}
+    if isinstance(client, ClaudeClient):
+        kwargs["timeout_s"] = timeout_s
     try:
-        worker.start()
-    except BaseException:
-        _RANK_THREAD_SLOTS.release()
+        value = _call_until(partial(client.rank, request, **kwargs), time.monotonic() + timeout_s,
+                            _RANK_THREAD_SLOTS, "f03-ranker")
+    except _WorkerBusy as exc:
+        raise RankWorkerCapacityError("ranker worker limit reached after earlier blocking calls") from exc
+    except _WorkerDeadline as exc:
+        raise LLMTimeoutError(f"ranker vuot {timeout_s:.2f}s con lai") from exc
+    except LLMError:
         raise
-    if not done.wait(timeout_s):
-        raise LLMTimeoutError(f"ranker vuot {timeout_s:.2f}s con lai")
-    if "error" in box:
-        err = box["error"]
-        if isinstance(err, LLMError):
-            raise err
-        raise LLMError(type(err).__name__) from err
-    return validate_ranked_candidates(box.get("value"))
+    except BaseException as exc:
+        raise LLMError(type(exc).__name__) from exc
+    return validate_ranked_candidates(value)
 
 
 # ---------------------------------------------------------------------------
@@ -484,6 +508,12 @@ def _retrieve(store: F03Store, project_id: str, member_id: str,
             db_path=store.db_path,
             expected_hashes=snapshot_expected(
                 snapshot, project_id, member_id, False))
+    if backend == "chroma":
+        return retrieve_similar_work_evidence(
+            project_id, member_id, query_text, top_k=top_k,
+            persist_dir=store.persist_dir, snapshot_path=store.snapshot_path)
+    if backend != "auto":
+        raise ValueError(f"Unknown F03 retrieval backend: {backend}")
     return retrieve_with_fallback(
         project_id, member_id, query_text, top_k=top_k,
         persist_dir=store.persist_dir, db_path=store.db_path,
@@ -792,8 +822,15 @@ def recommend_assignees(
     reserve_s = min(RANK_RESERVE_S, RANK_RESERVE_RATIO * budget.timeout_s)
     # P2-1: forced-FTS doi chieu snapshot authoritative (doc 1 lan/run;
     # snapshot loi -> SnapshotIntegrityError, fail-closed nhu nhanh auto).
-    fts_snapshot = (load_snapshot(store.snapshot_path, project_id)
-                    if backend == "fts" else None)
+    fts_snapshot = None
+    retrieval_deadline = deadline - reserve_s
+
+    def retrieve_member(member):
+        nonlocal fts_snapshot
+        if backend == "fts" and fts_snapshot is None:
+            fts_snapshot = load_snapshot(store.snapshot_path, project_id)
+        return build_member_bundle(store, project_id, member, query_text, top_k, backend,
+                                   snapshot=fts_snapshot)
 
     members_to_eval = eligible
     if len(eligible_ids) > budget.max_eligible:
@@ -807,19 +844,6 @@ def recommend_assignees(
         budget_hit = True
 
     for member in members_to_eval:
-        # Dung ">=" (khong phai ">"): voi timeout_s=0 thi elapsed >= 0 luon
-        # dung, nen dung ngay ca khi dong ho tho (vd. Windows, buoc ~15ms)
-        # tra ve cung mot gia tri cho nhieu lan doc lien tiep. Dung ">"
-        # se danh gia lan 1-3 member truoc khi dong ho kip nhay — test
-        # test_timeout_limitation fail tren laptop Ngoc (Windows) du pass
-        # tren Linux (dong ho phan giai cao). Sua 2026-11-20.
-        if time.monotonic() >= deadline - reserve_s:
-            lim = (f"Het timeout F03 ({budget.timeout_s:g}s) khi dang "
-                   "danh gia — dung lai, data_complete=false.")
-            limitations.append(lim)
-            retrieval_lims.append(lim)
-            timeout_hit = True
-            break
         if reads_used + 2 > max_reads:
             lim = (f"Het ngan sach doc F03 ({reads_used}/{max_reads}) — "
                    "dung lai, data_complete=false.")
@@ -827,9 +851,16 @@ def recommend_assignees(
             retrieval_lims.append(lim)
             budget_hit = True
             break
-        bundle, counts, bundle_lim = build_member_bundle(
-            store, project_id, member, query_text, top_k, backend,
-            snapshot=fts_snapshot)
+        try:
+            bundle, counts, bundle_lim = _call_until(
+                partial(retrieve_member, member), retrieval_deadline, _RETRIEVAL_THREAD_SLOTS, "f03-retrieval")
+        except (_WorkerBusy, _WorkerDeadline) as exc:
+            reason = "worker capacity" if isinstance(exc, _WorkerBusy) else "timeout"
+            lim = f"F03 retrieval {reason} ({member['member_id']}) — data_complete=false."
+            limitations.append(lim)
+            retrieval_lims.append(lim)
+            timeout_hit = True
+            break
         reads_used += 2  # 1 read cau truc + 1 read retrieval
         bundles.append(bundle)
         evaluated.append(member["member_id"])

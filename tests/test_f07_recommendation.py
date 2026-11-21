@@ -3,7 +3,7 @@ from datetime import timedelta
 
 import pytest
 
-from f07_helpers import F03, NOW, OTHER, P, READ, SCOPE, snapshot
+from f07_helpers import F03, NOW, OTHER, P, READ, SCOPE, member, snapshot
 from shared.errors import RULE_ERROR_CODE, PolicyRuleId, default_retryable
 from shared.models import Recommendation, SkillProfile
 from validator.recommendation import verify_recommendation
@@ -148,3 +148,20 @@ def test_multiple_problems_are_all_reported():
     fields = [e.details.get('field') for e in res.errors]
     assert 'candidates[0].evidence_work_item_ids[0]' in fields and 'candidates[0].evidence_work_item_ids[1]' in fields
     assert 'candidates[0].skill_evidence_refs[0]' in fields and 'evidence_snapshot_at' in fields
+
+@pytest.mark.parametrize('change', [{'status': 'removed'}, {'eligible': False}])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_omitted_member_with_conflicting_eligibility_is_unknown(change, reverse):
+    snap = snapshot()
+    rows = [member('m-extra'), member('m-extra', **change)]
+    snap.list_members().items.extend(reversed(rows) if reverse else rows)
+    res = verify_recommendation(rec(), action_id='act-1', revision=1, snapshot=snap, skill_profiles=PROFILES, now=NOW)
+    assert not res.passed and res.policy_rule_ids == [READ]
+    assert res.errors[0].details == {'field': 'eligible_member_ids', 'source': 'members'}
+
+
+def test_foreign_conflict_does_not_affect_local_pool():
+    snap = snapshot()
+    snap.list_members().items.extend([member('m-extra', project=OTHER), member('m-extra', project=OTHER, eligible=False)])
+    res = verify_recommendation(rec(), action_id='act-1', revision=1, snapshot=snap, skill_profiles=PROFILES, now=NOW)
+    assert res.passed

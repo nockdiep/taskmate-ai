@@ -116,6 +116,7 @@ MESSAGES: dict[str, str] = {
     'review_action_unknown': 'Đề xuất được quyết định không nằm trong yêu cầu duyệt này.',
     'action_already_decided': 'Đề xuất này đã có quyết định hoặc không còn chờ duyệt.',
     'edit_operation_mismatch': 'Bản sửa phải giữ nguyên loại thao tác của đề xuất.',
+    'edit_target_mismatch': 'Bản sửa phải giữ nguyên work item đích. Hãy tạo đề xuất mới để chọn work item khác.',
     'edit_no_change': 'Bản sửa không thay đổi nội dung đề xuất.',
     'stale_duplicate':'Đã xuất hiện work item trùng tiêu đề trong lúc chờ duyệt; cần xem lại để tránh tạo trùng.',
     'action_status_invalid': 'Đề xuất gửi kiểm tra phải ở trạng thái chưa duyệt; trạng thái do client khai không được chấp nhận.',

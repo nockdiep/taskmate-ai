@@ -431,6 +431,8 @@ def _apply_one(d: ReviewDecisionItem, actor_ctx: AuthenticatedActorContext, revi
     edited = d.edited_payload
     if edited.operation != action.operation:
         col.add_rule(S, 'edit_operation_mismatch', field='edited_payload.operation')
+    elif getattr(edited, 'work_item_id', None) != getattr(action.payload, 'work_item_id', None):
+        col.add_rule(S, 'edit_target_mismatch', field='edited_payload.work_item_id')
     elif payload_for_hash(edited) == payload_for_hash(action.payload):
         col.add_rule(S, 'edit_no_change', field='edited_payload')
     if col.errors:

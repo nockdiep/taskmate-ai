@@ -10,11 +10,13 @@ from shared.models import (
     ActionStatus,
     ApproverRole,
     AssignPayload,
+    AttachCyclePayload,
     CreateWorkItemPayload,
     ErrorCode,
     REVIEW_TTL,
     ReviewDecisionResponse,
     ReviewRequest,
+    UpdateWorkItemPayload,
 )
 from validator.approval import (
     InMemorySubmissionStore,
@@ -338,3 +340,22 @@ def test_errors_never_leak_ids_in_safe_message():
     assert resp.errors
     for e in resp.errors:
         assert 'm-' not in e.safe_message and 'act-' not in e.safe_message and P not in e.safe_message
+
+@pytest.mark.parametrize('payload', [
+    UpdateWorkItemPayload(work_item_id='wi-18', description='Mô tả mới'),
+    AssignPayload(work_item_id='wi-18', assignee_ids=['m-khoa']),
+    AttachCyclePayload(work_item_id='wi-18', cycle_id='c-s12'),
+])
+def test_edit_rejects_switch_to_another_existing_target(payload):
+    review, acts = batch()
+    original = pending(payload, 'act-2')
+    acts['act-2'] = original
+    review.payload_hashes['act-2'] = original.payload_hash
+    before = review.model_dump()
+    edited = payload.model_copy(update={'work_item_id': 'wi-16'})
+    resp, approvals, resume, out = run(body(item(original, 'EDIT', edited_payload=edited)),
+                                       OWNER_CTX, review, acts)
+    assert statuses(resp)['act-2'] == 'FAILED'
+    assert [(e.policy_rule_id, e.details['field']) for e in resp.errors] == [(SCHEMA, 'edited_payload.work_item_id')]
+    assert not approvals and resume is None
+    assert review.model_dump() == before and out['act-2'] == original

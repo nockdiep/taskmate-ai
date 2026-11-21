@@ -74,8 +74,12 @@ def _skill_index(skill_profiles: Iterable[SkillProfile] | Mapping[str, SkillProf
 def _check_eligible(rec: Recommendation, snapshot: PlaneReadSnapshot, errors: list[ContractError]) -> None:
     page = snapshot.list_members()
     by_id: dict[str, Any] = {}
+    possibly_eligible = set()
     for m in page.items:
-        facts = (m.project_id, m.status.strip().lower(), m.eligible)
+        status = m.status.strip().lower()
+        facts = (m.project_id, status, m.eligible)
+        if m.project_id == snapshot.project_id and status == ACTIVE and m.eligible:
+            possibly_eligible.add(m.member_id)
         prev = by_id.get(m.member_id)
         if prev is None:
             by_id[m.member_id] = (m, facts)
@@ -95,10 +99,12 @@ def _check_eligible(rec: Recommendation, snapshot: PlaneReadSnapshot, errors: li
             m, _ = hit
             if m.project_id != snapshot.project_id or m.status.strip().lower() != ACTIVE or not m.eligible:
                 errors.append(rule_error(F03, 'rec_eligible_invalid', field=path, reason='not_eligible'))
+    omitted = possibly_eligible.difference(rec.eligible_member_ids)
+    if any(by_id[mid] is _CONFLICT for mid in omitted):
+        errors.append(rule_error(PolicyRuleId.READ_001, 'read_inconsistent', field='eligible_member_ids',
+                                 source='members'))
     if page.complete:
-        real = {mid for mid, hit in by_id.items() if hit is not _CONFLICT and hit[0].project_id == snapshot.project_id
-                and hit[0].status.strip().lower() == ACTIVE and hit[0].eligible}
-        if real - set(rec.eligible_member_ids):
+        if any(by_id[mid] is not _CONFLICT for mid in omitted):
             errors.append(rule_error(F03, 'rec_eligible_invalid', field='eligible_member_ids',
                                      reason='eligible_member_missing'))
     elif rec.data_complete:

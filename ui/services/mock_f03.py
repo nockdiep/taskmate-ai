@@ -37,11 +37,17 @@ DUE_SOON_DAYS = 3
 
 # Từ khóa → kỹ năng (đã bỏ dấu). Chỉ là luật mock để suy ra requirements từ tiêu đề/mô tả.
 SKILL_KEYWORDS: dict[str, tuple[str, ...]] = {
-    'Backend API': ('api', 'backend', 'fastapi', 'jwt', 'endpoint', 'server', 'sql', 'database'),
-    'Frontend/UI': ('man hinh', 'giao dien', 'ui', 'streamlit', 'frontend', 'web'),
-    'Kiểm thử': ('test', 'kiem thu', 'qa', 'hoi quy', 'e2e', 'end-to-end'),
-    'Dữ liệu/Báo cáo': ('bao cao', 'so lieu', 'du lieu', 'eval', 'thong ke', 'pipeline'),
-    'Quản lý dự án': ('ke hoach', 'tai lieu', 'huong dan', 'quy trinh', 'tong hop'),
+    'Backend API': ('api', 'backend', 'fastapi', 'jwt', 'endpoint', 'server', 'node.js', 'rest'),
+    'Frontend/UI': ('man hinh', 'giao dien', 'ui', 'streamlit', 'frontend', 'web', 'react', 'responsive'),
+    'Kiểm thử': ('test', 'test case', 'kiem thu', 'qa', 'hoi quy', 'e2e', 'end-to-end', 'postman', 'hieu nang'),
+    'Dữ liệu/Báo cáo': ('bao cao', 'so lieu', 'du lieu', 'eval', 'thong ke', 'pipeline', 'doanh thu', 'excel',
+                        'bieu do'),
+    'Quản lý dự án': ('ke hoach', 'tai lieu', 'huong dan', 'quy trinh', 'tong hop', 'sprint', 'hop'),
+    # Nhóm bổ sung cho dữ liệu MiniShop (WI-03).
+    'Mobile': ('mobile', 'android', 'ios', 'react native', 'ung dung di dong', 'thong bao day', 'app'),
+    'DevOps': ('ci/cd', 'docker', 'devops', 'sentry', 'giam sat', 'trien khai', 'staging', 'redis'),
+    'Thanh toán': ('vnpay', 'momo', 'thanh toan', 'cong thanh toan', 'doi soat', 'hoan tien'),
+    'Cơ sở dữ liệu': ('csdl', 'schema', 'truy van', 'sql', 'postgresql', 'chi muc', 'database', 'ton kho'),
 }
 _FIT_ORDER = {FitLevel.HIGH: 0, FitLevel.MEDIUM: 1, FitLevel.LOW: 2, FitLevel.INSUFFICIENT_DATA: 3}
 
@@ -61,9 +67,12 @@ def _matches(skill: str, item: WorkItemSummary) -> bool:
 
 
 class MockRecommender:
-    def __init__(self, reader: PlaneReader, skill_profiles: list[SkillProfile]) -> None:
+    def __init__(self, reader: PlaneReader, skill_profiles: list[SkillProfile],
+                 leaves: list | None = None) -> None:
         self._r = reader
         self._skills = list(skill_profiles)
+        # Lịch nghỉ (dữ liệu ngoài Plane): (member_id, start, end). Chỉ cảnh báo + xếp sau, KHÔNG tự loại.
+        self._leaves = [(lv.member_id, lv.start, lv.end) for lv in (leaves or [])]
 
     def recommend(self, inp: RecommendAssigneesInput, *, now: datetime) -> Recommendation:
         pid = inp.project_id
@@ -91,7 +100,13 @@ class MockRecommender:
             cand, has_ev = self._assess(pid, m, reqs, items_page.items, today, now)
             with_evidence += has_ev
             w = cand.workload_snapshot
-            scored.append(((_FIT_ORDER[cand.fit_level], w.overdue_count, w.open_count, fold(m.display_name)), cand))
+            on_leave = self._leave_conflict(m.member_id, today, d.due_date)
+            if on_leave:
+                cand = cand.model_copy(update={
+                    'gaps': [*cand.gaps, f'Nghỉ phép {on_leave} — có thể trùng thời hạn (lịch nghỉ ngoài Plane)'],
+                    'limitations': [*cand.limitations, 'Cần xác nhận lịch làm việc trước khi giao.']})
+            scored.append(((_FIT_ORDER[cand.fit_level], bool(on_leave), w.overdue_count, w.open_count,
+                            fold(m.display_name)), cand))
         scored.sort(key=lambda x: x[0])
         top = [c.model_copy(update={'rank': i}) for i, (_, c) in enumerate(scored[:3], start=1)]
 
@@ -107,6 +122,14 @@ class MockRecommender:
             eligible_member_ids=[m.member_id for m in eligible], evaluated_member_ids=[m.member_id for m in evaluated],
             data_complete=False, retrieval_coverage=coverage, limitations=limitations, model_version=MODEL_VERSION,
             prompt_version=PROMPT_VERSION, embedding_model=EMBEDDING_MODEL, evidence_snapshot_at=now)
+
+    def _leave_conflict(self, member_id: str, today, due) -> str | None:
+        """Khoảng nghỉ giao với [hôm nay, hạn chót] (không có hạn → 7 ngày tới) → chuỗi mô tả; ngược lại None."""
+        horizon = due if due and due >= today else today + timedelta(days=7)
+        for mid, start, end in self._leaves:
+            if mid == member_id and start <= horizon and end >= today:
+                return f'{start.strftime("%d/%m")}–{end.strftime("%d/%m")}'
+        return None
 
     def _assess(self, pid: str, m: MemberSummary, reqs: list[str], items: list[WorkItemSummary], today,
                 now: datetime) -> tuple[RecommendationCandidate, bool]:

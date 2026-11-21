@@ -1,4 +1,4 @@
-"""TaskMate AI — Streamlit UI demo (Nhánh 4): Chat / Review / Result nối service MOCK.
+"""TaskMate AI — Streamlit UI demo (Nhánh 4): Chat / Review / Result / Trace Viewer nối service MOCK.
 
 Chạy từ thư mục gốc repo:
     streamlit run ui/app.py
@@ -18,7 +18,7 @@ if str(ROOT) not in sys.path:
 
 import streamlit as st  # noqa: E402
 
-from ui.views import chat, common, login, result, review  # noqa: E402
+from ui.views import chat, common, login, result, review, trace  # noqa: E402
 
 st.set_page_config(page_title='TaskMate AI — Demo', page_icon='✅', layout='wide')
 
@@ -31,6 +31,7 @@ else:
         'chat': st.Page(chat.render, title='Chat', icon='💬', url_path='chat', default=True),
         'review': st.Page(review.render, title='Review', icon='📝', url_path='review'),
         'result': st.Page(result.render, title='Result', icon='📊', url_path='result'),
+        'trace': st.Page(trace.render, title='Trace Viewer', icon='🔎', url_path='trace'),
     }
     common.set_pages(pages)  # registry theo phiên (st.session_state), không dùng biến module chung
     common.render_sidebar(actor)

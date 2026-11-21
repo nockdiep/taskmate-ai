@@ -44,6 +44,7 @@ class SessionRecord:
     revoked: bool = False
     # Câu hỏi lại của Agent đang chờ trả lời (WAIT_USER) — lưu phía server, UI chỉ nhận bản hiển thị.
     pending_clarification: Any = None
+    pending_trace_id: str | None = None       # trace của yêu cầu đang chờ trả lời → câu trả lời nối tiếp cùng trace
 
     @property
     def thread_id(self) -> str:

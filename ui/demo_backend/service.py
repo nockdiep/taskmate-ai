@@ -17,6 +17,7 @@ không phải F03/F07 chính thức, không chứng minh kết nối Plane. Thay
 from __future__ import annotations
 
 import itertools
+import os
 import threading
 import uuid
 from collections import Counter
@@ -56,6 +57,7 @@ from shared.models import (
     StopReason,
     ValidationResult,
     WaitState,
+    WorkItemSummary,
     is_due_date_in_past,
 )
 
@@ -65,9 +67,11 @@ from ui.services.mock_f03 import MockRecommender
 from ui.services.mock_f07 import POLICY_VERSION as F07_POLICY_VERSION
 from ui.services.mock_f07 import MockValidator, stricter
 from ui.services.mock_plane import MockPlaneStore
+from ui.services.trace_store import SqliteTraceStore, TraceSummary, summarize
 
 from .fixtures import DemoFixture, load_fixture
 from .session import ActorContext, SandboxSessionStore, SessionRecord
+from .trace_view import TraceView, build_trace_view
 
 POLICY_VERSION = 'ui-sandbox-demo-1'
 MAX_CHAT_CHARS = 2000
@@ -164,6 +168,7 @@ class ActionView:
     role_reasons: tuple[str, ...] = ()
     cycle_name: str | None = None
     note: str | None = None
+    trace_id: str | None = None          # trace xuyên suốt của action (mở bằng Trace Viewer)
 
 
 @dataclass(frozen=True)
@@ -228,6 +233,8 @@ class ResultView:
     audit_events: list[AuditEvent]
     trace_events: list[EventEnvelope] = field(default_factory=list)
     batch_summaries: list[tuple[str, dict[str, int]]] = field(default_factory=list)
+    # Trạng thái ghi: Work Item mà Executor MOCK đã ghi lên Plane MOCK, đọc lại từ adapter READ (action_id, item).
+    plane_writes: list[tuple[str, WorkItemSummary]] = field(default_factory=list)
 
     def find(self, action_id: str) -> ActionView | None:
         return next((av for av in self.actions if av.action.action_id == action_id), None)
@@ -253,7 +260,8 @@ def build_services(fx: DemoFixture, project_id: str) -> ProjectServices:
         done_state_ids=seed.done_state_ids if seed else [], work_items=seed.work_items if seed else [])
     skills = [s for s in fx.skill_profiles if s.project_id == project_id]
     reader = store.reader()
-    recommender = MockRecommender(reader, skills)
+    leaves = [lv for lv in fx.member_leaves if lv.project_id == project_id]
+    recommender = MockRecommender(reader, skills, leaves)
     return ProjectServices(store=store, validator=MockValidator(reader, skills), recommender=recommender,
                            agent=MockF05Agent(reader, recommender), executor=MockExecutor(store.writer(), reader))
 
@@ -282,6 +290,7 @@ class _ProjectState:
     executions: dict[str, Execution] = field(default_factory=dict)
     notes: dict[str, str] = field(default_factory=dict)
     seed_review_ids: set[str] = field(default_factory=set)
+    trace_of_action: dict[str, str] = field(default_factory=dict)        # action_id -> trace_id xuyên suốt
 
 
 @dataclass(frozen=True)
@@ -306,7 +315,8 @@ class DemoBackend:
         # Audit, trace và sổ submission nằm NGOÀI _ProjectState để reset không xóa được:
         # audit là bản ghi bền (D24), sổ submission chặn replay request cũ sau reset.
         self._audit_log: dict[str, list[AuditEvent]] = {pid: [] for pid in self._projects}
-        self._trace: dict[str, list[EventEnvelope]] = {pid: [] for pid in self._projects}
+        # Bảng trace_events (SQLite). Mặc định in-memory; TASKMATE_UI_TRACE_DB=<file.db> để lưu ra file.
+        self._traces = SqliteTraceStore(os.environ.get('TASKMATE_UI_TRACE_DB', ':memory:'))
         self._submissions: dict[str, _Submission] = {}
         self._state: dict[str, _ProjectState] = {pid: self._fresh_state(pid) for pid in self._projects}
 
@@ -343,6 +353,15 @@ class DemoBackend:
                                                     'expires_at': now + REVIEW_TTL, 'required_roles_by_action': roles})
             st.review_order[rid] = next(_ORDER)
             st.seed_review_ids.add(rid)
+            # Trace cho đề xuất mẫu: bắt đầu từ F07 (trước review) + HITL đang chờ; quyết định sau này nối tiếp.
+            trace_id, run_id = f'trace-seed-{rid}', f'seed-{rid}'
+            for aid in rr.action_ids:
+                st.trace_of_action[aid] = trace_id
+                self._emit_validation(project_id, st.validations[aid], 'pre_review', trace_id=trace_id,
+                                      run_id=run_id, actor=None, title=getattr(actions[aid].payload, 'title', None))
+                self._emit_review_issued(project_id, st.reviews[rid], actions[aid], roles[aid],
+                                         st.role_reasons[aid], trace_id=trace_id, run_id=run_id, actor=None,
+                                         source='seed')
         return st
 
     def _ctx(self, token: str | None) -> tuple[ActorContext, SessionRecord]:
@@ -362,20 +381,36 @@ class DemoBackend:
 
     def _emit(self, project_id: str, event_type: EventType, payload: dict, *, trace_id: str, run_id: str,
               actor: ActorContext | None = None, action_id: str | None = None, thread_id: str | None = None) -> None:
-        """Ghi EventEnvelope (§10.2) vào trace in-memory của project (thư viện trace chung thuộc nhánh khác)."""
+        """Ghi EventEnvelope (§10.2) vào bảng trace_events (SQLite) — Trace Viewer đọc lại theo trace_id."""
         safe = {k: (v.value if hasattr(v, 'value') else v) for k, v in payload.items()}
-        buf = self._trace[project_id]
-        buf.append(EventEnvelope(event_id=_id('evt'), event_type=event_type, occurred_at=_now(), trace_id=trace_id,
-                                 run_id=run_id, thread_id=thread_id, action_id=action_id, project_id=project_id,
-                                 actor_ref=actor.actor_id if actor else None, payload=safe))
-        del buf[:-MAX_TRACE]
+        self._traces.append(EventEnvelope(
+            event_id=_id('evt'), event_type=event_type, occurred_at=_now(), trace_id=trace_id, run_id=run_id,
+            thread_id=thread_id, action_id=action_id, project_id=project_id,
+            actor_ref=actor.actor_id if actor else None, payload=safe))
 
     def _emit_validation(self, project_id: str, v: ValidationResult, phase: str, *, trace_id: str, run_id: str,
-                         actor: ActorContext) -> None:
-        self._emit(project_id, EventType.F07_VALIDATION, {
+                         actor: ActorContext | None, title: str | None = None) -> None:
+        payload = {
             'phase': phase, 'action_id': v.action_id, 'revision': v.revision, 'passed': v.passed,
             'policy_rule_ids': v.policy_rule_ids, 'safe_error_code': v.errors[0].code.value if v.errors else None,
-            'policy_version': F07_POLICY_VERSION}, trace_id=trace_id, run_id=run_id, actor=actor, action_id=v.action_id)
+            # safe_message do F07 tự soạn (không chứa dữ liệu người dùng) → an toàn để lưu trace.
+            'errors': [{'rule': e.policy_rule_id, 'code': e.code.value, 'message': e.safe_message} for e in v.errors],
+            'policy_version': F07_POLICY_VERSION}
+        if title:
+            payload['title'] = title
+        self._emit(project_id, EventType.F07_VALIDATION, payload, trace_id=trace_id, run_id=run_id, actor=actor,
+                   action_id=v.action_id)
+
+    def _emit_review_issued(self, project_id: str, rr: ReviewRequest, a: ProposedAction, required: ApproverRole,
+                            reasons: list[str], *, trace_id: str, run_id: str, actor: ActorContext | None,
+                            source: str) -> None:
+        """HITL bắt đầu: action chờ duyệt (interrupt PENDING_REVIEW)."""
+        self._emit(project_id, EventType.F06_REVIEW, {
+            'review_request_id': rr.review_request_id, 'batch_id': rr.batch_id, 'action_id': a.action_id,
+            'title': getattr(a.payload, 'title', None), 'payload_hash': a.payload_hash, 'revision': a.revision,
+            'status': 'PENDING_REVIEW', 'required_role': required.value, 'role_reasons': list(reasons),
+            'expires_at': rr.expires_at.isoformat(), 'source': source}, trace_id=trace_id, run_id=run_id,
+            actor=actor, action_id=a.action_id, thread_id=rr.thread_id)
 
     # ------------------------------------------------------------------ nội bộ: review
 
@@ -418,7 +453,7 @@ class DemoBackend:
             execution=st.executions.get(a.action_id),
             requester_name=self.member_name(a.project_id, requester) if requester else None,
             role_reasons=tuple(st.role_reasons.get(a.action_id, [])), cycle_name=cycle_name,
-            note=st.notes.get(a.action_id))
+            note=st.notes.get(a.action_id), trace_id=st.trace_of_action.get(a.action_id))
 
     def _issue_review(self, st: _ProjectState, actions: list[ProposedAction], *, thread_id: str, summary: str,
                       batch_id: str | None, now: datetime) -> ReviewRequest:
@@ -532,25 +567,28 @@ class DemoBackend:
         st = self._state[actor.project_id]
         ov = st.svc.agent.interpret_answer(p, answer)
         if ov is None:
-            rec.pending_clarification = None
+            rec.pending_clarification, rec.pending_trace_id = None, None
             return '[Agent mock] Đã hủy yêu cầu. Chưa có đề xuất nào được tạo.'
         if not ov:
             if typed and classify(answer) != Intent.OTHER:
-                rec.pending_clarification = None      # người dùng chuyển sang yêu cầu mới
+                rec.pending_clarification, rec.pending_trace_id = None, None   # người dùng chuyển sang yêu cầu mới
                 return None
             opts = ', '.join(o.label for o in p.options)
             return f'[Agent mock] Chưa hiểu câu trả lời. {p.question}' + (f' Lựa chọn: {opts}.' if opts else '')
-        rec.pending_clarification = None
-        return self._run_agent(actor, rec, p.original_text, overrides=ov)
+        trace_id = rec.pending_trace_id
+        rec.pending_clarification, rec.pending_trace_id = None, None
+        return self._run_agent(actor, rec, p.original_text, overrides=ov, trace_id=trace_id)
 
-    def _run_agent(self, actor: ActorContext, rec: SessionRecord, text: str, *, overrides: dict | None) -> str:
+    def _run_agent(self, actor: ActorContext, rec: SessionRecord, text: str, *, overrides: dict | None,
+                   trace_id: str | None = None) -> str:
+        """Một run Agent = một run_id; trace_id giữ nguyên qua câu hỏi lại (WAIT_USER → trả lời → run tiếp)."""
         now = _now()
         st = self._state[actor.project_id]
         self._expire_if_needed(st, now)
         ctx = AgentContext(project_id=actor.project_id, requester_member_id=actor.plane_member_id,
                            thread_id=rec.thread_id, message_id=f'msg-{len(rec.chat)}')
         run = st.svc.agent.run(text, ctx, now=now, overrides=overrides)
-        trace_id = f'trace-{uuid.uuid4().hex[:12]}'
+        trace_id = trace_id or f'trace-{uuid.uuid4().hex[:12]}'
         for et, payload in run.events:
             self._emit(actor.project_id, et, payload, trace_id=trace_id, run_id=run.run_id, actor=actor,
                        thread_id=rec.thread_id, action_id=run.action.action_id if run.action else None)
@@ -562,7 +600,7 @@ class DemoBackend:
                 thread_id=rec.thread_id)
 
         if run.clarification is not None:
-            rec.pending_clarification = run.clarification
+            rec.pending_clarification, rec.pending_trace_id = run.clarification, trace_id
             finish(wait=WaitState.WAIT_USER)
             opts = ', '.join(o.label for o in run.clarification.options)
             return f'[Agent mock] {run.reply}' + (f' Lựa chọn: {opts}.' if opts else '')
@@ -580,7 +618,8 @@ class DemoBackend:
         """DRAFT → F07 validate → VALIDATED → PENDING_REVIEW (interrupt). F07 reject → không có review."""
         a = run.action
         v = st.svc.validator.validate_proposal(a, session_project_id=actor.project_id, now=now)
-        self._emit_validation(actor.project_id, v, 'pre_review', trace_id=trace_id, run_id=run.run_id, actor=actor)
+        self._emit_validation(actor.project_id, v, 'pre_review', trace_id=trace_id, run_id=run.run_id, actor=actor,
+                              title=a.payload.title)
         rec_view = None
         if run.recommendation is not None:
             rv = st.svc.validator.verify_recommendation(run.recommendation, action_id=a.action_id, revision=a.revision,
@@ -607,10 +646,9 @@ class DemoBackend:
         summary = f'F05: tạo Work Item "{a.payload.title}" — cần {required.value}' + \
                   (f' ({", ".join(reasons)})' if reasons else ' (Member tự duyệt được)')
         rr = self._issue_review(st, [a], thread_id=rec.thread_id, summary=summary, batch_id=None, now=now)
-        self._emit(actor.project_id, EventType.F06_REVIEW, {
-            'review_request_id': rr.review_request_id, 'action_id': a.action_id, 'payload_hash': a.payload_hash,
-            'status': 'PENDING_REVIEW', 'required_role': required.value}, trace_id=trace_id, run_id=run.run_id,
-            actor=actor, action_id=a.action_id, thread_id=rec.thread_id)
+        st.trace_of_action[a.action_id] = trace_id
+        self._emit_review_issued(actor.project_id, rr, a, required, reasons, trace_id=trace_id, run_id=run.run_id,
+                                 actor=actor, source='F05')
         finish(wait=WaitState.PENDING_REVIEW)
         self._audit(actor.project_id, actor, 'f05.proposal', f'PENDING_REVIEW:{rr.review_request_id}', action=a)
         return self._proposal_reply(st, a, required, reasons, rec_view)
@@ -731,9 +769,11 @@ class DemoBackend:
                 raise BackendError(ErrorCode.APPROVAL_INVALID, f'Review không còn chờ duyệt (status={rr.status}).',
                                    policy_rule_id='F07-APPROVAL-001')
 
-            trace_id, run_id = f'trace-{rr.review_request_id}', f'resume-{uuid.uuid4().hex[:12]}'
+            run_id = f'resume-{uuid.uuid4().hex[:12]}'
             results: list[ReviewActionResult] = []
             for d in inp.decisions:
+                # Quyết định nối tiếp trace của chính action (chat/seed) → Trace Viewer thấy trọn luồng.
+                trace_id = st.trace_of_action.get(d.action_id, f'trace-{rr.review_request_id}')
                 results.append(self._apply_decision(st, actor, rr.review_request_id, inp.submission_id, d, now,
                                                     trace_id=trace_id, run_id=run_id))
             rr = st.reviews[rr.review_request_id]
@@ -788,6 +828,7 @@ class DemoBackend:
         self._emit(actor.project_id, EventType.F06_REVIEW, {
             'review_request_id': rr.review_request_id, 'batch_id': rr.batch_id, 'action_id': a.action_id,
             'reviewer_id': pseudonymize(actor.actor_id), 'decision': d.decision.value, 'payload_hash': a.payload_hash,
+            'revision': a.revision,
             'waiting_duration_s': int((now - rr.issued_at).total_seconds())}, trace_id=trace_id, run_id=run_id,
             actor=actor, action_id=a.action_id, thread_id=rr.thread_id)
         if not approve:
@@ -937,9 +978,46 @@ class DemoBackend:
                 c = Counter(st.actions[aid].status.value for aid in rr.action_ids)
                 batches.append((rr.batch_id or rr.review_request_id, dict(c)))
             audit = [e.model_copy(deep=True) for e in self._audit_log[actor.project_id]]
-            trace = [e.model_copy(deep=True) for e in self._trace[actor.project_id]]
+            trace = self._traces.events_for_project(actor.project_id, MAX_TRACE)
+            reader = st.svc.store.reader()
+            writes = [(aid, w) for aid, wid in st.svc.store.client_refs.items()
+                      if (w := reader.get_work_item(actor.project_id, wid)) is not None]
         return ResultView(actor=actor, actions=views, status_counts=dict(counts), audit_events=audit,
-                          trace_events=trace, batch_summaries=batches)
+                          trace_events=trace, batch_summaries=batches, plane_writes=writes)
+
+    # ------------------------------------------------------------------ Trace Viewer
+
+    def list_traces(self, token: str | None, limit: int = 50) -> list[TraceSummary]:
+        """Các trace của project trong phiên (mới nhất trước). Không đọc chéo project."""
+        actor, _ = self._ctx(token)
+        return self._traces.list_traces(actor.project_id, limit)
+
+    def get_trace_view(self, token: str | None, trace_id: str) -> TraceView:
+        """Đọc trace_events theo trace_id → các phần: tool decisions, F03 evidence, F07, HITL, F08."""
+        actor, _ = self._ctx(token)
+        trace_id = (trace_id or '').strip()
+        events = self._traces.get_trace(actor.project_id, trace_id) if trace_id else []
+        if not events:
+            # Không phân biệt "không tồn tại" và "thuộc project khác".
+            raise BackendError(ErrorCode.NOT_FOUND, 'Không tìm thấy trace trong project của phiên hiện tại.')
+        with self._lock:
+            reader = self._state[actor.project_id].svc.store.reader()
+
+        def title(wid: str) -> str | None:
+            w = reader.get_work_item(actor.project_id, wid)
+            return w.title if w else None
+        return build_trace_view(trace_id, summarize(trace_id, events), events,
+                                member_name=lambda m: self.member_name(actor.project_id, m) if m else '—',
+                                work_item_title=title)
+
+    def trace_for_action(self, token: str | None, action_id: str) -> str | None:
+        actor, _ = self._ctx(token)
+        with self._lock:
+            tid = self._state[actor.project_id].trace_of_action.get(action_id)
+        if tid:
+            return tid
+        ids = self._traces.trace_ids_for_action(actor.project_id, action_id)
+        return ids[-1] if ids else None
 
     # ------------------------------------------------------------------ reset
 

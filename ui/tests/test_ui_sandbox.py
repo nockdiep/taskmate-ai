@@ -39,10 +39,11 @@ def decide(backend, token, decision='APPROVE', *, submission_id='sub-1', action_
 def test_fixture_parses_with_shared_models_and_hash_is_valid():
     fx = load_fixture()
     assert check_fixture(fx) == []
-    action = fx.proposed_actions[0]
+    action = next(a for a in fx.proposed_actions if a.action_id == ACTION)
     assert action.hash_is_valid(), f'hash đúng: {action.expected_payload_hash()}'
     assert action.status == ActionStatus.PENDING_REVIEW
-    assert fx.review_requests[0].payload_hashes[ACTION] == action.payload_hash
+    rr = next(r for r in fx.review_requests if r.review_request_id == REVIEW)
+    assert rr.payload_hashes[ACTION] == action.payload_hash
 
 
 def test_sandbox_reissues_review_with_24h_ttl(backend):

@@ -108,13 +108,16 @@ _LEAD = re.compile(r'^\s*(?:hãy\s+|làm ơn\s+|giúp\s+(?:tôi|mình|em)\s+)?(?
                    r'(?:giúp\s+(?:tôi|mình|em)\s+)?(?:(?:một|1)\s+)?'
                    r'(?:task|việc|công việc|đầu việc|work item|item)?\s*(?:mới\s+)?(?:để\s+|về\s+|là\s+|:\s*)?',
                    re.I)
-_GIAO_LEAD = re.compile(r'^\s*giao\s+(?:cho\s+)?(?P<name>.+?)\s+(?:làm|viết|thực hiện|xử lý|phụ trách)\s+(?P<rest>.+)$',
-                        re.I | re.S)
+# "giao cho X làm/phụ trách <việc>" → bỏ từ đệm; "giao cho X <động từ> <việc>" → giữ động từ trong tiêu đề.
+_ACTION_VERBS = (r'viết|thực hiện|xử lý|kiểm tra|soạn|chuẩn bị|sửa|rà soát|thiết kế|cập nhật|tạo|tối ưu|tích hợp|'
+                 r'hoàn thiện|bổ sung|test|dựng|cài|nghiên cứu')
+_GIAO_LEAD = re.compile(rf'^\s*giao\s+(?:cho\s+)?(?P<name>.+?)\s+(?:(?:làm|phụ trách)\s+(?P<rest>.+)'
+                        rf'|(?P<rest2>(?:{_ACTION_VERBS})\s+.+))$', re.I | re.S)
 _CUT = re.compile(r'\s*(?:[,;\n]|\.(?:\s|$)|\s(?:giao(?:\s+cho)?|ưu tiên|deadline|trước ngày|so sánh)\s'
                   r'|\shạn\s+(?:chót\s+)?(?:ngày\s+)?(?:\d|hôm nay|ngày mai|ngày kia|thứ|chủ nhật)'
                   r'|\s(?:vào|trong|thuộc)\s+(?:sprint|cycle)\b)', re.I)
-_ASSIGNEE = re.compile(r'giao\s+(?:cho\s+)?(?P<name>[^,;.\n]+?)(?=\s*(?:[,;.\n]|$)|\s+(?:làm|viết|thực hiện|ưu tiên|hạn|'
-                       r'deadline|vào|trong|so sánh)\b)', re.I)
+_ASSIGNEE = re.compile(r'giao\s+(?:cho\s+)?(?P<name>[^,;.\n]+?)(?=\s*(?:[,;.\n]|$)|\s+(?:làm|phụ trách|ưu tiên|hạn|'
+                       r'deadline|vào|trong|so sánh|' + _ACTION_VERBS + r')\b)', re.I)
 _SELF = {'tôi', 'mình', 'em', 'bản thân', 'chính tôi', 'chính mình', 'tớ'}
 _PRIORITY = [(r'khong uu tien', Priority.NONE), (r'uu tien thap|khong gap|priority low', Priority.LOW),
              (r'khan cap|urgent|cuc gap', Priority.URGENT), (r'uu tien cao|gap|quan trong|priority high', Priority.HIGH),
@@ -148,7 +151,7 @@ def parse_request(text: str, *, today: date) -> dict[str, Any]:
     m = _GIAO_LEAD.match(raw)
     if m:
         out['assignee_text'] = m.group('name').strip()
-        body = m.group('rest')
+        body = m.group('rest') or m.group('rest2')
     else:
         a = _ASSIGNEE.search(raw)
         if a:
@@ -194,9 +197,15 @@ def parse_request(text: str, *, today: date) -> dict[str, Any]:
     return out
 
 
+_HONORIFICS = {'anh', 'chi', 'em', 'ban', 'co', 'chu', 'bac', 'ong', 'ba', 'thay'}
+
+
 def resolve_member(name: str, members: list[MemberSummary]) -> list[MemberSummary]:
-    """Tên một từ → so với TÊN GỌI (từ cuối); nhiều từ → mọi từ phải có trong họ tên. Không đoán."""
+    """Tên một từ → so với TÊN GỌI (từ cuối); nhiều từ → mọi từ phải có trong họ tên. Không đoán.
+    Kính ngữ đứng đầu ("anh Khoa", "chị Phương") được bỏ khi còn từ phía sau; "Chi"/"Anh" đứng một mình vẫn là tên."""
     want = tokens(name)
+    while len(want) > 1 and want[0] in _HONORIFICS:
+        want = want[1:]
     if not want:
         return []
     exact = [m for m in members if tokens(m.display_name) == want]
@@ -216,12 +225,13 @@ class MockF05Agent:
 
     # -------------------------------------------------------------- tool call (đếm ngân sách + observation)
 
-    def _tool(self, run: AgentRun, name: str, fn: Callable[[], Any], now: datetime) -> Any:
+    def _tool(self, run: AgentRun, name: str, fn: Callable[[], Any], now: datetime, why: str = '') -> Any:
         if run.budget.tool_calls_exhausted():
             raise _Stop(StopReason.LIMIT_REACHED, 'Vượt ngân sách 15 lời gọi tool trong một run.')
         run.budget.record_tool_call()
         call_id = f'call-{uuid.uuid4().hex[:10]}'
-        run.events.append((EventType.AGENT_TOOL_CALLED, {'tool_contract': name, 'call_id': call_id}))
+        run.events.append((EventType.AGENT_TOOL_CALLED, {'tool_contract': name, 'call_id': call_id, 'reason': why,
+                                                         'budget_used': run.budget.used_tool_calls}))
         result = fn()
         complete = getattr(result, 'complete', None)
         if isinstance(result, Recommendation):
@@ -237,7 +247,7 @@ class MockF05Agent:
         run.observations.append(obs)
         run.events.append((EventType.AGENT_TOOL_RESULT, {'tool_contract': name, 'call_id': call_id,
                                                          'complete': complete, 'status': obs.status,
-                                                         'source_ids': ids}))
+                                                         'source_ids': ids, 'summary': obs.summary}))
         return result
 
     # -------------------------------------------------------------- run
@@ -288,7 +298,8 @@ class MockF05Agent:
         draft_base = dict(title=title, priority=f['priority'], due_date=f['due_date'])
 
         # ---- assignee (§4.4)
-        members_page = self._tool(run, 'list_members', lambda: self._r.list_members(pid), now)
+        members_page = self._tool(run, 'list_members', lambda: self._r.list_members(pid), now,
+                                  why='Xác định người được giao trong project (READ list_members)')
         members = members_page.items
         assignee_id: str | None = None
         resolution = AssignmentResolution.UNASSIGNED
@@ -325,7 +336,8 @@ class MockF05Agent:
         if 'cycle_id' in ov:
             cycle_id = ov['cycle_id']
         elif f['cycle_text']:
-            cycles = self._tool(run, 'list_cycles', lambda: self._r.list_cycles(pid), now).items
+            cycles = self._tool(run, 'list_cycles', lambda: self._r.list_cycles(pid), now,
+                                why=f'Người dùng nêu Cycle "{f["cycle_text"]}" — tra ID Cycle').items
             x = f['cycle_text']
             hit = [c for c in cycles if fold(c.name) in (x, f'sprint {x}', f'cycle {x}')]
             if len(hit) == 1:
@@ -337,7 +349,8 @@ class MockF05Agent:
                 return
 
         # ---- kiểm tra trùng (§7.1: cần read_complete trước khi kết luận không trùng)
-        found = self._tool(run, 'search_work_items', lambda: self._r.search_work_items(pid, query=title), now)
+        found = self._tool(run, 'search_work_items', lambda: self._r.search_work_items(pid, query=title), now,
+                           why='Kiểm tra trùng trước khi lập đề xuất (§7.1, cần read_complete)')
         if not found.complete:
             raise _Stop(StopReason.READ_FAILED, 'Tìm Work Item chưa đọc đủ trang — không kết luận được là không '
                                                 'trùng nên chưa lập đề xuất.')
@@ -359,13 +372,22 @@ class MockF05Agent:
         if assignee_id is None or resolution == AssignmentResolution.EXPLICIT_COMPARED:
             rec = self._tool(run, 'recommend_assignees', lambda: self._f03.recommend(RecommendAssigneesInput(
                 action_id=action_id, project_id=pid, work_item_draft=draft, explicit_assignee=assignee_id,
-                request_id=f'req-{uuid.uuid4().hex[:10]}'), now=now), now)
+                request_id=f'req-{uuid.uuid4().hex[:10]}'), now=now), now,
+                why=('Người dùng muốn so sánh với người đã chỉ định' if assignee_id
+                     else 'Chưa có người được giao → gọi F03 lấy tối đa 3 gợi ý (§4.4)'))
             run.recommendation = rec
             run.events.append((EventType.F03_RECOMMENDATION, {
                 'recommendation_id': rec.recommendation_id, 'eligible_count': len(rec.eligible_member_ids),
                 'evaluated_count': len(rec.evaluated_member_ids),
                 'candidate_ids': [c.member_id for c in rec.candidates], 'data_complete': rec.data_complete,
-                'limitations': rec.limitations, 'model_version': rec.model_version}))
+                'limitations': rec.limitations, 'model_version': rec.model_version,
+                'requirements': rec.requirements,
+                # Chỉ ID + nhãn + số đếm (không rationale/văn bản tự do) để Trace Viewer hiển thị evidence F03.
+                'candidates': [{'rank': c.rank, 'member_id': c.member_id, 'fit_level': c.fit_level.value,
+                                'evidence_work_item_ids': c.evidence_work_item_ids,
+                                'skill_evidence_refs': c.skill_evidence_refs,
+                                'open': c.workload_snapshot.open_count, 'overdue': c.workload_snapshot.overdue_count,
+                                'gaps': len(c.gaps)} for c in rec.candidates]}))
 
         payload = CreateWorkItemPayload(
             title=title, description=f'Yêu cầu gốc (chat): {text.strip()[:500]}', priority=f['priority'],

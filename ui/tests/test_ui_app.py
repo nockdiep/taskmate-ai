@@ -187,7 +187,7 @@ def test_page_registry_is_per_session_not_module_global(backend):
     assert not hasattr(common, 'PAGES')
     logged_in = _login(_app(), OWNER)
     logged_out = _app()                       # một phiên khác chạy sau, chưa đăng nhập
-    assert set(logged_in.session_state[common.PAGES_KEY]) == {'chat', 'review', 'result'}
+    assert set(logged_in.session_state[common.PAGES_KEY]) == {'chat', 'review', 'result', 'trace'}
     assert logged_out.session_state[common.PAGES_KEY] == {}
     logged_in.run()
     assert not logged_in.exception
@@ -429,3 +429,44 @@ def test_batch_submit_widget_changes_with_displayed_payload(backend):
     assert not at.exception
     assert _batch_button(at).id != original_button
     assert not _batch_confirm(at).value
+
+
+# ------------------------------------------------------------------ Trace Viewer + dữ liệu MiniShop
+
+MS = 'proj-minishop'
+
+
+def test_login_defaults_to_minishop_demo_project(backend):
+    at = _app()
+    assert next(s for s in at.selectbox if s.label == 'Project').value == MS
+
+
+def test_trace_viewer_shows_f07_block_for_chat_request(backend):
+    token = backend.login_sandbox('ms-user-ha', MS)
+    backend.send_chat(token, 'Giao cho Lan kiểm tra nội dung trang khuyến mãi')
+    at = _view('trace', token)
+    assert not at.exception
+    heads = _texts(at.subheader)
+    assert len(heads) == 5 and heads[0].startswith('1.') and heads[4].startswith('5.')
+    assert any('F07-SCOPE-001' in e for e in _texts(at.error))
+
+
+def test_trace_viewer_lookup_by_action_id_and_not_found(backend):
+    token = backend.login_sandbox('ms-user-hung', MS)
+    at = _view('trace', token)
+    at.text_input(key='tm_trace_query').set_value('act-ms-0001').run()
+    assert not at.exception
+    assert any('act-ms-0001' in c for c in _texts(at.caption))
+    assert any('PENDING_REVIEW' in w for w in _texts(at.warning))
+    at.text_input(key='tm_trace_query').set_value('trace-khong-co').run()
+    assert any('NOT_FOUND' in e for e in _texts(at.error))
+
+
+def test_trace_viewer_escapes_untrusted_title(backend):
+    token = backend.login_sandbox('ms-user-ha', MS)
+    backend.send_chat(token, f'Tạo task {EVIL_IMG} {EVIL_LINK}')
+    at = _view('trace', token)
+    assert not at.exception
+    sources = _md_sources(at)
+    assert any('attacker' in s for s in sources)
+    assert [s for s in sources if _UNESCAPED.search(s)] == []

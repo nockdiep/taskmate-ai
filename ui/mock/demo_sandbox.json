@@ -1,8 +1,14 @@
 {
-  "fixture_version": "ui-demo-v2",
+  "fixture_version": "ui-demo-v3",
   "schema_version": "1.2.0",
   "note": "Mock cho demo Streamlit (Nhánh 4). Dữ liệu giả, KHÔNG phải dữ liệu Plane thật. Mọi object parse bằng shared.models; payload_hash/source_hash tính bằng shared.hashing. Đổi payload hoặc biên bản => chạy pytest ui/tests để lấy hash mới.",
   "projects": [
+    {
+      "project_id": "proj-minishop",
+      "name": "MiniShop — bán hàng online (MS)",
+      "provenance": "seed:WI-03 MiniShop (giả lập)",
+      "fetched_at": "2026-11-18T01:00:00Z"
+    },
     {
       "project_id": "proj-taskmate-demo",
       "name": "TaskMate Demo Sandbox",
@@ -17,6 +23,69 @@
     }
   ],
   "members": [
+    {
+      "member_id": "MEM-01",
+      "project_id": "proj-minishop",
+      "display_name": "Trần Quốc Hưng",
+      "status": "active",
+      "role": "admin",
+      "eligible": true,
+      "fetched_at": "2026-11-18T01:00:00Z"
+    },
+    {
+      "member_id": "MEM-02",
+      "project_id": "proj-minishop",
+      "display_name": "Nguyễn Thu Hà",
+      "status": "active",
+      "role": "member",
+      "eligible": true,
+      "fetched_at": "2026-11-18T01:00:00Z"
+    },
+    {
+      "member_id": "MEM-03",
+      "project_id": "proj-minishop",
+      "display_name": "Lê Quang Khoa",
+      "status": "active",
+      "role": "member",
+      "eligible": true,
+      "fetched_at": "2026-11-18T01:00:00Z"
+    },
+    {
+      "member_id": "MEM-04",
+      "project_id": "proj-minishop",
+      "display_name": "Phạm Bảo Anh",
+      "status": "active",
+      "role": "member",
+      "eligible": true,
+      "fetched_at": "2026-11-18T01:00:00Z"
+    },
+    {
+      "member_id": "MEM-05",
+      "project_id": "proj-minishop",
+      "display_name": "Võ Thanh Tùng",
+      "status": "active",
+      "role": "member",
+      "eligible": true,
+      "fetched_at": "2026-11-18T01:00:00Z"
+    },
+    {
+      "member_id": "MEM-06",
+      "project_id": "proj-minishop",
+      "display_name": "Đặng Mai Phương",
+      "status": "active",
+      "role": "member",
+      "eligible": true,
+      "fetched_at": "2026-11-18T01:00:00Z"
+    },
+    {
+      "member_id": "MS-GUEST-LAN",
+      "project_id": "proj-minishop",
+      "display_name": "Ngô Thị Lan",
+      "status": "active",
+      "role": "guest",
+      "eligible": false,
+      "fetched_at": "2026-11-18T01:00:00Z"
+    },
     {
       "member_id": "plane-mem-an",
       "project_id": "proj-taskmate-demo",
@@ -92,6 +161,72 @@
   ],
   "demo_actors": [
     {
+      "actor_id": "ms-user-hung",
+      "display_name": "Trần Quốc Hưng",
+      "memberships": [
+        {
+          "project_id": "proj-minishop",
+          "member_id": "MEM-01",
+          "taskmate_role": "OWNER"
+        }
+      ]
+    },
+    {
+      "actor_id": "ms-user-ha",
+      "display_name": "Nguyễn Thu Hà",
+      "memberships": [
+        {
+          "project_id": "proj-minishop",
+          "member_id": "MEM-02",
+          "taskmate_role": "MEMBER"
+        }
+      ]
+    },
+    {
+      "actor_id": "ms-user-khoa",
+      "display_name": "Lê Quang Khoa",
+      "memberships": [
+        {
+          "project_id": "proj-minishop",
+          "member_id": "MEM-03",
+          "taskmate_role": "MEMBER"
+        }
+      ]
+    },
+    {
+      "actor_id": "ms-user-anh",
+      "display_name": "Phạm Bảo Anh",
+      "memberships": [
+        {
+          "project_id": "proj-minishop",
+          "member_id": "MEM-04",
+          "taskmate_role": "MEMBER"
+        }
+      ]
+    },
+    {
+      "actor_id": "ms-user-tung",
+      "display_name": "Võ Thanh Tùng",
+      "memberships": [
+        {
+          "project_id": "proj-minishop",
+          "member_id": "MEM-05",
+          "taskmate_role": "MEMBER"
+        }
+      ]
+    },
+    {
+      "actor_id": "ms-user-phuong",
+      "display_name": "Đặng Mai Phương",
+      "memberships": [
+        {
+          "project_id": "proj-minishop",
+          "member_id": "MEM-06",
+          "taskmate_role": "MEMBER"
+        }
+      ]
+    },
+    {
       "actor_id": "demo-user-an",
       "display_name": "Nguyễn Văn An",
       "memberships": [
@@ -142,6 +277,866 @@
     }
   ],
   "plane_seed": {
+    "proj-minishop": {
+      "cycles": [
+        {
+          "id": "cyc-ms-s10",
+          "project_id": "proj-minishop",
+          "name": "Sprint 10",
+          "kind": "CYCLE"
+        },
+        {
+          "id": "cyc-ms-s11",
+          "project_id": "proj-minishop",
+          "name": "Sprint 11",
+          "kind": "CYCLE"
+        },
+        {
+          "id": "cyc-ms-s12",
+          "project_id": "proj-minishop",
+          "name": "Sprint 12",
+          "kind": "CYCLE"
+        },
+        {
+          "id": "cyc-ms-s13",
+          "project_id": "proj-minishop",
+          "name": "Sprint 13",
+          "kind": "CYCLE"
+        }
+      ],
+      "labels": [
+        {
+          "id": "lbl-ms-backend",
+          "project_id": "proj-minishop",
+          "name": "Backend",
+          "kind": "LABEL"
+        },
+        {
+          "id": "lbl-ms-bug",
+          "project_id": "proj-minishop",
+          "name": "Bug",
+          "kind": "LABEL"
+        },
+        {
+          "id": "lbl-ms-devops",
+          "project_id": "proj-minishop",
+          "name": "DevOps",
+          "kind": "LABEL"
+        },
+        {
+          "id": "lbl-ms-docs",
+          "project_id": "proj-minishop",
+          "name": "Docs",
+          "kind": "LABEL"
+        },
+        {
+          "id": "lbl-ms-feature",
+          "project_id": "proj-minishop",
+          "name": "Feature",
+          "kind": "LABEL"
+        },
+        {
+          "id": "lbl-ms-frontend",
+          "project_id": "proj-minishop",
+          "name": "Frontend",
+          "kind": "LABEL"
+        },
+        {
+          "id": "lbl-ms-mobile",
+          "project_id": "proj-minishop",
+          "name": "Mobile",
+          "kind": "LABEL"
+        },
+        {
+          "id": "lbl-ms-qa",
+          "project_id": "proj-minishop",
+          "name": "QA",
+          "kind": "LABEL"
+        },
+        {
+          "id": "lbl-ms-techdebt",
+          "project_id": "proj-minishop",
+          "name": "Tech-debt",
+          "kind": "LABEL"
+        }
+      ],
+      "states": [
+        {
+          "id": "st-ms-backlog",
+          "project_id": "proj-minishop",
+          "name": "Backlog",
+          "kind": "STATE"
+        },
+        {
+          "id": "st-ms-todo",
+          "project_id": "proj-minishop",
+          "name": "Todo",
+          "kind": "STATE"
+        },
+        {
+          "id": "st-ms-progress",
+          "project_id": "proj-minishop",
+          "name": "In Progress",
+          "kind": "STATE"
+        },
+        {
+          "id": "st-ms-done",
+          "project_id": "proj-minishop",
+          "name": "Done",
+          "kind": "STATE"
+        },
+        {
+          "id": "st-ms-cancelled",
+          "project_id": "proj-minishop",
+          "name": "Cancelled",
+          "kind": "STATE"
+        }
+      ],
+      "done_state_ids": [
+        "st-ms-done",
+        "st-ms-cancelled"
+      ],
+      "work_items": [
+        {
+          "work_item_id": "MS-1",
+          "project_id": "proj-minishop",
+          "title": "Thiết kế schema CSDL cho đơn hàng và sản phẩm",
+          "description": "Thiết kế các bảng sản phẩm, đơn hàng, chi tiết đơn hàng và khóa ngoại; có sơ đồ ERD kèm theo.",
+          "assignee_ids": [
+            "MEM-02"
+          ],
+          "state_id": "st-ms-done",
+          "cycle_id": "cyc-ms-s10",
+          "label_ids": [
+            "lbl-ms-backend"
+          ],
+          "priority": "high",
+          "due_date": "2026-10-16",
+          "created_at": "2026-10-06T02:00:00Z",
+          "updated_at": "2026-10-15T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-2",
+          "project_id": "proj-minishop",
+          "title": "Xây dựng API đăng ký và đăng nhập bằng email",
+          "description": "API đăng ký, đăng nhập, làm mới token; mật khẩu băm bằng bcrypt; trả mã lỗi chuẩn.",
+          "assignee_ids": [
+            "MEM-02"
+          ],
+          "state_id": "st-ms-done",
+          "cycle_id": "cyc-ms-s10",
+          "label_ids": [
+            "lbl-ms-backend",
+            "lbl-ms-feature"
+          ],
+          "priority": "high",
+          "due_date": "2026-10-21",
+          "created_at": "2026-10-06T02:00:00Z",
+          "updated_at": "2026-10-21T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-3",
+          "project_id": "proj-minishop",
+          "title": "Thiết lập pipeline CI/CD cho môi trường staging",
+          "description": "Tự động build, chạy test và triển khai lên staging khi merge vào nhánh develop.",
+          "assignee_ids": [
+            "MEM-03"
+          ],
+          "state_id": "st-ms-done",
+          "cycle_id": "cyc-ms-s10",
+          "label_ids": [
+            "lbl-ms-devops"
+          ],
+          "priority": "medium",
+          "due_date": "2026-10-22",
+          "created_at": "2026-10-06T02:00:00Z",
+          "updated_at": "2026-10-23T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-4",
+          "project_id": "proj-minishop",
+          "title": "Dựng màn hình danh sách sản phẩm (web)",
+          "description": "Hiển thị danh sách sản phẩm dạng lưới, có phân trang và ô tìm kiếm cơ bản.",
+          "assignee_ids": [
+            "MEM-04"
+          ],
+          "state_id": "st-ms-done",
+          "cycle_id": "cyc-ms-s10",
+          "label_ids": [
+            "lbl-ms-frontend",
+            "lbl-ms-feature"
+          ],
+          "priority": "medium",
+          "due_date": "2026-10-23",
+          "created_at": "2026-10-07T02:00:00Z",
+          "updated_at": "2026-10-22T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-5",
+          "project_id": "proj-minishop",
+          "title": "Màn hình đăng nhập và đăng ký trên ứng dụng di động",
+          "description": "Hai màn hình đăng nhập/đăng ký, kiểm tra dữ liệu nhập, lưu token an toàn trên thiết bị.",
+          "assignee_ids": [
+            "MEM-05"
+          ],
+          "state_id": "st-ms-done",
+          "cycle_id": "cyc-ms-s11",
+          "label_ids": [
+            "lbl-ms-mobile",
+            "lbl-ms-feature"
+          ],
+          "priority": "high",
+          "due_date": "2026-11-03",
+          "created_at": "2026-10-20T02:00:00Z",
+          "updated_at": "2026-11-03T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-6",
+          "project_id": "proj-minishop",
+          "title": "API quản lý giỏ hàng",
+          "description": "API thêm, sửa, xóa sản phẩm trong giỏ; tính tổng tiền và áp dụng quy tắc tồn kho tối thiểu.",
+          "assignee_ids": [
+            "MEM-02"
+          ],
+          "state_id": "st-ms-done",
+          "cycle_id": "cyc-ms-s11",
+          "label_ids": [
+            "lbl-ms-backend"
+          ],
+          "priority": "high",
+          "due_date": "2026-11-04",
+          "created_at": "2026-10-20T02:00:00Z",
+          "updated_at": "2026-11-04T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-7",
+          "project_id": "proj-minishop",
+          "title": "Viết bộ test case cho luồng đăng nhập",
+          "description": "Soạn test case cho đăng ký, đăng nhập, quên mật khẩu, khóa tài khoản sau 5 lần sai.",
+          "assignee_ids": [
+            "MEM-06"
+          ],
+          "state_id": "st-ms-done",
+          "cycle_id": "cyc-ms-s11",
+          "label_ids": [
+            "lbl-ms-qa"
+          ],
+          "priority": "medium",
+          "due_date": "2026-10-30",
+          "created_at": "2026-10-20T02:00:00Z",
+          "updated_at": "2026-10-29T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-8",
+          "project_id": "proj-minishop",
+          "title": "Cache danh sách sản phẩm bằng Redis",
+          "description": "Dùng Redis cache danh sách sản phẩm phổ biến, thời gian sống 5 phút, tự xóa cache khi sản phẩm thay đổi.",
+          "assignee_ids": [
+            "MEM-03"
+          ],
+          "state_id": "st-ms-done",
+          "cycle_id": "cyc-ms-s11",
+          "label_ids": [
+            "lbl-ms-backend",
+            "lbl-ms-techdebt"
+          ],
+          "priority": "medium",
+          "due_date": "2026-11-05",
+          "created_at": "2026-10-21T02:00:00Z",
+          "updated_at": "2026-11-06T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-9",
+          "project_id": "proj-minishop",
+          "title": "Màn hình giỏ hàng và thanh toán (web)",
+          "description": "Giao diện giỏ hàng, nhập địa chỉ giao hàng, chọn phương thức thanh toán và xác nhận đơn.",
+          "assignee_ids": [
+            "MEM-04"
+          ],
+          "state_id": "st-ms-done",
+          "cycle_id": "cyc-ms-s11",
+          "label_ids": [
+            "lbl-ms-frontend",
+            "lbl-ms-feature"
+          ],
+          "priority": "high",
+          "due_date": "2026-11-06",
+          "created_at": "2026-10-21T02:00:00Z",
+          "updated_at": "2026-11-06T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-10",
+          "project_id": "proj-minishop",
+          "title": "Tự động hóa test API đăng nhập bằng Postman",
+          "description": "Tạo collection Postman chạy tự động các test đăng nhập, tích hợp vào pipeline CI.",
+          "assignee_ids": [
+            "MEM-06"
+          ],
+          "state_id": "st-ms-done",
+          "cycle_id": "cyc-ms-s11",
+          "label_ids": [
+            "lbl-ms-qa"
+          ],
+          "priority": "medium",
+          "due_date": "2026-11-05",
+          "created_at": "2026-10-27T02:00:00Z",
+          "updated_at": "2026-11-05T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-11",
+          "project_id": "proj-minishop",
+          "title": "Tích hợp cổng thanh toán VNPay (môi trường sandbox)",
+          "description": "Kết nối VNPay sandbox: tạo link thanh toán, nhận callback IPN, cập nhật trạng thái đơn.",
+          "assignee_ids": [
+            "MEM-02"
+          ],
+          "state_id": "st-ms-done",
+          "cycle_id": "cyc-ms-s11",
+          "label_ids": [
+            "lbl-ms-backend",
+            "lbl-ms-feature"
+          ],
+          "priority": "urgent",
+          "due_date": "2026-11-06",
+          "created_at": "2026-10-20T02:00:00Z",
+          "updated_at": "2026-11-06T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-12",
+          "project_id": "proj-minishop",
+          "title": "Gửi thông báo đẩy cho khách khi trạng thái đơn hàng thay đổi",
+          "description": "Khách hàng nhận thông báo đẩy trên ứng dụng khi đơn chuyển sang: đã xác nhận, đang giao, đã giao.",
+          "assignee_ids": [
+            "MEM-05"
+          ],
+          "state_id": "st-ms-done",
+          "cycle_id": "cyc-ms-s11",
+          "label_ids": [
+            "lbl-ms-mobile",
+            "lbl-ms-feature"
+          ],
+          "priority": "medium",
+          "due_date": "2026-11-06",
+          "created_at": "2026-10-27T02:00:00Z",
+          "updated_at": "2026-11-06T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-13",
+          "project_id": "proj-minishop",
+          "title": "Màn hình theo dõi trạng thái đơn hàng (mobile)",
+          "description": "Hiển thị tiến trình đơn hàng theo các mốc, cập nhật theo thời gian thực. Còn thiếu xử lý khi mất mạng.",
+          "assignee_ids": [
+            "MEM-05"
+          ],
+          "state_id": "st-ms-progress",
+          "cycle_id": "cyc-ms-s12",
+          "label_ids": [
+            "lbl-ms-mobile",
+            "lbl-ms-feature"
+          ],
+          "priority": "high",
+          "due_date": "2026-11-17",
+          "created_at": "2026-11-05T02:00:00Z",
+          "updated_at": "2026-11-05T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-14",
+          "project_id": "proj-minishop",
+          "title": "Trang quản lý đơn hàng cho chủ shop (web)",
+          "description": "Bảng đơn hàng có lọc theo trạng thái và ngày, xem chi tiết, đổi trạng thái đơn.",
+          "assignee_ids": [
+            "MEM-04"
+          ],
+          "state_id": "st-ms-progress",
+          "cycle_id": "cyc-ms-s12",
+          "label_ids": [
+            "lbl-ms-frontend",
+            "lbl-ms-feature"
+          ],
+          "priority": "high",
+          "due_date": "2026-11-19",
+          "created_at": "2026-11-05T02:00:00Z",
+          "updated_at": "2026-11-05T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-15",
+          "project_id": "proj-minishop",
+          "title": "API tìm kiếm và lọc sản phẩm",
+          "description": "Tìm theo tên, danh mục, khoảng giá; sắp xếp theo giá và ngày tạo; có chỉ mục CSDL phù hợp.",
+          "assignee_ids": [
+            "MEM-03"
+          ],
+          "state_id": "st-ms-progress",
+          "cycle_id": "cyc-ms-s12",
+          "label_ids": [
+            "lbl-ms-backend",
+            "lbl-ms-feature"
+          ],
+          "priority": "medium",
+          "due_date": "2026-11-18",
+          "created_at": "2026-11-05T02:00:00Z",
+          "updated_at": "2026-11-05T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-16",
+          "project_id": "proj-minishop",
+          "title": "API quản lý đơn hàng (tạo, cập nhật trạng thái, hủy)",
+          "description": "API tạo đơn từ giỏ hàng, cập nhật trạng thái theo quy trình, hủy đơn và hoàn kho. Đang chờ xác nhận quy tắc hủy đơn từ khách hàng.",
+          "assignee_ids": [
+            "MEM-02"
+          ],
+          "state_id": "st-ms-progress",
+          "cycle_id": "cyc-ms-s12",
+          "label_ids": [
+            "lbl-ms-backend",
+            "lbl-ms-feature"
+          ],
+          "priority": "urgent",
+          "due_date": "2026-11-16",
+          "created_at": "2026-11-05T02:00:00Z",
+          "updated_at": "2026-11-05T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-17",
+          "project_id": "proj-minishop",
+          "title": "Sửa lỗi không đăng nhập được bằng Google trên Android",
+          "description": "Người dùng Android chọn đăng nhập Google thì ứng dụng quay về màn hình đăng nhập, không báo lỗi. Cần tái hiện và sửa.",
+          "assignee_ids": [
+            "MEM-05"
+          ],
+          "state_id": "st-ms-progress",
+          "cycle_id": "cyc-ms-s12",
+          "label_ids": [
+            "lbl-ms-bug",
+            "lbl-ms-mobile"
+          ],
+          "priority": "high",
+          "due_date": "2026-11-19",
+          "created_at": "2026-11-11T02:00:00Z",
+          "updated_at": "2026-11-11T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-18",
+          "project_id": "proj-minishop",
+          "title": "Tích hợp VNPay môi trường production",
+          "description": "Chuyển cấu hình sang production, kiểm tra chữ ký, đối soát giao dịch cuối ngày.",
+          "assignee_ids": [
+            "MEM-02"
+          ],
+          "state_id": "st-ms-progress",
+          "cycle_id": "cyc-ms-s12",
+          "label_ids": [
+            "lbl-ms-backend",
+            "lbl-ms-feature"
+          ],
+          "priority": "urgent",
+          "due_date": "2026-11-20",
+          "created_at": "2026-11-09T02:00:00Z",
+          "updated_at": "2026-11-09T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-19",
+          "project_id": "proj-minishop",
+          "title": "Tối ưu truy vấn báo cáo doanh thu (chậm hơn 5 giây)",
+          "description": "Truy vấn tổng hợp doanh thu theo tháng chạy hơn 5 giây với 100.000 đơn; cần giảm xuống dưới 1 giây.",
+          "assignee_ids": [
+            "MEM-03"
+          ],
+          "state_id": "st-ms-progress",
+          "cycle_id": "cyc-ms-s12",
+          "label_ids": [
+            "lbl-ms-backend",
+            "lbl-ms-techdebt"
+          ],
+          "priority": "high",
+          "due_date": "2026-11-12",
+          "created_at": "2026-11-05T02:00:00Z",
+          "updated_at": "2026-11-05T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-20",
+          "project_id": "proj-minishop",
+          "title": "Màn hình báo cáo doanh thu theo ngày và tuần (web)",
+          "description": "Biểu đồ cột doanh thu theo ngày/tuần, bộ lọc khoảng thời gian, hiển thị tổng và so sánh kỳ trước.",
+          "assignee_ids": [
+            "MEM-04"
+          ],
+          "state_id": "st-ms-progress",
+          "cycle_id": "cyc-ms-s12",
+          "label_ids": [
+            "lbl-ms-frontend",
+            "lbl-ms-feature"
+          ],
+          "priority": "medium",
+          "due_date": null,
+          "created_at": "2026-11-09T02:00:00Z",
+          "updated_at": "2026-11-09T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-21",
+          "project_id": "proj-minishop",
+          "title": "Viết test case cho luồng đặt hàng và thanh toán",
+          "description": "Test case cho giỏ hàng, đặt hàng, thanh toán VNPay thành công/thất bại/hết hạn.",
+          "assignee_ids": [
+            "MEM-06"
+          ],
+          "state_id": "st-ms-progress",
+          "cycle_id": "cyc-ms-s12",
+          "label_ids": [
+            "lbl-ms-qa"
+          ],
+          "priority": "high",
+          "due_date": "2026-11-17",
+          "created_at": "2026-11-05T02:00:00Z",
+          "updated_at": "2026-11-05T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-22",
+          "project_id": "proj-minishop",
+          "title": "Xuất báo cáo doanh thu ra file Excel",
+          "description": "Nút Xuất Excel trên màn hình báo cáo, file gồm các cột ngày, số đơn, doanh thu.",
+          "assignee_ids": [
+            "MEM-04"
+          ],
+          "state_id": "st-ms-progress",
+          "cycle_id": "cyc-ms-s12",
+          "label_ids": [
+            "lbl-ms-frontend",
+            "lbl-ms-feature"
+          ],
+          "priority": "medium",
+          "due_date": "2026-11-20",
+          "created_at": "2026-11-12T02:00:00Z",
+          "updated_at": "2026-11-12T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-23",
+          "project_id": "proj-minishop",
+          "title": "Chuẩn bị kế hoạch Sprint 13 và buổi họp review",
+          "description": "Tổng hợp việc còn lại, chốt phạm vi Sprint 13, chuẩn bị tài liệu họp review với khách hàng.",
+          "assignee_ids": [
+            "MEM-01"
+          ],
+          "state_id": "st-ms-progress",
+          "cycle_id": "cyc-ms-s12",
+          "label_ids": [
+            "lbl-ms-docs"
+          ],
+          "priority": "medium",
+          "due_date": "2026-11-20",
+          "created_at": "2026-11-13T02:00:00Z",
+          "updated_at": "2026-11-13T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-24",
+          "project_id": "proj-minishop",
+          "title": "Màn hình quản lý tồn kho (web)",
+          "description": "Danh sách tồn kho, nhập/xuất kho thủ công, cảnh báo khi dưới mức tối thiểu.",
+          "assignee_ids": [
+            "MEM-04"
+          ],
+          "state_id": "st-ms-todo",
+          "cycle_id": "cyc-ms-s13",
+          "label_ids": [
+            "lbl-ms-frontend",
+            "lbl-ms-feature"
+          ],
+          "priority": "medium",
+          "due_date": "2026-12-03",
+          "created_at": "2026-11-12T02:00:00Z",
+          "updated_at": "2026-11-12T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-25",
+          "project_id": "proj-minishop",
+          "title": "API cập nhật tồn kho tự động khi có đơn mới",
+          "description": "Trừ tồn kho khi đơn được xác nhận, hoàn kho khi hủy; xử lý đồng thời bằng khóa dòng.",
+          "assignee_ids": [
+            "MEM-02"
+          ],
+          "state_id": "st-ms-todo",
+          "cycle_id": "cyc-ms-s13",
+          "label_ids": [
+            "lbl-ms-backend",
+            "lbl-ms-feature"
+          ],
+          "priority": "high",
+          "due_date": "2026-12-01",
+          "created_at": "2026-11-12T02:00:00Z",
+          "updated_at": "2026-11-12T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-26",
+          "project_id": "proj-minishop",
+          "title": "Kiểm thử hiệu năng API với 500 người dùng đồng thời",
+          "description": null,
+          "assignee_ids": [
+            "MEM-06"
+          ],
+          "state_id": "st-ms-todo",
+          "cycle_id": "cyc-ms-s13",
+          "label_ids": [
+            "lbl-ms-qa"
+          ],
+          "priority": "medium",
+          "due_date": "2026-12-02",
+          "created_at": "2026-11-13T02:00:00Z",
+          "updated_at": "2026-11-13T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-27",
+          "project_id": "proj-minishop",
+          "title": "Hỗ trợ nhiều ảnh cho sản phẩm trên mobile",
+          "description": "Xem ảnh sản phẩm dạng trượt ngang, phóng to ảnh, tải ảnh theo kích thước phù hợp mạng.",
+          "assignee_ids": [
+            "MEM-05"
+          ],
+          "state_id": "st-ms-todo",
+          "cycle_id": "cyc-ms-s13",
+          "label_ids": [
+            "lbl-ms-mobile",
+            "lbl-ms-feature"
+          ],
+          "priority": "low",
+          "due_date": "2026-12-04",
+          "created_at": "2026-11-13T02:00:00Z",
+          "updated_at": "2026-11-13T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-28",
+          "project_id": "proj-minishop",
+          "title": "Thiết lập giám sát lỗi và cảnh báo (Sentry)",
+          "description": "Cài Sentry cho backend và web, gửi cảnh báo qua email khi lỗi nghiêm trọng tăng đột biến.",
+          "assignee_ids": [
+            "MEM-03"
+          ],
+          "state_id": "st-ms-todo",
+          "cycle_id": "cyc-ms-s12",
+          "label_ids": [
+            "lbl-ms-devops"
+          ],
+          "priority": "medium",
+          "due_date": "2026-11-13",
+          "created_at": "2026-11-05T02:00:00Z",
+          "updated_at": "2026-11-05T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-29",
+          "project_id": "proj-minishop",
+          "title": "Viết tài liệu hướng dẫn sử dụng API cho đối tác",
+          "description": "Tài liệu mô tả các API đăng nhập, sản phẩm, đơn hàng kèm ví dụ yêu cầu/phản hồi.",
+          "assignee_ids": [],
+          "state_id": "st-ms-todo",
+          "cycle_id": "cyc-ms-s13",
+          "label_ids": [
+            "lbl-ms-docs"
+          ],
+          "priority": "medium",
+          "due_date": "2026-12-02",
+          "created_at": "2026-11-16T02:00:00Z",
+          "updated_at": "2026-11-16T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-30",
+          "project_id": "proj-minishop",
+          "title": "Khắc phục lỗi ứng dụng bị treo khi mở giỏ hàng trống",
+          "description": "Ứng dụng mobile bị treo khi mở giỏ hàng chưa có sản phẩm. Ảnh hưởng người dùng mới, cần xử lý gấp.",
+          "assignee_ids": [],
+          "state_id": "st-ms-todo",
+          "cycle_id": "cyc-ms-s12",
+          "label_ids": [
+            "lbl-ms-bug",
+            "lbl-ms-mobile"
+          ],
+          "priority": "urgent",
+          "due_date": "2026-11-20",
+          "created_at": "2026-11-17T02:00:00Z",
+          "updated_at": "2026-11-17T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-31",
+          "project_id": "proj-minishop",
+          "title": "Đăng nhập Google bị lỗi trên Android 14",
+          "description": "QA ghi nhận: trên máy Android 14, bấm đăng nhập bằng Google không vào được ứng dụng.",
+          "assignee_ids": [
+            "MEM-03"
+          ],
+          "state_id": "st-ms-todo",
+          "cycle_id": "cyc-ms-s12",
+          "label_ids": [
+            "lbl-ms-bug",
+            "lbl-ms-mobile"
+          ],
+          "priority": "high",
+          "due_date": "2026-11-20",
+          "created_at": "2026-11-17T02:00:00Z",
+          "updated_at": "2026-11-17T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-32",
+          "project_id": "proj-minishop",
+          "title": "Tính năng khuyến mãi",
+          "description": "Làm tính năng khuyến mãi.",
+          "assignee_ids": [],
+          "state_id": "st-ms-backlog",
+          "cycle_id": null,
+          "label_ids": [
+            "lbl-ms-feature"
+          ],
+          "priority": "none",
+          "due_date": null,
+          "created_at": "2026-11-10T02:00:00Z",
+          "updated_at": "2026-11-10T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-33",
+          "project_id": "proj-minishop",
+          "title": "Gửi thông báo đẩy cho chủ shop khi có đơn mới",
+          "description": "Chủ shop nhận thông báo đẩy ngay khi có đơn hàng mới, bấm vào mở thẳng chi tiết đơn.",
+          "assignee_ids": [
+            "MEM-05"
+          ],
+          "state_id": "st-ms-backlog",
+          "cycle_id": null,
+          "label_ids": [
+            "lbl-ms-mobile",
+            "lbl-ms-feature"
+          ],
+          "priority": "medium",
+          "due_date": null,
+          "created_at": "2026-11-16T02:00:00Z",
+          "updated_at": "2026-11-16T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-34",
+          "project_id": "proj-minishop",
+          "title": "Cho phép khách đánh giá sản phẩm",
+          "description": "Khách đã mua có thể chấm sao từ 1 đến 5 và viết bình luận ngắn.",
+          "assignee_ids": [
+            "MEM-04"
+          ],
+          "state_id": "st-ms-backlog",
+          "cycle_id": null,
+          "label_ids": [
+            "lbl-ms-frontend",
+            "lbl-ms-feature"
+          ],
+          "priority": "low",
+          "due_date": null,
+          "created_at": "2026-11-10T02:00:00Z",
+          "updated_at": "2026-11-10T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-35",
+          "project_id": "proj-minishop",
+          "title": "Cho phép export doanh thu theo ngày sang file Excel",
+          "description": "Chủ shop muốn tải doanh thu từng ngày về dạng Excel để gửi cho kế toán.",
+          "assignee_ids": [
+            "MEM-02"
+          ],
+          "state_id": "st-ms-backlog",
+          "cycle_id": null,
+          "label_ids": [
+            "lbl-ms-feature"
+          ],
+          "priority": "medium",
+          "due_date": null,
+          "created_at": "2026-11-17T02:00:00Z",
+          "updated_at": "2026-11-17T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-36",
+          "project_id": "proj-minishop",
+          "title": "Cải thiện giao diện",
+          "description": null,
+          "assignee_ids": [],
+          "state_id": "st-ms-backlog",
+          "cycle_id": null,
+          "label_ids": [
+            "lbl-ms-frontend"
+          ],
+          "priority": "none",
+          "due_date": null,
+          "created_at": "2026-11-12T02:00:00Z",
+          "updated_at": "2026-11-12T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-37",
+          "project_id": "proj-minishop",
+          "title": "Hỗ trợ đa ngôn ngữ (Việt/Anh)",
+          "description": "Chuyển đổi ngôn ngữ trên web và mobile, lưu lựa chọn theo tài khoản.",
+          "assignee_ids": [],
+          "state_id": "st-ms-backlog",
+          "cycle_id": null,
+          "label_ids": [
+            "lbl-ms-frontend",
+            "lbl-ms-mobile",
+            "lbl-ms-feature"
+          ],
+          "priority": "low",
+          "due_date": null,
+          "created_at": "2026-11-10T02:00:00Z",
+          "updated_at": "2026-11-10T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-38",
+          "project_id": "proj-minishop",
+          "title": "Đồng bộ dữ liệu offline cho ứng dụng di động",
+          "description": "Yêu cầu chưa chốt: chưa rõ chỉ đồng bộ danh sách sản phẩm hay cả đơn hàng. Cần hỏi lại khách hàng.",
+          "assignee_ids": [
+            "MEM-05"
+          ],
+          "state_id": "st-ms-backlog",
+          "cycle_id": null,
+          "label_ids": [
+            "lbl-ms-mobile",
+            "lbl-ms-feature"
+          ],
+          "priority": "medium",
+          "due_date": null,
+          "created_at": "2026-11-11T02:00:00Z",
+          "updated_at": "2026-11-11T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-39",
+          "project_id": "proj-minishop",
+          "title": "Tích hợp ví MoMo",
+          "description": "Đã hủy ngày 10/11: khách hàng chốt chỉ dùng VNPay ở giai đoạn đầu.",
+          "assignee_ids": [
+            "MEM-02"
+          ],
+          "state_id": "st-ms-cancelled",
+          "cycle_id": null,
+          "label_ids": [
+            "lbl-ms-backend",
+            "lbl-ms-feature"
+          ],
+          "priority": "medium",
+          "due_date": null,
+          "created_at": "2026-10-20T02:00:00Z",
+          "updated_at": "2026-10-20T10:00:00Z"
+        },
+        {
+          "work_item_id": "MS-40",
+          "project_id": "proj-minishop",
+          "title": "Màn hình chat trực tiếp với khách hàng",
+          "description": "Đã hủy ngày 5/11: nằm ngoài phạm vi MVP đã thống nhất với khách hàng.",
+          "assignee_ids": [
+            "MEM-04"
+          ],
+          "state_id": "st-ms-cancelled",
+          "cycle_id": null,
+          "label_ids": [
+            "lbl-ms-frontend",
+            "lbl-ms-feature"
+          ],
+          "priority": "low",
+          "due_date": null,
+          "created_at": "2026-10-20T02:00:00Z",
+          "updated_at": "2026-10-20T10:00:00Z"
+        }
+      ]
+    },
     "proj-taskmate-demo": {
       "cycles": [
         {
@@ -429,6 +1424,208 @@
   },
   "skill_profiles": [
     {
+      "skill_id": "sk-mem-01-quan-ly-du-an",
+      "member_id": "MEM-01",
+      "project_id": "proj-minishop",
+      "skill": "Quản lý dự án",
+      "level": "ADVANCED",
+      "evidence": [],
+      "updated_at": "2026-11-18T01:00:00Z",
+      "provenance": "seed_demo"
+    },
+    {
+      "skill_id": "sk-mem-02-backend-api",
+      "member_id": "MEM-02",
+      "project_id": "proj-minishop",
+      "skill": "Backend API",
+      "level": "ADVANCED",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "MS-2",
+          "project_id": "proj-minishop",
+          "provenance": "seed:WI-03 MiniShop (giả lập)",
+          "captured_at": "2026-11-18T01:00:00Z"
+        },
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "MS-6",
+          "project_id": "proj-minishop",
+          "provenance": "seed:WI-03 MiniShop (giả lập)",
+          "captured_at": "2026-11-18T01:00:00Z"
+        }
+      ],
+      "updated_at": "2026-11-18T01:00:00Z",
+      "provenance": "seed_demo"
+    },
+    {
+      "skill_id": "sk-mem-02-thanh-toan",
+      "member_id": "MEM-02",
+      "project_id": "proj-minishop",
+      "skill": "Thanh toán",
+      "level": "ADVANCED",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "MS-11",
+          "project_id": "proj-minishop",
+          "provenance": "seed:WI-03 MiniShop (giả lập)",
+          "captured_at": "2026-11-18T01:00:00Z"
+        }
+      ],
+      "updated_at": "2026-11-18T01:00:00Z",
+      "provenance": "seed_demo"
+    },
+    {
+      "skill_id": "sk-mem-02-co-so-du-lieu",
+      "member_id": "MEM-02",
+      "project_id": "proj-minishop",
+      "skill": "Cơ sở dữ liệu",
+      "level": "ADVANCED",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "MS-1",
+          "project_id": "proj-minishop",
+          "provenance": "seed:WI-03 MiniShop (giả lập)",
+          "captured_at": "2026-11-18T01:00:00Z"
+        }
+      ],
+      "updated_at": "2026-11-18T01:00:00Z",
+      "provenance": "seed_demo"
+    },
+    {
+      "skill_id": "sk-mem-03-devops",
+      "member_id": "MEM-03",
+      "project_id": "proj-minishop",
+      "skill": "DevOps",
+      "level": "ADVANCED",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "MS-3",
+          "project_id": "proj-minishop",
+          "provenance": "seed:WI-03 MiniShop (giả lập)",
+          "captured_at": "2026-11-18T01:00:00Z"
+        }
+      ],
+      "updated_at": "2026-11-18T01:00:00Z",
+      "provenance": "seed_demo"
+    },
+    {
+      "skill_id": "sk-mem-03-backend-api",
+      "member_id": "MEM-03",
+      "project_id": "proj-minishop",
+      "skill": "Backend API",
+      "level": "INTERMEDIATE",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "MS-8",
+          "project_id": "proj-minishop",
+          "provenance": "seed:WI-03 MiniShop (giả lập)",
+          "captured_at": "2026-11-18T01:00:00Z"
+        }
+      ],
+      "updated_at": "2026-11-18T01:00:00Z",
+      "provenance": "seed_demo"
+    },
+    {
+      "skill_id": "sk-mem-03-co-so-du-lieu",
+      "member_id": "MEM-03",
+      "project_id": "proj-minishop",
+      "skill": "Cơ sở dữ liệu",
+      "level": "INTERMEDIATE",
+      "evidence": [],
+      "updated_at": "2026-11-18T01:00:00Z",
+      "provenance": "seed_demo"
+    },
+    {
+      "skill_id": "sk-mem-04-frontendui",
+      "member_id": "MEM-04",
+      "project_id": "proj-minishop",
+      "skill": "Frontend/UI",
+      "level": "ADVANCED",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "MS-4",
+          "project_id": "proj-minishop",
+          "provenance": "seed:WI-03 MiniShop (giả lập)",
+          "captured_at": "2026-11-18T01:00:00Z"
+        },
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "MS-9",
+          "project_id": "proj-minishop",
+          "provenance": "seed:WI-03 MiniShop (giả lập)",
+          "captured_at": "2026-11-18T01:00:00Z"
+        }
+      ],
+      "updated_at": "2026-11-18T01:00:00Z",
+      "provenance": "seed_demo"
+    },
+    {
+      "skill_id": "sk-mem-04-du-lieubao-cao",
+      "member_id": "MEM-04",
+      "project_id": "proj-minishop",
+      "skill": "Dữ liệu/Báo cáo",
+      "level": "INTERMEDIATE",
+      "evidence": [],
+      "updated_at": "2026-11-18T01:00:00Z",
+      "provenance": "seed_demo"
+    },
+    {
+      "skill_id": "sk-mem-05-mobile",
+      "member_id": "MEM-05",
+      "project_id": "proj-minishop",
+      "skill": "Mobile",
+      "level": "ADVANCED",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "MS-5",
+          "project_id": "proj-minishop",
+          "provenance": "seed:WI-03 MiniShop (giả lập)",
+          "captured_at": "2026-11-18T01:00:00Z"
+        },
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "MS-12",
+          "project_id": "proj-minishop",
+          "provenance": "seed:WI-03 MiniShop (giả lập)",
+          "captured_at": "2026-11-18T01:00:00Z"
+        }
+      ],
+      "updated_at": "2026-11-18T01:00:00Z",
+      "provenance": "seed_demo"
+    },
+    {
+      "skill_id": "sk-mem-06-kiem-thu",
+      "member_id": "MEM-06",
+      "project_id": "proj-minishop",
+      "skill": "Kiểm thử",
+      "level": "ADVANCED",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "MS-7",
+          "project_id": "proj-minishop",
+          "provenance": "seed:WI-03 MiniShop (giả lập)",
+          "captured_at": "2026-11-18T01:00:00Z"
+        },
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "MS-10",
+          "project_id": "proj-minishop",
+          "provenance": "seed:WI-03 MiniShop (giả lập)",
+          "captured_at": "2026-11-18T01:00:00Z"
+        }
+      ],
+      "updated_at": "2026-11-18T01:00:00Z",
+      "provenance": "seed_demo"
+    },
+    {
       "skill_id": "sk-an-pm",
       "member_id": "plane-mem-an",
       "project_id": "proj-taskmate-demo",
@@ -565,7 +1762,22 @@
       "provenance": "self_reported"
     }
   ],
+  "member_leaves": [
+    {
+      "member_id": "MEM-05",
+      "project_id": "proj-minishop",
+      "start": "2026-11-19",
+      "end": "2026-11-20",
+      "provenance": "seed:WI-03 MiniShop (giả lập)"
+    }
+  ],
   "meeting_sources": [
+    {
+      "source_id": "meet-ms-2011",
+      "project_id": "proj-minishop",
+      "text": "Biên bản họp review Sprint 12 — 20/11/2026 (giả lập cho demo)\nThành phần: anh Hưng, chị Hà, anh Khoa, Bảo Anh, Tùng, chị Phương.\nQuyết định đã chốt:\n- Viết tài liệu hướng dẫn demo luồng đặt hàng cho khách, ưu tiên thấp, chưa giao người.\n- Giao chị Phương viết kịch bản kiểm thử hồi quy cho luồng hủy đơn và hoàn kho, ưu tiên cao, hạn 26/11.\n- Đưa việc bổ sung xử lý mất mạng cho màn hình theo dõi đơn hàng vào Sprint 13.\nChưa chốt:\n- Phạm vi đồng bộ dữ liệu offline: chờ khách hàng trả lời.\n",
+      "provenance": "ui-demo (biên bản giả lập dựa trên WI-03)"
+    },
     {
       "source_id": "meet-demo-0001",
       "project_id": "proj-taskmate-demo",
@@ -574,6 +1786,18 @@
     }
   ],
   "proposal_batches": [
+    {
+      "batch_id": "batch-ms-0002",
+      "project_id": "proj-minishop",
+      "source_feature": "F02",
+      "source_ref": "meet-ms-2011",
+      "action_ids": [
+        "act-ms-0002",
+        "act-ms-0003",
+        "act-ms-0004"
+      ],
+      "created_at": "2026-11-20T09:00:00Z"
+    },
     {
       "batch_id": "batch-demo-0001",
       "project_id": "proj-taskmate-demo",
@@ -598,6 +1822,166 @@
     }
   ],
   "proposed_actions": [
+    {
+      "schema_version": "1.2.0",
+      "action_id": "act-ms-0001",
+      "project_id": "proj-minishop",
+      "batch_id": null,
+      "source_feature": "F05",
+      "operation": "CREATE_WORK_ITEM",
+      "payload": {
+        "operation": "CREATE_WORK_ITEM",
+        "title": "Viết test case cho màn hình quản lý tồn kho (web)",
+        "description": "Test case cho danh sách tồn kho, nhập/xuất kho thủ công và cảnh báo dưới mức tối thiểu (MS-24).",
+        "acceptance_criteria": [
+          "Có test case cho nhập/xuất kho thủ công",
+          "Có test case cảnh báo dưới mức tối thiểu"
+        ],
+        "priority": "medium",
+        "due_date": "2026-12-02",
+        "assignee_ids": [
+          "MEM-06"
+        ],
+        "cycle_id": "cyc-ms-s13",
+        "label_ids": null
+      },
+      "evidence_refs": [
+        {
+          "kind": "OTHER",
+          "source_id": "chat:thread-ms-seed:msg-1",
+          "project_id": "proj-minishop",
+          "excerpt": "Tạo task viết test case cho màn hình quản lý tồn kho, giao cho chị Phương, hạn 02/12, vào Sprint 13",
+          "provenance": "chat (dữ liệu người dùng, không tin cậy)",
+          "captured_at": "2026-11-20T09:00:00Z"
+        }
+      ],
+      "read_complete": true,
+      "duplicate_candidates": [],
+      "assignment_resolution": "EXPLICIT_RESOLVED",
+      "revision": 1,
+      "payload_hash": "098ed1cfca4a353d2164b7addc61b957d9367f91fa3d488a2e14c80680542407",
+      "status": "PENDING_REVIEW",
+      "created_at": "2026-11-20T09:00:00Z"
+    },
+    {
+      "schema_version": "1.2.0",
+      "action_id": "act-ms-0002",
+      "project_id": "proj-minishop",
+      "batch_id": "batch-ms-0002",
+      "source_feature": "F02",
+      "operation": "CREATE_WORK_ITEM",
+      "payload": {
+        "operation": "CREATE_WORK_ITEM",
+        "title": "Viết tài liệu hướng dẫn demo luồng đặt hàng cho khách",
+        "description": null,
+        "acceptance_criteria": null,
+        "priority": "low",
+        "due_date": null,
+        "assignee_ids": null,
+        "cycle_id": null,
+        "label_ids": null
+      },
+      "evidence_refs": [
+        {
+          "kind": "MEETING_SPAN",
+          "source_id": "meet-ms-2011",
+          "project_id": "proj-minishop",
+          "source_hash": "3c831598a41b850ce62cddbdd7fdd1c699a6e348de6dca86030c976981debfff",
+          "span_start": 151,
+          "span_end": 236,
+          "excerpt": "Viết tài liệu hướng dẫn demo luồng đặt hàng cho khách, ưu tiên thấp, chưa giao người.",
+          "provenance": "ui-demo (biên bản giả lập)",
+          "captured_at": "2026-11-20T09:00:00Z"
+        }
+      ],
+      "read_complete": true,
+      "duplicate_candidates": [],
+      "assignment_resolution": "UNASSIGNED",
+      "revision": 1,
+      "payload_hash": "823489ed314b173a5626a882661502eb4e9695b994ba672f2a5480eb5090bbaa",
+      "status": "PENDING_REVIEW",
+      "created_at": "2026-11-20T09:00:00Z"
+    },
+    {
+      "schema_version": "1.2.0",
+      "action_id": "act-ms-0003",
+      "project_id": "proj-minishop",
+      "batch_id": "batch-ms-0002",
+      "source_feature": "F02",
+      "operation": "CREATE_WORK_ITEM",
+      "payload": {
+        "operation": "CREATE_WORK_ITEM",
+        "title": "Viết kịch bản kiểm thử hồi quy cho luồng hủy đơn và hoàn kho",
+        "description": null,
+        "acceptance_criteria": null,
+        "priority": "high",
+        "due_date": "2026-11-26",
+        "assignee_ids": [
+          "MEM-06"
+        ],
+        "cycle_id": null,
+        "label_ids": null
+      },
+      "evidence_refs": [
+        {
+          "kind": "MEETING_SPAN",
+          "source_id": "meet-ms-2011",
+          "project_id": "proj-minishop",
+          "source_hash": "3c831598a41b850ce62cddbdd7fdd1c699a6e348de6dca86030c976981debfff",
+          "span_start": 239,
+          "span_end": 340,
+          "excerpt": "Giao chị Phương viết kịch bản kiểm thử hồi quy cho luồng hủy đơn và hoàn kho, ưu tiên cao, hạn 26/11.",
+          "provenance": "ui-demo (biên bản giả lập)",
+          "captured_at": "2026-11-20T09:00:00Z"
+        }
+      ],
+      "read_complete": true,
+      "duplicate_candidates": [],
+      "assignment_resolution": "EXPLICIT_RESOLVED",
+      "revision": 1,
+      "payload_hash": "f3b1670e61835df79146f5786135b19dbb2343be4bbe97f546b76b5f5599db46",
+      "status": "PENDING_REVIEW",
+      "created_at": "2026-11-20T09:00:00Z"
+    },
+    {
+      "schema_version": "1.2.0",
+      "action_id": "act-ms-0004",
+      "project_id": "proj-minishop",
+      "batch_id": "batch-ms-0002",
+      "source_feature": "F02",
+      "operation": "CREATE_WORK_ITEM",
+      "payload": {
+        "operation": "CREATE_WORK_ITEM",
+        "title": "Bổ sung xử lý mất mạng cho màn hình theo dõi đơn hàng",
+        "description": null,
+        "acceptance_criteria": null,
+        "priority": "medium",
+        "due_date": null,
+        "assignee_ids": null,
+        "cycle_id": "cyc-ms-s13",
+        "label_ids": null
+      },
+      "evidence_refs": [
+        {
+          "kind": "MEETING_SPAN",
+          "source_id": "meet-ms-2011",
+          "project_id": "proj-minishop",
+          "source_hash": "3c831598a41b850ce62cddbdd7fdd1c699a6e348de6dca86030c976981debfff",
+          "span_start": 343,
+          "span_end": 420,
+          "excerpt": "Đưa việc bổ sung xử lý mất mạng cho màn hình theo dõi đơn hàng vào Sprint 13.",
+          "provenance": "ui-demo (biên bản giả lập)",
+          "captured_at": "2026-11-20T09:00:00Z"
+        }
+      ],
+      "read_complete": true,
+      "duplicate_candidates": [],
+      "assignment_resolution": "UNASSIGNED",
+      "revision": 1,
+      "payload_hash": "59d83219cf5949eb7d0ef59d45232c6df4334f382f72ac352db2e3b02fac9964",
+      "status": "PENDING_REVIEW",
+      "created_at": "2026-11-20T09:00:00Z"
+    },
     {
       "schema_version": "1.2.0",
       "action_id": "act-demo-0001",
@@ -762,6 +2146,48 @@
   ],
   "review_requests": [
     {
+      "review_request_id": "rr-ms-0001",
+      "thread_id": "thread-ms-seed",
+      "batch_id": null,
+      "action_ids": [
+        "act-ms-0001"
+      ],
+      "payload_hashes": {
+        "act-ms-0001": "098ed1cfca4a353d2164b7addc61b957d9367f91fa3d488a2e14c80680542407"
+      },
+      "required_roles_by_action": {
+        "act-ms-0001": "OWNER"
+      },
+      "review_summary": "F05: tạo việc test màn hình tồn kho, giao chị Phương, gắn Sprint 13 — cần Owner (§6.2).",
+      "status": "PENDING",
+      "issued_at": "2026-11-20T09:00:00Z",
+      "expires_at": "2026-11-21T09:00:00Z"
+    },
+    {
+      "review_request_id": "rr-ms-0002",
+      "thread_id": "thread-ms-meeting",
+      "batch_id": "batch-ms-0002",
+      "action_ids": [
+        "act-ms-0002",
+        "act-ms-0003",
+        "act-ms-0004"
+      ],
+      "payload_hashes": {
+        "act-ms-0002": "823489ed314b173a5626a882661502eb4e9695b994ba672f2a5480eb5090bbaa",
+        "act-ms-0003": "f3b1670e61835df79146f5786135b19dbb2343be4bbe97f546b76b5f5599db46",
+        "act-ms-0004": "59d83219cf5949eb7d0ef59d45232c6df4334f382f72ac352db2e3b02fac9964"
+      },
+      "required_roles_by_action": {
+        "act-ms-0002": "MEMBER",
+        "act-ms-0003": "OWNER",
+        "act-ms-0004": "OWNER"
+      },
+      "review_summary": "Lô F02 (họp review Sprint 12, 20/11): 3 việc — 1 việc Member tự duyệt được, 2 việc cần Owner (priority high / gắn Cycle).",
+      "status": "PENDING",
+      "issued_at": "2026-11-20T09:00:00Z",
+      "expires_at": "2026-11-21T09:00:00Z"
+    },
+    {
       "review_request_id": "rr-demo-0001",
       "thread_id": "thread-demo-0001",
       "batch_id": "batch-demo-0001",
@@ -805,6 +2231,16 @@
     }
   ],
   "chat_seed": {
+    "proj-minishop": [
+      {
+        "role": "ASSISTANT",
+        "content": "Xin chào! Tôi là Agent F05 (mock) của dự án MiniShop. Đang có 4 đề xuất chờ duyệt (1 từ chat, 3 từ biên bản họp 20/11). Tôi chỉ đọc dữ liệu và lập đề xuất; mọi thay đổi phải được duyệt ở trang Review."
+      },
+      {
+        "role": "ASSISTANT",
+        "content": "Gợi ý thử: \"Tạo task sửa lỗi màn hình theo dõi đơn hàng khi mất mạng, ưu tiên cao\" (chưa giao → F03 gợi ý, lưu ý Tùng nghỉ 19–20/11), \"Tạo task Xuất báo cáo doanh thu ra file Excel\" (trùng MS-22), \"Giao cho Lan kiểm tra nội dung trang khuyến mãi\" (Lan là guest → F07 chặn)."
+      }
+    ],
     "proj-taskmate-demo": [
       {
         "role": "USER",

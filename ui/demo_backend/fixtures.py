@@ -5,6 +5,7 @@ Fixture sai schema => lỗi ngay khi khởi động, không để UI hiển th�
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 from typing import Literal
 
@@ -62,6 +63,15 @@ class PlaneProjectSeed(StrictModel):
     work_items: list[WorkItemSummary] = Field(default_factory=list)
 
 
+class MemberLeave(StrictModel):
+    """Lịch nghỉ đã biết (dữ liệu NGOÀI Plane, WI-03) — F03 dùng để cảnh báo xung đột, không tự loại người."""
+    member_id: PlaneMemberID
+    project_id: PlaneProjectID
+    start: date
+    end: date
+    provenance: NonEmptyStr
+
+
 class MeetingSource(StrictModel):
     """Biên bản giả lập làm nguồn cho lô F02 mẫu (để demo duyệt theo lô)."""
     source_id: NonEmptyStr
@@ -79,6 +89,7 @@ class DemoFixture(StrictModel):
     demo_actors: list[DemoActor]
     plane_seed: dict[PlaneProjectID, PlaneProjectSeed] = Field(default_factory=dict)
     skill_profiles: list[SkillProfile] = Field(default_factory=list)
+    member_leaves: list[MemberLeave] = Field(default_factory=list)
     meeting_sources: list[MeetingSource] = Field(default_factory=list)
     proposal_batches: list[ProposalBatch] = Field(default_factory=list)
     proposed_actions: list[ProposedAction] = Field(default_factory=list)
@@ -139,6 +150,9 @@ def _check_plane_seed(fx: DemoFixture, project_ids: set[str], member_keys: set[t
                 if (pid, m) not in member_keys:
                     errors.append(f'plane_seed[{pid}]: {w.work_item_id} giao cho {m} không phải member')
             item_owner[w.work_item_id] = (pid, w.assignee_ids)
+    for lv in fx.member_leaves:
+        if (lv.project_id, lv.member_id) not in member_keys or lv.end < lv.start:
+            errors.append(f'lịch nghỉ {lv.member_id}: không phải member của {lv.project_id} hoặc ngày sai')
     for sp in fx.skill_profiles:
         if (sp.project_id, sp.member_id) not in member_keys:
             errors.append(f'{sp.skill_id}: member {sp.member_id} không thuộc {sp.project_id}')

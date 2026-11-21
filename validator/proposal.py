@@ -40,13 +40,14 @@ from shared.models import (
     ValidationResult,
     WorkItemSummary,
 )
-from observability import TraceContext, current_context, emit
+from observability import TraceContext, emit
 from observability.store import TraceStore
 from validator.context import AuthenticatedActorContext, LegacySnapshotView, PlaneReadSnapshot
 from validator.policy import build_result, rule_error
 from validator.rbac import required_role
 from validator.validate import ActorContext as _ScopeActor
-from validator.validate import _check_actor_access, _check_ids, _Collector, _parse, _raw_identity, _to_raw
+from validator.validate import (_check_actor_access, _check_ids, _Collector, _parse, _raw_identity, _to_raw,
+                                scoped_trace_context)
 
 FINGERPRINT_REQUIRED_OPS = frozenset({Operation.UPDATE_WORK_ITEM, Operation.ASSIGN, Operation.ATTACH_CYCLE})
 # Đặc tả §6.1: F07 validate_proposal chạy TRƯỚC review (DRAFT → VALIDATED); PENDING_REVIEW cho bản EDIT (approval.py).
@@ -182,15 +183,17 @@ def validate_proposal(raw_or_action: ProposedAction | Mapping[str, Any], actor_c
         role, reasons = required_role(parsed, actor_ctx.plane_member_id, now,
                                       current=_current_item(parsed, snapshot))
 
+    ctx, trace_foreign = scoped_trace_context(trace_ctx, actor_ctx.project_id, actor_ctx.actor_id)
+    if trace_foreign:
+        col.add_rule(PolicyRuleId.SCOPE_001, 'trace_project_mismatch', field='trace_ctx.project_id')
     result = build_result(action_id=action_id, revision=revision, errors=col.errors, checked_at=now,
                           result_cls=ProposalValidationResult, required_role=role, role_reasons=reasons)
-    _maybe_emit(result, actor_ctx, trace_ctx, store)
+    _maybe_emit(result, actor_ctx, ctx, store)
     return result  # type: ignore[return-value]
 
 
 def _maybe_emit(result: ProposalValidationResult, actor_ctx: AuthenticatedActorContext,
-                trace_ctx: TraceContext | None, store: TraceStore | None) -> None:
-    ctx = trace_ctx or current_context()
+                ctx: TraceContext | None, store: TraceStore | None) -> None:
     if ctx is None:
         return
     emit(EventType.F07_VALIDATION, {

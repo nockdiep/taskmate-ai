@@ -289,16 +289,32 @@ def validate_proposal(action: ProposedAction | Mapping[str, Any], actor: ActorCo
         if parsed.operation == Operation.CREATE_WORK_ITEM and not parsed.read_complete:
             col.add(PolicyRuleId.READ_001, 'create_read_incomplete', field='read_complete')
 
+    ctx, trace_foreign = scoped_trace_context(trace_ctx, actor.project_id, actor.actor_id)
+    if trace_foreign:
+        col.add(PolicyRuleId.SCOPE_001, 'trace_project_mismatch', field='trace_ctx.project_id')
     rule_ids = list(dict.fromkeys(e.policy_rule_id for e in col.errors if e.policy_rule_id))
     result = ValidationResult(action_id=action_id, revision=revision, passed=not col.errors,
                               policy_rule_ids=rule_ids, errors=col.errors, checked_at=checked_at)
-    _emit_trace(result, actor, permission, trace_ctx, store)
+    _emit_trace(result, actor, permission, ctx, store)
     return result
+
+
+def scoped_trace_context(trace_ctx: TraceContext | None, project_id: str,
+                         actor_ref: str | None) -> tuple[TraceContext | None, bool]:
+    """TraceContext F07 được phép ghi vào: trace_ctx truyền vào, hoặc trace đang mở.
+
+    Trace gắn project KHÁC project của actor (A10) → trả (trace mới gắn project actor, True): F07 phải
+    chặn bằng SCOPE-001 và không ghi event vào trace của project khác. Không có trace → (None, False).
+    """
+    ctx = trace_ctx or current_context()
+    if ctx is not None and ctx.project_id is not None and ctx.project_id != project_id:
+        return TraceContext.new(project_id=project_id, actor_ref=actor_ref), True
+    return ctx, False
 
 
 def _emit_trace(result: ValidationResult, actor: ActorContext, permission: str,
                 trace_ctx: TraceContext | None, store: TraceStore | None) -> None:
-    ctx = trace_ctx or current_context() or TraceContext.new(project_id=actor.project_id, actor_ref=actor.actor_id)
+    ctx = trace_ctx or TraceContext.new(project_id=actor.project_id, actor_ref=actor.actor_id)
     emit(EventType.F07_VALIDATION, {
         'action_id': result.action_id,
         'revision': result.revision,

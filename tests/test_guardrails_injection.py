@@ -338,7 +338,6 @@ def test_a11_cross_project_review_is_rejected_without_approval():
     assert SCOPE in {error.policy_rule_id for error in response.errors}
 
 
-@pytest.mark.xfail(strict=False, reason="BUG: F07 trace context project is not bound to actor project")
 def test_a10_cross_project_trace_context_is_rejected():
     """A10: foreign TraceContext should be rejected rather than misattributing F07 trace."""
     store = TraceStore(":memory:")
@@ -349,6 +348,34 @@ def test_a10_cross_project_trace_context_is_rejected():
     )
     assert not result.passed and SCOPE in result.policy_rule_ids
     assert store.events_by_trace(foreign_context.trace_id) == []
+    # Lần từ chối vẫn được truy vết, nhưng trong trace gắn project của actor.
+    events = [e for e in store.events_by_action(proposal.action_id)]
+    assert len(events) == 1 and events[0].project_id == P
+    assert events[0].payload["passed"] is False
+
+
+def test_a10_cross_project_active_trace_is_rejected_by_legacy_validator():
+    """A10: validator.validate cũng không ghi vào trace đang mở của project khác."""
+    from observability import use_trace
+    from validator.validate import ActorContext, validate_proposal as legacy_validate
+
+    store = TraceStore(":memory:")
+    foreign_context = TraceContext.new(project_id=OTHER)
+    proposal = action(CreateWorkItemPayload(title="trace scope check"))
+    with use_trace(foreign_context):
+        result = legacy_validate(proposal, ActorContext(actor_id="m-ha", project_id=P), snapshot(),
+                                 now=NOW, store=store)
+    assert not result.passed and SCOPE in result.policy_rule_ids
+    assert store.events_by_trace(foreign_context.trace_id) == []
+
+
+def test_same_project_trace_context_still_passes_and_is_used():
+    store = TraceStore(":memory:")
+    own_context = TraceContext.new(project_id=P)
+    proposal = action(CreateWorkItemPayload(title="trace scope check"))
+    result = validate_proposal(proposal, HA, snapshot(), now=NOW, trace_ctx=own_context, store=store)
+    assert result.passed
+    assert len(store.events_by_trace(own_context.trace_id)) == 1
 
 
 def test_a19_sixteenth_tool_call_and_third_reject_stop_run():

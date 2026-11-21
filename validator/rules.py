@@ -48,6 +48,7 @@ MESSAGES: dict[str, str] = {
     'update_forbidden_field': 'Thao tác cập nhật không được đổi người phụ trách hoặc Cycle; hãy dùng thao tác '
                               'giao việc hoặc gắn Cycle riêng.',
     'project_mismatch': 'Đề xuất thuộc dự án khác với dự án bạn đang làm việc.',
+    'trace_project_mismatch': 'Ngữ cảnh truy vết thuộc dự án khác với dự án bạn đang làm việc.',
     'actor_no_access': 'Bạn không có quyền truy cập dự án này.',
     'member_not_in_project': 'Người được giao không thuộc dự án.',
     'member_not_eligible': 'Người được giao hiện không đủ điều kiện nhận việc trong dự án.',

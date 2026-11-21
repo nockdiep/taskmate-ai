@@ -48,14 +48,15 @@ from shared.models import (
     ReviewRequest,
     ValidationResult,
 )
-from observability import TraceContext, current_context, emit
+from observability import TraceContext, emit
 from observability.store import TraceStore
 from validator.context import AuthenticatedActorContext, LegacySnapshotView, PlaneReadSnapshot, normalize_plane_role
 from validator.fingerprint import compute_work_item_fingerprint
 from validator.policy import build_result, rule_error
 from validator.rbac import _RANK, check_approver, required_role as compute_required_role, stricter
 from validator.validate import ActorContext as _ScopeActor
-from validator.validate import _check_actor_access, _check_ids, _Collector, _parse, _raw_identity, _to_raw
+from validator.validate import (_check_actor_access, _check_ids, _Collector, _parse, _raw_identity, _to_raw,
+                                scoped_trace_context)
 
 TARGETED_OPS = frozenset({Operation.UPDATE_WORK_ITEM, Operation.ASSIGN, Operation.ATTACH_CYCLE})
 A, R, S, ST, RD = (PolicyRuleId.APPROVAL_001, PolicyRuleId.ROLE_001, PolicyRuleId.SCOPE_001,
@@ -251,8 +252,10 @@ def revalidate_approved_action(action: ProposedAction, approval: Approval, actor
         col.errors.extend(check_approver(parsed, stricter(required, recomputed), actor_ctx, now,
                                          requester_member_id=requester_member_id, current=current))
 
+    ctx, trace_foreign = scoped_trace_context(trace_ctx, actor_ctx.project_id, actor_ctx.actor_id)
+    if trace_foreign:
+        col.add_rule(S, 'trace_project_mismatch', field='trace_ctx.project_id')
     result = build_result(action_id=action_id, revision=revision, errors=col.errors, checked_at=now)
-    ctx = trace_ctx or current_context()
     if ctx is not None:
         emit(EventType.F07_VALIDATION, {
             'action_id': result.action_id, 'revision': result.revision, 'passed': result.passed,

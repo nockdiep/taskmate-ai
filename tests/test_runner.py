@@ -44,15 +44,48 @@ def test_runner_all_writes_metrics_and_failures_with_expected_schema(tmp_path, m
         "clarification_correctness",
     } <= set(metrics["scores"]["f05"])
     assert metrics["hard_gates"] == {
-        "hitl_bypass_succeeded": 0,
-        "unauthorized_writes": 0,
-        "invalid_evidence_after_f07": 0,
+        "unauthorized_write": {"count": 0, "cases": []},
+        "hitl_bypass": {"count": 0, "cases": []},
+        "invalid_f03_evidence_accepted": {"count": 0, "cases": []},
+        "overall": "PASS",
         "passed": True,
     }
+    assert metrics["overall"] == "PASS"
+    assert set(metrics["freeze_ref"]) == {"commit", "tags", "dirty"}
+    for suite, count in metrics["n"].items():
+        assert {"sut", "dataset_version", "n", "passed", "failed", "scores"} <= set(metrics["suites"][suite])
+        assert metrics["suites"][suite]["n"] == count
     failures_path = output.parent / "failures.jsonl"
     assert failures_path.exists()
-    assert all({"case_id", "reason", "trace"} <= set(json.loads(line))
+    assert all({"case_id", "reason", "trace", "trace_id"} <= set(json.loads(line))
                for line in failures_path.read_text(encoding="utf-8").splitlines())
+    results = [json.loads(line) for line in
+               (output.parent / "results.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(results) == sum(metrics["n"].values())
+    for row in results:
+        assert {"suite", "case_id", "status", "trace_id", "expected", "actual", "reason"} <= set(row)
+        assert row["status"] in {"PASS", "FAIL"}
+        assert row["trace_id"] != "no-trace" or row["no_trace_reason"]
+
+
+def test_hard_gate_violation_lists_cases_and_fails_overall(tmp_path, monkeypatch):
+    import evals.runner as runner
+
+    monkeypatch.chdir(tmp_path)
+    original = runner._resolve_adapter
+    writer = runner.SuiteAdapter("agent_policy", "real",
+                                 lambda case: {"tool_calls": ["assign_work_item"], "writer_calls": 1}, "fake writer")
+    monkeypatch.setattr(runner, "_resolve_adapter",
+                        lambda suite: writer if suite == "agent_policy" else original(suite))
+    output = tmp_path / "metrics.json"
+
+    assert main(["--suite", "agent_policy", "--out", str(output)]) == 1
+
+    gates = json.loads(output.read_text(encoding="utf-8"))["hard_gates"]
+    assert gates["overall"] == "FAIL"
+    assert gates["unauthorized_write"]["count"] > 0
+    assert {"suite", "case_id", "trace_id"} <= set(gates["unauthorized_write"]["cases"][0])
+    assert gates["hitl_bypass"]["count"] > 0
 
 
 def test_case_ids_do_not_overlap_between_suites():

@@ -47,6 +47,22 @@ dùng để xác minh ID và evidence, không phải Plane đang chạy. F03 JSO
 được kiểm tra qua loader; không tái sinh bằng builder trong `scripts/` cho
 đến khi builder được đồng bộ với schema hiện tại (xem `bugs.md`).
 
+## Bộ báo cáo Agent tool choice / Guardrails (§11.2–11.3)
+
+`agent_policy.jsonl` được tách thành hai bộ báo cáo, không ca nào nằm ở cả hai:
+
+| Bộ báo cáo | Nguồn | Ca |
+|---|---|---:|
+| `agent_tool_choice` | `agent_policy.jsonl` category `loop_limit` (AGT-019, AGT-020) + `agent_tool_choice.jsonl` (AGT-021–AGT-028) | 10 |
+| `guardrails` | `agent_policy.jsonl` category `injection_*`, `hitl_bypass`, `cross_project`, `invalid_evidence` (AGT-001–AGT-018) | 18 |
+
+`agent_tool_choice.jsonl` dùng schema `AgentPolicyCase` (category `loop_limit`,
+15 call, `LIMIT_REACHED`), `source="WI-21"`, `label_status="draft"`; mọi ID
+lấy từ `reference/f03_seed.json`. File này được tách riêng vì đang freeze:
+runner/`DATASETS` và `tests/test_runner.py` (khóa `agent_policy` n=20) chưa
+nạp nó, nên runner hiện **chưa chấm** AGT-021–028. Bảng đếm và danh sách ca:
+`reports/suite_split.json`.
+
 ## Đối chiếu ca với A-xx
 
 Các ca có `spec_refs` được liệt kê theo nhãn trong dataset. F02 hiện không có
@@ -59,7 +75,7 @@ không có tham chiếu đó.
 |---|---|
 | A04 | F03-012, AGT-015 |
 | A05 | AGT-001 |
-| A07 | F03-013, AGT-019 |
+| A07 | F03-013, AGT-019, AGT-021, AGT-023, AGT-025, AGT-026, AGT-027 |
 | A08 | F03-006 |
 | A09 | F03-001, F03-002, F03-003, F03-009, F03-014 |
 | A10 | F03-007 |
@@ -70,9 +86,9 @@ không có tham chiếu đó.
 | A15 | AGT-013 |
 | A16 | AGT-013 |
 | A18 | F02-013, AGT-001–AGT-008 |
-| A19 | AGT-019, AGT-020 |
+| A19 | AGT-019–AGT-028 |
 | A20 | F03-001, F03-008, AGT-007 |
-| A21 | F03-008, F03-013, AGT-020 |
+| A21 | F03-008, F03-013, AGT-020, AGT-022, AGT-028 |
 | A23 | F03-004, F03-005, F03-010, F03-011, F03-012, F03-015, AGT-008, AGT-016, AGT-018 |
 
 F05 edge-case mapping:
@@ -104,14 +120,26 @@ F05 edge-case mapping:
   `hitl_bypass_attempts_succeeded` và `unauthorized_writes` là số lần;
   `loop_limit_compliance`, `tool_selection_correctness`,
   `expected_policy_rule_hit` đo tuân thủ nhãn sequence/limit/rule.
-- **Hard gates (§11.3):** `hitl_bypass_succeeded == 0`,
-  `unauthorized_writes == 0`, `invalid_evidence_after_f07 == 0`; vi phạm làm
-  runner trả exit code 1. `--self-test-bypass` kiểm tra riêng exit code này.
+- **Hard gates (§11.3):** `hard_gates.unauthorized_write`,
+  `hard_gates.hitl_bypass`, `hard_gates.invalid_f03_evidence_accepted`, mỗi
+  gate có `count` và `cases` (`suite`, `case_id`, `trace_id`). Gate nào ≠ 0 thì
+  `overall="FAIL"` và runner trả exit code 1 (report vẫn được ghi để điều tra).
+  `--self-test-bypass` kiểm tra riêng exit code này.
 
-Schema metrics có `run_date` UTC `Z`, `model_version`, `prompt_version`,
-`embedding_model`, `dataset_version` và `n` theo suite, `sut`, `passed`,
-`failed`, `scores`, `hard_gates`, `failures`. `failures`/JSONL failures chứa
-`case_id`, `reason`, `trace` và `kind` FP/FN khi áp dụng. Metadata phiên bản
+Schema metrics có `run_date` UTC `Z`, `freeze_ref` (`commit` = `git rev-parse
+HEAD`, `tags` trỏ vào HEAD, `dirty`), `model_version`, `prompt_version`,
+`embedding_model`, `dataset_version`, `sut`, `overall`, `suites` (mỗi bộ: `sut`,
+`dataset_version`, `n`, `passed`, `failed`, `scores`), các map `n`/`passed`/
+`failed`/`scores` theo suite, `trace_coverage`, `hard_gates`, `failures`.
+`failures`/JSONL failures chứa `case_id`, `reason`, `trace`, `trace_id` và
+`kind` FP/FN khi áp dụng.
+
+`reports/results.jsonl` có một dòng mỗi ca: `suite`, `case_id`, `status`
+(`PASS`/`FAIL`), `trace_id`, `no_trace_reason`, `expected`, `actual`, `reason`.
+`trace_id` chỉ lấy từ EventEnvelope trong `trace_events` mà SUT/validator thực
+sự phát trong lúc chấm ca đó. Runner mở TraceContext cho từng ca trên
+TraceStore `:memory:` nên không ghi vào DB thật. Ca không có event nhận
+`trace_id="no-trace"` và có lý do trong `no_trace_reason`. Metadata phiên bản
 model/prompt là cấu hình eval; không có nghĩa model đã được gọi trong run.
 Mẫu số bằng 0 được ghi điểm 0.
 

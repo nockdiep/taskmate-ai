@@ -160,6 +160,7 @@ class F03Case(StrictModel):
     acceptable_top3: list[MemberRef] = Field(min_length=1)
     gold_evidence: dict[MemberRef, list[WorkItemRef]]
     expected_data_complete: StrictBool
+    expected_evaluated_member_ids: list[MemberRef] = Field(min_length=1)
     expected_fit_levels: dict[MemberRef, FitLevel]
     expected_candidate_limitations: dict[MemberRef, list[NonEmpty]]
     expected_limitations: list[NonEmpty]
@@ -231,11 +232,14 @@ class F03Case(StrictModel):
         uniq('work_history.work_item_id', [w.work_item_id for w in self.work_history])
         uniq('skill_profiles.skill_id', [s.skill_id for s in self.skill_profiles])
         uniq('acceptable_top3', self.acceptable_top3)
+        uniq('expected_evaluated_member_ids', self.expected_evaluated_member_ids)
         uniq('tags', self.tags)
 
         eligible = set(self.eligible_member_ids())
         if len(self.members) and not eligible:
             raise ValueError('ca phải có ít nhất 1 member eligible')
+        if set(self.expected_evaluated_member_ids) != eligible:
+            raise ValueError('expected_evaluated_member_ids phải đúng bằng toàn bộ member eligible')
         if not set(self.acceptable_top1) <= set(self.acceptable_top3):
             raise ValueError('acceptable_top1 phải ⊆ acceptable_top3')
         if not set(self.acceptable_top3) <= eligible:

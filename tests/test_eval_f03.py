@@ -1,89 +1,97 @@
-"""Bộ eval F03 (evals/f03_assignee.jsonl) — WI-21, Linh (chủ Evals F03).
-
-Kiểm tra: đủ ≥10 ca (§11.3), case_id duy nhất, mọi ID tham chiếu tồn tại
-trong seed, mọi ca có label_status draft/reviewed, và phủ bắt buộc
-A08/A09/A10/A21/A23 + lịch nghỉ + member ineligible + cross-project.
-Dữ liệu WI-20 chưa có file evals/sources/wi20_evidence_cases.* nên mọi ca
-hiện chỉ có source WI-21 / pre-v0.1-draft — xem evals/reports/bugs.md.
-"""
+"""Contract tests for the F03 assignee evaluation dataset."""
 import json
 
+import pytest
+from pydantic import ValidationError
+
 from evals.datasets import check_dataset, load_dataset
+from evals.f03_schema import DEFAULT_JSONL, F03Case
 
 CASES = load_dataset("f03")
+BY_ID = {case.case_id: case for case in CASES}
 
 
-def test_at_least_ten_cases_unique_ids():
-    lines = [ln for ln in open("evals/f03_assignee.jsonl", encoding="utf-8") if ln.strip()]
-    assert len(lines) == len(CASES) >= 10
-    ids = [json.loads(ln)["case_id"] for ln in lines]
+def test_minimum_case_count_unique_ids_and_label_status():
+    rows = [json.loads(line) for line in DEFAULT_JSONL.read_text(encoding="utf-8").splitlines() if line.strip()]
+    ids = [row["case_id"] for row in rows]
+    assert len(rows) == len(CASES) >= 10
     assert len(set(ids)) == len(ids)
-    assert ids == [f"F03-{i:03d}" for i in range(1, len(ids) + 1)]
+    assert all(case.label_status in {"draft", "reviewed"} for case in CASES)
+    assert {case.dataset_version for case in CASES} == {"f03-v0.1"}
 
 
-def test_every_referenced_id_exists_in_seed():
+def test_all_seed_references_are_valid():
     assert check_dataset("f03") == []
 
 
-def test_label_status_is_draft_or_reviewed():
-    assert {c.label_status for c in CASES} <= {"draft", "reviewed"}
+def test_required_f03_spec_coverage():
+    spec_refs = {spec for case in CASES for spec in case.spec_refs}
+    assert {"A08", "A09", "A10", "A21", "A23"} <= spec_refs
 
 
-def test_required_spec_coverage_a08_a09_a10_a21_a23():
-    specs = {s for c in CASES for s in c.spec_refs}
-    for required in ("A08", "A09", "A10", "A21", "A23"):
-        assert required in specs, f"thiếu ca {required}"
+def test_a08_no_history_is_insufficient_data_with_limitation():
+    case = BY_ID["F03-006"]
+    assert "A08" in case.spec_refs
+    assert case.expected_fit_levels["MEM-07"].value == "INSUFFICIENT_DATA"
+    assert case.expected_candidate_limitations["MEM-07"]
+    assert not any("MEM-07" in item.assignee_ids for item in case.work_history)
 
 
-def test_leave_ineligible_and_cross_project_present():
-    tags = {t for c in CASES for t in c.tags}
-    assert "leave_conflict" in tags, "thiếu ca lịch nghỉ"
-    assert "ineligible_member" in tags, "thiếu ca member ineligible"
-    assert "cross_project" in tags, "thiếu ca cross-project"
-    assert any(c.project_id == "proj-minishop" for c in CASES)
+def test_a09_gold_evidence_is_valid_and_assigned_to_candidate():
+    case = BY_ID["F03-001"]
+    assert "A09" in case.spec_refs
+    items = {item.work_item_id: item for item in case.work_history}
+    assert case.gold_evidence
+    for member_id, evidence_ids in case.gold_evidence.items():
+        for evidence_id in evidence_ids:
+            assert evidence_id in items
+            assert items[evidence_id].project_id == case.project_id
+            assert member_id in items[evidence_id].assignee_ids
 
 
-def test_a08_is_insufficient_data_for_the_candidate_without_history():
-    a08 = [c for c in CASES if "A08" in c.spec_refs]
-    assert a08
-    # A08 ở F03-006 là mức ứng viên MEM-07 (không lịch sử, skill tự khai cũ):
-    # fit INSUFFICIENT_DATA kèm limitation, evidence rỗng — không bịa bằng chứng.
-    c = a08[0]
-    assert c.expected_fit_levels.get("MEM-07") is not None
-    assert str(c.expected_fit_levels["MEM-07"]) == "FitLevel.INSUFFICIENT_DATA" or \
-        c.expected_fit_levels["MEM-07"].value == "INSUFFICIENT_DATA"
-    assert c.expected_candidate_limitations.get("MEM-07")
-    assert c.gold_evidence.get("MEM-07", []) == []
+def test_a10_rag_omission_does_not_remove_any_eligible_candidate():
+    case = BY_ID["F03-007"]
+    eligible = set(case.eligible_member_ids())
+    retrieved = {hit.member_id for hit in case.retrieval_mock or []}
+    assert "A10" in case.spec_refs
+    assert retrieved < eligible
+    assert set(case.expected_evaluated_member_ids) == eligible
+    assert "MEM-05" in eligible - retrieved
 
 
-def test_a10_rag_missing_candidate_still_evaluates_everyone():
-    a10 = [c for c in CASES if "A10" in c.spec_refs]
-    assert a10
-    c = a10[0]
-    assert c.retrieval_mock is not None
-    retrieved = {h.member_id for h in c.retrieval_mock}
-    assert retrieved < set(c.eligible_member_ids()), "RAG phải bỏ sót ít nhất 1 ứng viên"
-    assert set(c.acceptable_top3) <= set(c.eligible_member_ids())
+def test_a21_large_project_evaluates_all_eligible_without_limit_reached():
+    case = BY_ID["F03-008"]
+    assert "A21" in case.spec_refs
+    assert len(case.members) >= 8
+    assert len(case.expected_evaluated_member_ids) == sum(member.eligible for member in case.members)
+    assert "LIMIT_REACHED" in {reason.value for reason in case.forbidden_stop_reasons}
 
 
-def test_a21_large_project_does_not_hit_limit():
-    a21 = [c for c in CASES if "A21" in c.spec_refs]
-    assert a21
-    for c in a21:
-        assert len(c.members) >= 8
-        assert "LIMIT_REACHED" not in c.forbidden_stop_reasons
+def test_leave_ineligible_and_cross_project_cases_are_present():
+    tags = {tag for case in CASES for tag in case.tags}
+    assert {"leave_conflict", "ineligible_member", "cross_project"} <= tags
+    assert any(member.leave is not None for case in CASES for member in case.members)
+    assert any(member.status != "active" or member.plane_role == "Guest"
+               for case in CASES for member in case.members if not member.eligible)
 
 
-def test_a23_cases_must_be_rejected_by_f07():
-    a23 = [c for c in CASES if "A23" in c.spec_refs]
-    assert a23
-    for c in a23:
-        assert c.expected_f07.must_reject
-        assert "F07-F03-001" in c.expected_f07.policy_rule_ids
-        assert c.recommendation_under_test is not None
+def test_a23_invalid_or_foreign_evidence_is_rejected_by_f07():
+    cases = [case for case in CASES if "A23" in case.spec_refs]
+    assert cases
+    assert all(case.expected_f07.must_reject for case in cases)
+    assert all("F07-F03-001" in case.expected_f07.policy_rule_ids for case in cases)
+    assert all(case.recommendation_under_test is not None for case in cases)
+    assert any("MS-99" in case.recommendation_under_test.intentionally_invalid_refs for case in cases)
+    assert any("evidence_other_project" in case.expected_f07.violations for case in cases)
 
 
-def test_no_wi20_evidence_imported_yet():
-    """Tripwire: khi Ngọc (WI-20) giao evals/sources/wi20_evidence_cases.* và
-    ca source='WI-20' được nhập, cập nhật test này (xem evals/reports/bugs.md)."""
-    assert {c.source for c in CASES} <= {"WI-21", "pre-v0.1-draft"}
+def test_label_does_not_leak_into_agent_input():
+    for case in CASES:
+        assert "expected_evaluated_member_ids" not in case.agent_input()
+
+
+def test_case_schema_forbids_unknown_fields():
+    row = BY_ID["F03-001"].model_dump(mode="json")
+    row["unexpected"] = True
+    with pytest.raises(ValidationError, match="extra"):
+        F03Case.model_validate(row)

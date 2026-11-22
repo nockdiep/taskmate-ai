@@ -684,6 +684,10 @@ def verify_ranked(store: F03Store, project_id: str,
             good_skills.append(sid)
 
         cand_lim = list(getattr(cand, "limitations", []) or [])
+        if any(sp.get('skill_id') in good_skills and sp.get('provenance') != 'VERIFIED'
+               for sp in store.skill_profiles.get(mid, [])):
+            cand_lim.append("Một số kỹ năng được viện dẫn chưa được xác minh; "
+                            "không coi kỹ năng tự khai là bằng chứng đã xác minh.")
         claimed_ev = list(dict.fromkeys(
             getattr(cand, "evidence_work_item_ids", []) or []))
         claimed_sk = list(dict.fromkeys(

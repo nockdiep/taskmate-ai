@@ -391,10 +391,23 @@ def test_f07_verify_recommendation_no_f03_001(seeded):
     res = adapter.recommend_assignees(inp, timeout_s=45.0)
     assert res.status == "SUCCESS"
     store = seeded["store"]
+    from shared.models import MemberSummary, PaginatedResult, WorkItemDetail
+    from validator.context import InMemoryPlaneSnapshot
+
+    observed_at = datetime.fromisoformat(store.snapshot_at.replace('Z', '+00:00'))
+    snapshot = InMemoryPlaneSnapshot(
+        store.project_id,
+        members=PaginatedResult[MemberSummary](
+            items=[MemberSummary.model_validate(m) for m in store.members.values()],
+            complete=True, fetched_at=observed_at),
+        work_items=PaginatedResult[WorkItemDetail](
+            items=[WorkItemDetail.model_validate(w) for w in store.work_items.values()],
+            complete=True, fetched_at=observed_at),
+    )
     result = verify(
-        res.data, action_id=inp.action_id, revision="WI-20-1",
-        snapshot=store.snapshot,
-        skill_profiles=store.skill_profiles,
+        res.data, action_id=inp.action_id, revision=1,
+        snapshot=snapshot,
+        skill_profiles=[sp for profiles in store.skill_profiles.values() for sp in profiles],
         now=datetime.now(timezone.utc),
     )
     violations = _violations_of(result)

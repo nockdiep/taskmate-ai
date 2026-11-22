@@ -32,4 +32,6 @@ jobs:
         run: python -m compileall -q agent plane f03 ui validator executor shared tests
 
       - name: Run pytest
+        env:
+          WI08_EXCEL: evals/sources/Dữ liệu giả lập.xlsx
         run: python -m pytest -q

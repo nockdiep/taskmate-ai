@@ -69,6 +69,11 @@ def test_id_list_order_does_not_change_hash():
     assert compute_work_item_fingerprint(swapped) == GOLDEN[0][1]
 
 
+def test_reconciliation_identifiers_do_not_change_hash():
+    tagged = WI_ASSIGNED.model_copy(update={'external_source': 'taskmate', 'external_id': 'act-1:1'})
+    assert compute_work_item_fingerprint(tagged) == GOLDEN[0][1]
+
+
 @pytest.mark.parametrize('change', [
     {'title': 'Sửa lỗi treo giỏ hàng'}, {'assignee_ids': ['m-ha']}, {'assignee_ids': []},
     {'cycle_id': 'c-s13'}, {'cycle_id': None}, {'state_id': 's-done'}, {'priority': 'urgent'},

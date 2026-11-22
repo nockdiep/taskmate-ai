@@ -260,18 +260,35 @@ def test_real_executor_after_revalidate(flow, tmp_path, mode):  # pragma: no cov
     review, actions, store = flow
     _, [apr], _, actions = decide(review, actions, store, OWNER_CTX, (actions['act-new'], 'APPROVE'))
     action = actions['act-new']
-    try:
-        adapter = wa.MockPlaneWriteAdapter(mode=mode)
-    except TypeError as e:
-        pytest.skip(f'MockPlaneWriteAdapter không nhận mode={mode!r}: {e}')
+    # Cùng project/cycle/người duyệt giữa snapshot F07 và mock Plane của F08.
+    snapshot = {
+        'dataset_version': 'f07-f08-integration', 'captured_at': NOW.isoformat(),
+        'projects': [{'id': P, 'identifier': 'MS', 'name': 'MiniShop'}],
+        'workspace_members': [{'id': apr.actor_id, 'display_name': 'Owner', 'role': 20,
+                               'role_slug': 'admin', 'is_active': True, 'is_bot': False}],
+        'project_members': {P: [apr.actor_id]},
+        'states': {P: [{'id': 's-todo', 'name': 'Todo', 'group': 'unstarted', 'default': True}]},
+        'cycles': {P: [{'id': 'c-s12', 'name': 'Sprint 12', 'project': P}]},
+        'labels': {P: []}, 'project_issues': {P: []}, 'issue_details': {},
+    }
+    adapter = wa.MockPlaneWriteAdapter(mode=mode, snapshot=snapshot, clock=lambda: LATER)
+    executor_store = st.ExecutorStore(tmp_path / 'f08.sqlite3', clock=lambda: LATER)
+    executor_store.save_action(action)
+    executor_store.save_approval(apr)
     outcome = svc.execute_approved_action(
-        action, apr, store=st.ExecutorStore(tmp_path / 'f08.sqlite3'), write_adapter=adapter,
+        action, apr, store=executor_store, write_adapter=adapter,
         read_adapter=adapter.read_adapter,
         revalidate_fn=lambda a, p: revalidate_approved_action(
             a, p, OWNER_CTX, plane(), now=LATER, required_role=review.required_roles_by_action[a.action_id],
             review_expires_at=review.expires_at, requester_member_id=REQUESTERS[a.action_id],
             review_request_id=review.review_request_id, current_review=review),
-        fingerprint_fn=compute_work_item_fingerprint)
+        fingerprint_fn=compute_work_item_fingerprint, clock=lambda: LATER)
     assert outcome.action_id == action.action_id and outcome.revision == action.revision
-    if mode == 'success':
-        assert 'SUCCESS' in str(outcome.kind)
+    assert outcome.kind == 'EXECUTED', outcome.errors
+    assert outcome.action_status == {
+        'success': ActionStatus.SUCCESS,
+        'partial': ActionStatus.PARTIAL_SUCCESS,
+        'unknown': ActionStatus.NEEDS_MANUAL_CHECK,  # CREATE timeout trước bước gắn cycle
+        'read-back': ActionStatus.SUCCESS,
+    }[mode]
+    executor_store.close()

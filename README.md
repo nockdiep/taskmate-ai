@@ -12,7 +12,20 @@ pytest            # 48 test; pyproject.toml đã cấu hình pythonpath
 
 Để kết nối Plane MCP qua stdio, cài thêm SDK bằng `pip install -r plane/requirements-live.txt` và chuẩn bị Node.js cùng npx.
 
-## Nội dung
+## Bản hợp nhất thử nghiệm (`dev/taskmate-local-run`)
+
+Nhánh này hợp `feature/ui`, `feature/validator-evals`, `feature/plane` và `feature/f03-rag`.
+Chạy giao diện bằng `streamlit run ui/app.py --browser.gatherUsageStats false` sau khi cài dependencies.
+UI vẫn dùng backend mock như mô tả trong `ui/README.md`; hợp mã chưa thay các service mock bằng module thật.
+Chạy kiểm thử kèm dữ liệu MiniShop:
+
+```bash
+WI08_EXCEL='evals/sources/Dữ liệu giả lập.xlsx' python -m pytest
+```
+
+Các kiểm thử Chroma cần `chromadb`, `sentence-transformers` và model embedding; nếu thiếu thì được đánh dấu skip.
+
+## Các module nền tảng
 - `shared/models.py`: Pydantic models nền từ bộ v1.4 trước đó.
 - `shared/contracts.py`: bổ sung tối thiểu `WorkCandidate`, `ToolResult[T]` để bàn giao D0 (đề xuất cần review).
 - `shared/hashing.py`: canonical JSON (JCS) + SHA-256 cho `payload_hash` và `source_hash`. **Mọi nhánh gọi hàm ở đây, không tự viết.**

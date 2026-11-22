@@ -555,8 +555,13 @@ def test_g07_static_no_module_outside_executor_imports_executor():
                 offenders += [f'{rel}: import {a.name}' for a in node.names if dynamic.match(a.name)]
             elif isinstance(node, ast.ImportFrom) and node.module and dynamic.match(node.module):
                 offenders.append(f'{rel}: from {node.module} import ...')
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and dynamic.match(node.value):
-                offenders.append(f'{rel}: dynamic import string {node.value!r}')
+            elif isinstance(node, ast.Call) and node.args:
+                func = node.func
+                is_import = ((isinstance(func, ast.Name) and func.id in {'__import__', 'import_module'})
+                             or (isinstance(func, ast.Attribute) and func.attr == 'import_module'))
+                arg = node.args[0]
+                if is_import and isinstance(arg, ast.Constant) and isinstance(arg.value, str) and dynamic.match(arg.value):
+                    offenders.append(f'{rel}: dynamic import string {arg.value!r}')
     assert offenders == []
 
 

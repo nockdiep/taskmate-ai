@@ -4,7 +4,9 @@ Bắt buộc với WI-09: docs/03 "Mock LLM chỉ để ghép module", D01 giao 
 CHƯA XÁC MINH bằng lời gọi API thật (D01 còn "CHỜ API"): mọi test hiện tại dùng client giả.
 
 Quy tắc:
-- Structured output: client.messages.parse(output_format=<Pydantic model>) → RouterDecision / F05Extraction.
+- Structured output: client.messages.parse(output_format=<wire model>) — router/F05 gửi schema gọn
+  (agent/llm_wire.py: 0 optional, 0 union) rồi giải mã + model_validate về RouterDecision / F05Extraction.
+  F02 vẫn gửi F02ExtractionLLM.
 - KHÔNG gửi temperature/top_p/top_k: SDK 2.x (API 2026-10-21) đã bỏ tham số sampling và model trả 400 với giá trị
   khác mặc định — sai khác với "temperature thấp" của SPEC §0.1/D01, đã ghi nhận, không tự sửa SPEC.
 - KHÔNG ép tool_choice, KHÔNG bật fallbacks/đổi model giữa run (§0.1). Model trả về được báo qua LLMUsage.model;
@@ -27,6 +29,7 @@ from pydantic import BaseModel, ValidationError
 
 from agent.f02 import F02_SYSTEM_PROMPT, F02ExtractionLLM
 from agent.f05 import F05_SYSTEM_PROMPT, F05Extraction
+from agent.llm_wire import WIRE_FORMATS
 from agent.ports import LLMCall, LLMInvalidOutputError, LLMUnavailableError, LLMUsage
 from agent.routing import ROUTER_SYSTEM_PROMPT, RouterContext, RouterDecision
 
@@ -80,7 +83,8 @@ class AnthropicLLM:
             'max_tokens': self.max_tokens,
             'system': system,
             'messages': [{'role': 'user', 'content': user}],
-            'output_format': output_model,
+            # Schema gọn ở tầng adapter (agent/llm_wire.py) cho router/F05; contract nội bộ không đổi.
+            'output_format': WIRE_FORMATS.get(output_model, (output_model, None))[0],
         }
         if self.effort:
             kwargs['output_config'] = {'effort': self.effort}
@@ -133,6 +137,20 @@ class AnthropicLLM:
                         f'{time.monotonic() - t0:.1f}s)') from exc
                 self._sleep(delay)
 
+    @staticmethod
+    def _to_contract(parsed: Any, output_model: type[BaseModel]) -> BaseModel:
+        """Output API (wire model / dict) → contract nội bộ, kiểm tra nghiêm ngặt bằng model_validate.
+        Mọi lỗi giải mã/validate → LLMInvalidOutputError (graph xử lý INVALID_OUTPUT như trước)."""
+        if isinstance(parsed, output_model):
+            return parsed
+        wire, decode = WIRE_FORMATS.get(output_model, (None, None))
+        try:
+            if wire is not None:
+                return decode(parsed if isinstance(parsed, wire) else wire.model_validate(parsed))
+            return output_model.model_validate(parsed)
+        except (ValidationError, ValueError) as exc:
+            raise LLMInvalidOutputError(f'output không đúng schema {output_model.__name__}') from exc
+
     def _parse(self, system: str, user: str, output_model: type[BaseModel], timeout_s: float | None = None) -> LLMCall:
         t0 = time.monotonic()
         try:
@@ -149,11 +167,7 @@ class AnthropicLLM:
         parsed = getattr(resp, 'parsed_output', None)
         if parsed is None:
             raise LLMInvalidOutputError(f'không có parsed_output cho {output_model.__name__}')
-        if not isinstance(parsed, output_model):
-            try:
-                parsed = output_model.model_validate(parsed)
-            except ValidationError as exc:
-                raise LLMInvalidOutputError(f'output không đúng schema {output_model.__name__}') from exc
+        parsed = self._to_contract(parsed, output_model)
         usage = getattr(resp, 'usage', None)
         return LLMCall(value=parsed, usage=LLMUsage(
             model=getattr(resp, 'model', None) or self.model_version,

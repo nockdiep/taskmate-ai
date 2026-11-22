@@ -140,6 +140,113 @@ def test_llm_unavailable_is_reported_not_faked(backend):
     assert 'NOT CONFIGURED' in b.wiring_info()['llm']
 
 
+MEETING = ('Biên bản họp Sandbox\n'
+           '1. Chốt: viết tài liệu triển khai staging.\n'
+           '2. Đã thống nhất: bổ sung kiểm thử hồi quy cho giỏ hàng.\n'
+           '3. Có thể chuyển sang GraphQL?\n')
+F02_LLM = {'items': [
+    {'category': 'ACTION', 'title': 'Viết tài liệu triển khai staging',
+     'quote': 'Chốt: viết tài liệu triển khai staging.', 'is_finalized': True},
+    {'category': 'DECISION', 'title': 'Kiểm thử hồi quy giỏ hàng',
+     'quote': 'Đã thống nhất: bổ sung kiểm thử hồi quy cho giỏ hàng.', 'is_finalized': True},
+    {'category': 'PROPOSAL', 'title': 'Chuyển GraphQL', 'quote': 'Có thể chuyển sang GraphQL?', 'is_finalized': False},
+]}
+F02_ROUTE = [D('RUN_F02_EXTRACTION', 'trích biên bản', intent=Intent.MEETING_TO_WORK),
+             T('search_work_items', 'kiểm tra trùng toàn project', project_id=P),
+             D('BUILD_PROPOSAL', 'đề xuất lô từ biên bản', intent=Intent.MEETING_TO_WORK, proposal={})]
+
+
+def test_f02_meeting_from_ui_runs_real_f07_and_per_action_review(backend):
+    b = backend(ScriptedLLM(list(F02_ROUTE), f02=[F02_LLM]))
+    tok = b.login_sandbox(OWNER, P)
+    reply = b.submit_meeting(tok, MEETING)
+    assert reply.startswith('[Agent] Đã lập 2 đề xuất') and 'Chưa có thay đổi nào trên Plane' in reply
+    [g] = b.get_review_view(tok).groups
+    assert len(g.actions) == 2 and all(av.validation.passed and av.can_decide for av in g.actions)
+    assert all(ev.kind == 'MEETING_SPAN' for av in g.actions for ev in av.action.evidence_refs)
+    keep, drop = g.actions
+    body = {'review_request_id': g.review.review_request_id, 'submission_id': 'sub-f02', 'decisions': [
+        {'action_id': keep.action.action_id, 'decision': 'APPROVE', 'revision': keep.action.revision,
+         'reviewed_payload_hash': keep.action.payload_hash},
+        {'action_id': drop.action.action_id, 'decision': 'REJECT', 'revision': drop.action.revision,
+         'reviewed_payload_hash': drop.action.payload_hash}]}
+    assert b.submit_review_decisions(tok, body).status == 'ACCEPTED'
+    res = b.get_result_view(tok)
+    assert res.find(keep.action.action_id).action.status == ActionStatus.APPROVED   # F08 NOT WIRED (G07)
+    assert res.find(drop.action.action_id).action.status == ActionStatus.REJECTED
+    assert res.plane_writes == [] and res.find(keep.action.action_id).execution is None
+    assert sorted(b.session_proposal_ids(tok)) == sorted([keep.action.action_id, drop.action.action_id])
+
+
+def test_f02_input_rules_and_overlap_guard(backend):
+    from ui.agent_backend import MAX_MEETING_CHARS
+    b = backend(ScriptedLLM([]))
+    tok = b.login_sandbox(OWNER, P)
+    for bad in ('   ', 'x' * (MAX_MEETING_CHARS + 1)):                       # không cắt bằng chứng: từ chối
+        with pytest.raises(BackendError) as e:
+            b.submit_meeting(tok, bad)
+        assert e.value.error.code == ErrorCode.VALIDATION_FAILED
+    b._ctx(tok)[2].processing_chat = True
+    with pytest.raises(BackendError):
+        b.submit_meeting(tok, MEETING)
+    assert b.get_chat(tok) == [] and b.list_traces(tok) == []
+
+
+def _read(tool, **args):
+    return D('CALL_READ_TOOL', 'tra cứu', intent=Intent.READ_ONLY, tool_name=tool, tool_args=args)
+
+
+def test_read_only_question_uses_plane_read_tool_then_answers(backend):
+    route = [_read('search_work_items', project_id=P),
+             D('ANSWER_READ_ONLY', 'trả lời', intent=Intent.READ_ONLY, answer_text='Sandbox đang có các Work Item.')]
+    b = backend(ScriptedLLM(route))
+    tok = b.login_sandbox(OWNER, P)
+    reply = b.send_chat(tok, 'Kiểm tra công việc hiện tại của dự án')
+    assert reply == '[Agent] Sandbox đang có các Work Item.'
+    [summary] = b.list_traces(tok)
+    events = b.runtime.trace_store.events_by_trace(summary.trace_id)
+    called = [e.payload['tool_contract'] for e in events if e.event_type.value == 'agent.tool.called']
+    assert called == ['search_work_items']
+    assert b.get_review_view(tok).groups == []                              # chỉ đọc: không có review
+
+
+class _SearchForbidden:
+    """Plane READ thật của mock, riêng search_work_items trả 403 (G08) — để kiểm nhánh đọc lỗi."""
+    def __init__(self):
+        from plane.mock_adapter import PlaneMockAdapter
+        from runtime import FreshPlaneRead
+        self._ok = FreshPlaneRead(lambda: PlaneMockAdapter('success'))
+        self._bad = FreshPlaneRead(lambda: PlaneMockAdapter('forbidden'))
+
+    def search_work_items(self, **kw):
+        return self._bad.search_work_items(**kw)
+
+    def __getattr__(self, name):
+        return getattr(self._ok, name)
+
+
+def test_read_failure_blocks_absence_claim_and_stops_read_failed(tmp_path):
+    route = [_read('search_work_items', project_id=P),
+             D('ANSWER_READ_ONLY', 'kết luận', intent=Intent.READ_ONLY, answer_text='Không có công việc nào.',
+               asserts_absence=True),
+             D('STOP_READ_FAILED', 'không đọc được')]
+    llm = ScriptedLLM(route)
+    sessions = StaticSessionDirectory({(a.actor_id, a.project_id): a.taskmate_role for a in ACTORS})
+    b = AgentBackend(build_runtime(data_dir=tmp_path / 'rt', llm=llm, sessions=sessions, plane=_SearchForbidden()),
+                     ACTORS, project_names={P: 'Sandbox'}, llm_configured=True)
+    try:
+        tok = b.login_sandbox(OWNER, P)
+        reply = b.send_chat(tok, 'Dự án còn việc nào chưa xong không?')
+        assert reply.startswith('[Agent] Dừng (READ_FAILED)')
+        assert 'Không có công việc nào' not in reply                        # guard B2 chặn khẳng định vắng mặt
+        [summary] = b.list_traces(tok)
+        steps = [e.payload for e in b.runtime.trace_store.events_by_trace(summary.trace_id)
+                 if e.event_type.value == 'agent.step']
+        assert any(s['decision_kind'] == 'ANSWER_READ_ONLY' and not s['accepted'] for s in steps)
+    finally:
+        b.close()
+
+
 def test_slow_llm_error_past_budget_reports_limit_kind_not_bare_limit_reached(tmp_path):
     """Regression trace UI 2026-11-22: 1 lời gọi llm.route ~61.8s rồi LLMUnavailableError → graph dừng
     LIMIT_REACHED/agent_time (§3.2 ưu tiên hạn 60s), errors rỗng → UI từng chỉ hiện "Dừng (LIMIT_REACHED)."."""
@@ -274,7 +381,7 @@ def agent_ui(tmp_path, monkeypatch):
     holder = {}
 
     def from_env():
-        holder['b'] = make_backend(tmp_path / 'ui', ScriptedLLM(list(F05_ROUTE), [F05]))
+        holder['b'] = make_backend(tmp_path / 'ui', holder.get('llm') or ScriptedLLM(list(F05_ROUTE), [F05]))
         return holder['b']
     monkeypatch.setenv(common.BACKEND_ENV, 'agent')
     monkeypatch.setattr(AgentBackend, 'from_env', classmethod(lambda cls: from_env()))
@@ -334,6 +441,56 @@ def test_streamlit_pages_render_against_agent_backend(agent_ui):
     next(btn for btn in review.button if btn.label == 'Gửi quyết định').click().run()
     assert not review.exception
     assert b.get_result_view(tok).find(aid).action.status == ActionStatus.APPROVED
+
+
+def test_agent_mode_never_falls_back_to_demo_backend(agent_ui, monkeypatch):
+    """TASKMATE_UI_BACKEND=agent: UI dùng AgentBackend; dựng lỗi → báo lỗi, KHÔNG âm thầm chạy DemoBackend (mock)."""
+    from ui.demo_backend import DemoBackend
+    from ui.views import common
+    assert common.backend_mode() == 'agent' and isinstance(common.get_backend(), AgentBackend)
+    common.get_backend.clear()
+
+    def broken(cls):
+        raise RuntimeError('runtime không dựng được')
+    monkeypatch.setattr(AgentBackend, 'from_env', classmethod(broken))
+    monkeypatch.setattr(DemoBackend, 'from_fixture', classmethod(lambda cls: pytest.fail('fallback sang DemoBackend')))
+    with pytest.raises(RuntimeError):
+        common.get_backend()
+    at = st_testing.AppTest.from_file(APP, default_timeout=30).run()
+    assert at.exception                                                     # lỗi hiện ra, không giả là đang chạy
+
+
+def test_f02_mode_in_ui_submits_meeting_to_real_agent(agent_ui):
+    """UI chế độ F02 (Agent runtime): dán biên bản → Agent thật (LLM kịch bản) → F07 → thẻ đề xuất trong chat;
+    F01 hiển thị BLOCKED, không giả lập."""
+    from ui.views import chat as chat_view
+    from ui.views import common
+    agent_ui['llm'] = ScriptedLLM(list(F02_ROUTE), f02=[F02_LLM])
+    at = st_testing.AppTest.from_file(APP, default_timeout=30).run()
+    next(btn for btn in at.button if btn.label == 'Vào sandbox').click()
+    at.run()
+    b = agent_ui['b']
+    tok = at.session_state[common.TOKEN_KEY]
+
+    f01 = st_testing.AppTest.from_function(_render_view, args=('chat',), default_timeout=30)
+    f01.session_state[common.TOKEN_KEY] = tok
+    f01.session_state[chat_view.MODE_KEY] = 'F01'
+    f01.run()
+    assert not f01.exception and any('F01 Goal-to-Work: BLOCKED' in m.value for m in f01.markdown)
+
+    view = st_testing.AppTest.from_function(_render_view, args=('chat',), default_timeout=30)
+    view.session_state[common.TOKEN_KEY] = tok
+    view.session_state[chat_view.MODE_KEY] = 'F02'
+    view.run()
+    assert not view.exception
+    view.text_area(key=chat_view.MEETING_KEY).set_value(MEETING)
+    next(btn for btn in view.button if btn.label == 'Gửi biên bản cho Agent').click()
+    view.run()
+    assert not view.exception
+    assert any('Đã lập 2 đề xuất' in m.value for m in view.markdown)
+    assert len(b.session_proposal_ids(tok)) == 2
+    assert sum('tm-sum__title' in m.value for m in view.markdown) == 2      # thẻ đề xuất từ dữ liệu có cấu trúc
+    assert b.get_result_view(tok).plane_writes == []
 
 
 def test_chat_view_shows_prompt_immediately_and_rejects_overlapping_submit(agent_ui):

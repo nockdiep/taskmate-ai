@@ -38,6 +38,7 @@ from agent.hitl import ReviewerContext
 from agent.hitl import ExecutorPort
 from agent.ports import Clock, LLMPort, PlaneReadPort, RecommenderPort
 from agent.runner import AgentRunner
+from agent.state import AgentGraphState
 from observability.store import TraceStore
 from shared.contracts import ToolResult
 from shared.models import (
@@ -252,6 +253,32 @@ class PlaneReadSnapshotBridge:
 # ============================================================================ F07 / F06
 
 
+class MeetingSourceStore:
+    """Văn bản GỐC biên bản họp mà backend đã nhận (server-side, khóa theo project + source_ref).
+
+    F07 validate_proposal cần meeting_sources (source_id → văn bản) để kiểm MEETING_SPAN (hash + span + excerpt) của
+    proposal F02. Port Agent (ProposalValidatorPort) không mang văn bản này, nên lớp nối giữ bản backend nhận qua
+    Runtime.start_meeting và tra theo evidence_refs của action — KHÔNG lấy từ LLM/client, không đổi port/contract.
+    Chỉ trả nguồn cùng project với action; source_ref trùng mà khác nội dung → ValueError (không ghi đè bằng chứng).
+    In-memory: sau restart không còn → F02 mới phải gửi lại biên bản; MEETING_SPAN thiếu nguồn → F07 fail closed."""
+
+    def __init__(self) -> None:
+        self._texts: dict[tuple[str, str], str] = {}
+        self._lock = threading.Lock()
+
+    def register(self, *, project_id: str, source_ref: str, meeting_text: str) -> None:
+        key = (project_id, source_ref)
+        with self._lock:
+            if key in self._texts and self._texts[key] != meeting_text:
+                raise ValueError('source_ref đã dùng cho một biên bản khác trong project')
+            self._texts[key] = meeting_text
+
+    def sources_for(self, action: ProposedAction) -> dict[str, str]:
+        with self._lock:
+            return {ev.source_id: self._texts[(action.project_id, ev.source_id)] for ev in action.evidence_refs
+                    if ev.kind == 'MEETING_SPAN' and (action.project_id, ev.source_id) in self._texts}
+
+
 class F07ProposalValidator:
     """agent.hitl.ProposalValidatorPort → validator.proposal.validate_proposal (F07 production, deterministic).
 
@@ -259,15 +286,17 @@ class F07ProposalValidator:
     vai trò TaskMate từ SessionDirectory, vai trò Plane đọc lại từ Plane, snapshot Plane của project.
     Không xác định được actor → ném PermissionError (graph: F07 lỗi → fail closed, không bao giờ passed).
 
-    Giới hạn hợp đồng: port không chuyển văn bản biên bản (meeting_sources) → proposal F02 có MEETING_SPAN
-    luôn bị F07 từ chối (fail-closed) cho tới khi port được bổ sung."""
+    F02: meeting_sources lấy từ MeetingSourceStore (văn bản backend đã nhận). Không có nguồn → F07 từ chối
+    MEETING_SPAN (fail closed)."""
 
     def __init__(self, plane: PlaneReadPort, sessions: SessionDirectory, *,
-                 read_timeout_s: float = DEFAULT_READ_TIMEOUT_S, trace_store: TraceStore | None = None):
+                 read_timeout_s: float = DEFAULT_READ_TIMEOUT_S, trace_store: TraceStore | None = None,
+                 meetings: MeetingSourceStore | None = None):
         self._plane = plane
         self._sessions = sessions
         self._timeout_s = read_timeout_s
         self._trace_store = trace_store
+        self._meetings = meetings
 
     def validate_proposal(self, action: ProposedAction, *, session_user_id: str, session_member_id: str | None,
                           project_id: str, now: datetime) -> ValidationResult:
@@ -278,7 +307,9 @@ class F07ProposalValidator:
         actor = AuthenticatedActorContext.from_server_session(
             actor_id=session_user_id, project_id=project_id, plane_member_id=session_member_id, taskmate_role=role,
             plane_role=snapshot.plane_role_of(session_member_id), authenticated_at=now)
-        return as_port_result(validate_proposal(action, actor, snapshot, now=now, store=self._trace_store))
+        sources = self._meetings.sources_for(action) if self._meetings is not None else None
+        return as_port_result(validate_proposal(action, actor, snapshot, now=now, meeting_sources=sources,
+                                                store=self._trace_store))
 
 
 class RequesterTrackingReviewService(SQLiteReviewService):
@@ -362,6 +393,16 @@ class Runtime:
     sessions: SessionDirectory
     read_timeout_s: float = DEFAULT_READ_TIMEOUT_S
     wiring: dict[str, str] = field(default_factory=dict)
+    meetings: MeetingSourceStore = field(default_factory=MeetingSourceStore)
+
+    def start_meeting(self, *, thread_id: str, session_user_id: str, project_id: str, source_ref: str,
+                      meeting_text: str, session_member_id: str | None = None) -> AgentGraphState:
+        """F02 qua runtime: lưu văn bản gốc (server-side) cho F07 MEETING_SPAN rồi chạy AgentRunner.start_meeting.
+        project_id / session_* phải từ server session; source_ref do backend cấp (duy nhất)."""
+        self.meetings.register(project_id=project_id, source_ref=source_ref, meeting_text=meeting_text)
+        return self.runner.start_meeting(thread_id=thread_id, session_user_id=session_user_id, project_id=project_id,
+                                         source_ref=source_ref, meeting_text=meeting_text,
+                                         session_member_id=session_member_id)
 
     def reviewer(self, *, session_user_id: str, project_id: str, plane_member_id: str) -> ReviewerContext:
         """ReviewerContext cho POST quyết định, dựng PHÍA SERVER: vai trò TaskMate từ SessionDirectory, vai trò Plane
@@ -411,9 +452,10 @@ def build_runtime(*, data_dir: str | Path, llm: LLMPort, sessions: SessionDirect
                                          trace_store=trace_store)
     executor = executor_factory(revalidator) if executor_factory is not None else None
     wiring['f08'] = type(executor).__name__ if executor is not None else 'NOT WIRED (dừng ở APPROVED)'
+    meetings = MeetingSourceStore()
     deps = AgentDeps(plane=plane, llm=llm, clock=clock, recommender=recommender,
                      validator=F07ProposalValidator(plane, sessions, read_timeout_s=read_timeout_s,
-                                                    trace_store=trace_store),
+                                                    trace_store=trace_store, meetings=meetings),
                      review=review,
                      # Graph: có F07 revalidate mà thiếu F08 → INVALIDATED (fail closed); không có cả hai → APPROVED.
                      approval_validator=revalidator if executor is not None else None,
@@ -424,10 +466,12 @@ def build_runtime(*, data_dir: str | Path, llm: LLMPort, sessions: SessionDirect
                    'f07': 'validator.proposal + validator.revalidate (production)',
                    'f06': 'SQLiteReviewService (durable; required-role policy của agent.hitl)',
                    'trace': 'observability.TraceStore'})
+    wiring['f02_sources'] = 'MeetingSourceStore (in-memory, server-side) → F07 meeting_sources'
     return Runtime(runner=runner, review=review, trace_store=trace_store, plane=plane, revalidator=revalidator,
-                   executor=executor, sessions=sessions, read_timeout_s=read_timeout_s, wiring=wiring)
+                   executor=executor, sessions=sessions, read_timeout_s=read_timeout_s, wiring=wiring,
+                   meetings=meetings)
 
 
 __all__ = ['SystemClock', 'SessionDirectory', 'StaticSessionDirectory', 'ObservabilityTraceSink', 'FreshPlaneRead',
-           'PlaneReadSnapshotBridge', 'F07ProposalValidator', 'RequesterTrackingReviewService',
+           'PlaneReadSnapshotBridge', 'MeetingSourceStore', 'F07ProposalValidator', 'RequesterTrackingReviewService',
            'F07ApprovalRevalidator', 'ExecutorFactory', 'Runtime', 'build_runtime', 'as_port_result']

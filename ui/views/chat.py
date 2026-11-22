@@ -80,6 +80,15 @@ def _answer(backend, value: str) -> None:
 
 
 def _mode_note(mode: str) -> None:
+    if common.backend_mode() == 'agent':
+        if mode == 'F01':
+            ui.html(ui.note('<b>F01 Goal-to-Work: BLOCKED.</b> Agent runtime chưa có logic F01 (KEEP/PARTIAL/CREATE/'
+                            'CLARIFY) — không giả lập kết quả.', 'warn', 'alert'))
+        elif mode == 'F02':
+            ui.html(ui.note('<b>F02 Meeting-to-Work (Agent thật).</b> Dán biên bản họp; Agent chỉ đề xuất mục ACTION/'
+                            'DECISION đã chốt, kèm span/hash bằng chứng. Mọi đề xuất qua F07 và phê duyệt từng action.',
+                            'info', 'info'))
+        return
     if mode == 'F01':
         ui.html(ui.note('<b>F01 Goal-to-Work chưa có trong bản demo.</b> Agent mock hiện chỉ xử lý F05 '
                         '(Chat-to-Work) và câu hỏi chỉ đọc. F01 (KEEP/PARTIAL/CREATE/CLARIFY) chờ Agent thật '
@@ -142,6 +151,26 @@ def _chat_proposals(backend, actor) -> None:
         st.caption(f'Hiển thị {CHAT_PROPOSALS_SHOWN}/{len(ids)} đề xuất mới nhất — xem tất cả ở trang Phê duyệt.')
 
 
+MEETING_KEY = 'tm_ws_meeting_text'
+
+
+def _meeting_form(backend) -> None:
+    """F02 (chỉ backend có submit_meeting — Agent runtime): gửi nguyên văn biên bản; backend cấp source_ref."""
+    text = st.text_area('Biên bản họp (F02)', key=MEETING_KEY, height=180,
+                        placeholder='Dán biên bản họp. Chỉ mục đã CHỐT (ACTION/DECISION) mới thành đề xuất.')
+    # Không disable theo nội dung: text_area chỉ commit khi blur → nút disable sẽ nuốt lần bấm đầu. Trống → backend
+    # trả VALIDATION_FAILED và UI hiển thị lỗi.
+    if st.button('Gửi biên bản cho Agent', key='tm_ws_meeting_send', type='primary', icon=':material/upload:'):
+        try:
+            with st.spinner('Agent đang xử lý biên bản…'):
+                backend.submit_meeting(common.token(), text)
+        except BackendError as e:
+            common.handle_error(e)
+            return
+        st.session_state.pop(MEETING_KEY, None)
+        st.rerun()
+
+
 def _chat_panel(backend, mode: str, actor) -> None:
     try:
         messages = backend.get_chat(common.token())
@@ -162,6 +191,8 @@ def _chat_panel(backend, mode: str, actor) -> None:
         with st.expander('Câu mẫu để demo', icon=':material/lightbulb:'):
             for ex in EXAMPLES:
                 st.code(ex, language=None)
+        if mode == 'F02' and callable(getattr(backend, 'submit_meeting', None)):
+            _meeting_form(backend)
         prompt = st.chat_input('Nhập yêu cầu (ví dụ: "Tạo task …, giao cho …, ưu tiên …, hạn dd/mm")',
                                disabled=(mode != 'F05'))
     if prompt:

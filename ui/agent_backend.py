@@ -67,6 +67,7 @@ from ui.demo_backend.trace_view import TraceView, build_trace_view
 from ui.services.trace_store import TraceSummary, summarize
 
 MAX_CHAT_CHARS = 2000
+MAX_MEETING_CHARS = 20000   # giới hạn kỹ thuật của UI (không có trong SPEC); vượt → từ chối, không cắt bằng chứng
 MAPPING_NOTES = {
     'chat_history': 'Chưa có contract lưu lịch sử chat: facade giữ transcript theo phiên (in-memory).',
     'clarification': 'Agent hỏi lại bằng văn bản tự do (Clarification.question), không có lựa chọn → UI nhập câu trả lời.',
@@ -74,6 +75,8 @@ MAPPING_NOTES = {
     'reset': 'Không có contract reset runtime thật → reset sandbox bị tắt ở chế độ Agent.',
     'thread_index': 'Danh sách thread theo project giữ in-memory (checkpoint LangGraph vẫn bền trên SQLite).',
     'f08': 'Kênh backend ↔ process F08 chưa có hợp đồng (G07) → approval dừng ở APPROVED.',
+    'f02_sources': 'Văn bản biên bản F02 giữ server-side in-memory cho F07 MEETING_SPAN; restart → gửi lại biên bản.',
+    'f01': 'F01 Goal-to-Work chưa có trong Agent (không có route/logic KEEP/PARTIAL/CREATE) → BLOCKED.',
 }
 
 
@@ -175,6 +178,8 @@ class AgentBackend:
         info['plane_read'] = ('LIVE (PlaneMCPReadAdapter, NOT VERIFIED)' if self.plane_live
                               else info.get('plane_read', 'MOCK'))
         info['plane_write'] = 'NOT WIRED trong process UI (G07)'
+        info['f02'] = 'REAL qua runtime.start_meeting (F07 meeting_sources); UI: chế độ F02 · Meeting-to-Work'
+        info['f01'] = 'NOT IMPLEMENTED trong Agent → BLOCKED'
         return info
 
     # ------------------------------------------------------------------ phiên
@@ -256,15 +261,7 @@ class AgentBackend:
         text = (text or '').strip()[:MAX_CHAT_CHARS]
         if not text:
             raise BackendError(ErrorCode.VALIDATION_FAILED, 'Tin nhắn trống.')
-        # Streamlit may queue another rerun while the previous request is waiting
-        # for the LLM. AgentRunner only serializes one thread, while a new chat
-        # creates a new thread, so enforce the boundary at the UI session too.
-        with self._lock:
-            if ui.processing_chat:
-                raise BackendError(ErrorCode.VALIDATION_FAILED,
-                                   'Agent đang xử lý tin nhắn trước. Vui lòng chờ kết quả.')
-            ui.processing_chat = True
-            ui.chat.append({'role': 'USER', 'content': text})
+        self._begin_turn(ui, text)
         try:
             current = self._state(ui.current_thread) if ui.current_thread else None
             if current is not None and current.wait_state == WaitState.WAIT_USER and current.pending_clarification_id:
@@ -284,6 +281,48 @@ class AgentBackend:
                 state = self.runtime.runner.start_turn(
                     thread_id=thread_id, session_user_id=actor.actor_id, user_request=text,
                     project_id=actor.project_id, session_member_id=actor.plane_member_id)
+            reply = describe_state(state)
+            with self._lock:
+                ui.chat.append({'role': 'ASSISTANT', 'content': reply})
+            return reply
+        except ThreadBusyError as exc:
+            raise BackendError(ErrorCode.VALIDATION_FAILED, 'Hội thoại đang chờ xử lý, thử lại sau.') from exc
+        finally:
+            with self._lock:
+                ui.processing_chat = False
+
+    def _begin_turn(self, ui: '_Session', transcript_text: str) -> None:
+        """Streamlit có thể xếp thêm một lượt chạy lại khi lượt trước còn chờ LLM. AgentRunner chỉ tuần tự hóa trong
+        MỘT thread, còn mỗi yêu cầu mới tạo thread mới → chặn gửi chồng ở phiên UI (gọi trước try/finally)."""
+        with self._lock:
+            if ui.processing_chat:
+                raise BackendError(ErrorCode.VALIDATION_FAILED,
+                                   'Agent đang xử lý tin nhắn trước. Vui lòng chờ kết quả.')
+            ui.processing_chat = True
+            ui.chat.append({'role': 'USER', 'content': transcript_text})
+
+    def submit_meeting(self, token: str | None, meeting_text: str) -> str:
+        """F02 Meeting-to-Work qua runtime thật (Contracts §4: meeting_text, project_id, source_ref).
+        project_id / actor từ phiên server; source_ref do backend cấp; văn bản KHÔNG bị cắt (cắt sẽ làm sai span/hash
+        bằng chứng) — quá giới hạn thì từ chối. Văn bản gốc được runtime lưu server-side cho F07 MEETING_SPAN."""
+        actor, rec, ui = self._ctx(token)
+        text = (meeting_text or '').strip()
+        if not text:
+            raise BackendError(ErrorCode.VALIDATION_FAILED, 'Biên bản họp trống.')
+        if len(text) > MAX_MEETING_CHARS:
+            raise BackendError(ErrorCode.VALIDATION_FAILED,
+                               f'Biên bản dài {len(text)} ký tự, vượt giới hạn {MAX_MEETING_CHARS}; hãy tách nhỏ.')
+        source_ref = f'meeting-{uuid.uuid4().hex[:12]}'
+        self._begin_turn(ui, f'[F02] Gửi biên bản họp {source_ref} ({len(text)} ký tự)')
+        try:
+            thread_id = f'ui-{uuid.uuid4().hex}'
+            with self._lock:
+                self._threads[thread_id] = _Thread(thread_id, actor.project_id, actor.actor_id, rec.session_id,
+                                                   datetime.now(timezone.utc))
+            ui.current_thread = thread_id
+            state = self.runtime.start_meeting(
+                thread_id=thread_id, session_user_id=actor.actor_id, project_id=actor.project_id,
+                source_ref=source_ref, meeting_text=text, session_member_id=actor.plane_member_id)
             reply = describe_state(state)
             with self._lock:
                 ui.chat.append({'role': 'ASSISTANT', 'content': reply})

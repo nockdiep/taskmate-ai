@@ -1,0 +1,131 @@
+"""Schema structured output gửi lên Claude API ("wire schema") — CHỈ dùng ở tầng adapter (agent/llm_anthropic.py).
+
+Vì sao có lớp này (bằng chứng đo thật 2026-11-23, xem báo cáo chẩn đoán):
+- Cùng request router: có output_format=RouterDecision → không nhận được HTTP header sau 60s (2 lần đo + 3 run UI);
+  bỏ output_format → header 1.17s, xong 3.66s. Model/key/mạng/prompt không phải nguyên nhân.
+- Docs Structured outputs: schema được compile thành grammar; mỗi tham số optional "roughly doubles a portion of the
+  grammar's state space", tham số union (anyOf / nullable) "exponential compilation cost", object lồng có optional
+  "compound the complexity"; compile timeout phía API tới 180s (> 60s ngân sách Agent §3.2).
+- RouterDecision (theo schema SDK gửi): 17 optional + 11 union + object proposal lồng optional; F05Extraction: 15 + 8.
+
+Nguyên tắc (không đổi contract nội bộ):
+- Wire model: MỌI trường required, KHÔNG union/nullable, không object lồng có trường optional → 0 optional, 0 union.
+- Vắng mặt được mã hóa tất định: chuỗi rỗng "" / danh sách rỗng. Object lồng phức tạp (proposal) → chuỗi JSON, như
+  tiền lệ tool_args_json đã có trong RouterDecision.
+- Giải mã → dict → RouterDecision / F05Extraction.model_validate (StrictModel extra=forbid + validator theo kind). Lỗi
+  giải mã hay validate → ValueError để adapter đổi thành LLMInvalidOutputError (graph đếm INVALID_OUTPUT như cũ).
+- Không điền giá trị thay LLM ngoài phép mã hóa ""/[] ↔ None; trường do code điền (F05 dropped_fields) không có trên wire.
+F02ExtractionLLM (4 optional, 3 union) KHÔNG đổi: chưa có bằng chứng lỗi, độ phức tạp thấp.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from agent.f05 import F05Extraction, FieldEvidence
+from agent.routing import DecisionKind, ProposalSpec, RouterDecision
+from shared.models import Intent, Priority
+
+WIRE_SCHEMA_VERSION = 'wire-v1'
+
+_EMPTY = 'Chuỗi rỗng "" nghĩa là không có (null).'
+IntentOrEmpty = Literal.__getitem__(('', *(i.value for i in Intent)))  # enum chuỗi + "" (không phải union)
+PriorityOrEmpty = Literal.__getitem__(('', *(p.value for p in Priority)))
+
+
+class _Wire(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+
+def _proposal_keys_doc() -> str:
+    props = ProposalSpec.model_json_schema().get('properties', {})
+    return ', '.join(props)
+
+
+class RouterDecisionWire(_Wire):
+    kind: DecisionKind
+    decision_summary: str = Field(description='Một câu ngắn nêu lý do chọn bước.')
+    intent: IntentOrEmpty = Field(description=_EMPTY)
+    project_id: str = Field(description=_EMPTY)
+    tool_name: str = Field(description='Tên read tool khi kind=CALL_READ_TOOL. ' + _EMPTY)
+    tool_args_json: str = Field(description='JSON object (dạng chuỗi) tham số của tool; "{}" nếu không có.')
+    clarification_question: str = Field(description='Câu hỏi khi kind=ASK_CLARIFY. ' + _EMPTY)
+    missing_fields: list[str]
+    answer_text: str = Field(description='Câu trả lời khi kind=ANSWER_READ_ONLY. ' + _EMPTY)
+    asserts_absence: bool
+    proposal_json: str = Field(description=(
+        'Khi kind=BUILD_PROPOSAL: phần "proposal" dưới dạng CHUỖI JSON object, chỉ dùng các khóa '
+        f'{_proposal_keys_doc()} (ý nghĩa như quy tắc trong system prompt). Các kind khác: "".'))
+
+
+class F05ExtractionWire(_Wire):
+    title: str = Field(description=_EMPTY)
+    description: str = Field(description=_EMPTY)
+    acceptance_criteria: list[str] = Field(description='[] nghĩa là không có.')
+    priority: PriorityOrEmpty = Field(description=_EMPTY)
+    due_date: str = Field(description='Ngày dạng YYYY-MM-DD. ' + _EMPTY)
+    required_skills: list[str]
+    project_text: str = Field(description=_EMPTY)
+    assignee_text: str = Field(description=_EMPTY)
+    cycle_text: str = Field(description=_EMPTY)
+    label_texts: list[str]
+    assignee_directive: Literal['NONE', 'LEAVE_UNASSIGNED']
+    field_evidence: list[FieldEvidence]
+    missing_fields: list[str]
+    ambiguities: list[str]
+
+
+def _none_if_empty(value: str) -> str | None:
+    return value if value.strip() else None
+
+
+def router_from_wire(w: RouterDecisionWire) -> RouterDecision:
+    proposal: Any = None
+    if w.proposal_json.strip():
+        try:
+            proposal = json.loads(w.proposal_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f'proposal_json không phải JSON: {exc.msg}') from exc
+        if not isinstance(proposal, dict):
+            raise ValueError('proposal_json phải là JSON object')
+    return RouterDecision.model_validate({
+        'kind': w.kind,
+        'decision_summary': w.decision_summary,
+        'intent': w.intent or None,
+        'project_id': _none_if_empty(w.project_id),
+        'tool_name': _none_if_empty(w.tool_name),
+        'tool_args_json': w.tool_args_json if w.tool_args_json.strip() else '{}',
+        'clarification_question': _none_if_empty(w.clarification_question),
+        'missing_fields': list(w.missing_fields),
+        'answer_text': _none_if_empty(w.answer_text),
+        'asserts_absence': w.asserts_absence,
+        'proposal': proposal,
+    })
+
+
+def f05_from_wire(w: F05ExtractionWire) -> F05Extraction:
+    return F05Extraction.model_validate({
+        'title': _none_if_empty(w.title),
+        'description': _none_if_empty(w.description),
+        'acceptance_criteria': list(w.acceptance_criteria) or None,
+        'priority': w.priority or None,
+        'due_date': _none_if_empty(w.due_date),
+        'required_skills': list(w.required_skills),
+        'project_text': _none_if_empty(w.project_text),
+        'assignee_text': _none_if_empty(w.assignee_text),
+        'cycle_text': _none_if_empty(w.cycle_text),
+        'label_texts': list(w.label_texts),
+        'assignee_directive': w.assignee_directive,
+        'field_evidence': [e.model_dump() for e in w.field_evidence],
+        'missing_fields': list(w.missing_fields),
+        'ambiguities': list(w.ambiguities),
+    })
+
+
+# output model nội bộ → (wire model gửi API, hàm giải mã về contract nội bộ)
+WIRE_FORMATS: dict[type[BaseModel], tuple[type[BaseModel], Any]] = {
+    RouterDecision: (RouterDecisionWire, router_from_wire),
+    F05Extraction: (F05ExtractionWire, f05_from_wire),
+}

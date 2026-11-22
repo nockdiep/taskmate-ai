@@ -747,7 +747,10 @@ def test_H4_adapter_request_has_no_sampling_fallback_or_forced_tool():
     llm = AnthropicLLM(model='claude-sonnet-5-5', client=client)
     call = llm.route(_ctx())
     kw = client.messages.calls[0]
-    assert kw['model'] == 'claude-sonnet-5-5' and kw['output_format'] is RouterDecision and kw['system'] == ROUTER_SYSTEM_PROMPT
+    from agent.llm_wire import RouterDecisionWire
+    assert kw['model'] == 'claude-sonnet-5-5' and kw['output_format'] is RouterDecisionWire \
+        and kw['system'] == ROUTER_SYSTEM_PROMPT
+    assert isinstance(call.value, RouterDecision)                         # contract nội bộ không đổi
     for forbidden in ('temperature', 'top_p', 'top_k', 'tool_choice', 'fallbacks', 'betas', 'output_config'):
         assert forbidden not in kw
     assert call.value.kind == 'ANSWER_READ_ONLY' and call.usage.model == 'claude-sonnet-5-5' and call.usage.input_tokens == 11
@@ -781,6 +784,187 @@ def test_H4_adapter_error_mapping():
     for resp, expected in cases:
         with pytest.raises(expected):
             AnthropicLLM(model='claude-sonnet-5-5', client=_FakeClient([resp])).route(_ctx())
+
+
+def _sent_schema_stats(model):
+    """Đếm như docs Structured outputs (optional ≤24, union ≤16) trên schema SDK thực sự gửi."""
+    from anthropic.lib._parse._transform import transform_schema
+    schema = transform_schema(model)
+    opt = uni = 0
+
+    def walk(node):
+        nonlocal opt, uni
+        if isinstance(node, dict):
+            if node.get('type') == 'object' and 'properties' in node:
+                req = set(node.get('required', []))
+                for k, v in node['properties'].items():
+                    opt += k not in req
+                    uni += 'anyOf' in v or isinstance(v.get('type'), list)
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+    walk(schema)
+    return opt, uni
+
+
+def test_H4_wire_schemas_have_no_optional_or_union_params():
+    """Regression đo thật 2026-11-23: router có output_format=RouterDecision (17 optional/11 union) không nhận được
+    HTTP header trong 60s; bỏ output_format → 3.66s. Wire schema gửi API phải 0 optional, 0 union."""
+    from agent.llm_wire import F05ExtractionWire, RouterDecisionWire
+    from agent.routing import RouterDecision
+    assert _sent_schema_stats(RouterDecisionWire) == (0, 0)
+    assert _sent_schema_stats(F05ExtractionWire) == (0, 0)
+    assert _sent_schema_stats(RouterDecision) != (0, 0)                     # contract nội bộ giữ nguyên, không gửi API
+
+
+def _router_wire(**over):
+    base = dict(kind='ANSWER_READ_ONLY', decision_summary='trả lời', intent='', project_id='', tool_name='',
+                tool_args_json='{}', clarification_question='', missing_fields=[], answer_text='ok',
+                asserts_absence=False, proposal_json='')
+    base.update(over)
+    return base
+
+
+def test_H4_router_wire_decodes_to_strict_router_decision():
+    from agent.llm_wire import RouterDecisionWire, router_from_wire
+    from agent.routing import ProposalSpec
+    d = router_from_wire(RouterDecisionWire.model_validate(_router_wire()))
+    assert (d.intent, d.project_id, d.tool_name, d.clarification_question, d.proposal) == (None,) * 5
+    t = router_from_wire(RouterDecisionWire.model_validate(_router_wire(
+        kind='CALL_READ_TOOL', answer_text='', tool_name='list_members', intent='READ_ONLY', project_id='proj-web',
+        tool_args_json='{"project_id": "proj-web"}')))
+    assert t.tool_args() == {'project_id': 'proj-web'} and t.intent == Intent.READ_ONLY
+    p = router_from_wire(RouterDecisionWire.model_validate(_router_wire(
+        kind='BUILD_PROPOSAL', answer_text='', intent='CHAT_TO_WORK',
+        proposal_json='{"assignment_resolution": "UNASSIGNED", "f03_skip_reason": "F03_UNAVAILABLE", '
+                      '"duplicate_candidates": [{"work_item_id": "wi-1", "match_basis": "title"}]}')))
+    assert isinstance(p.proposal, ProposalSpec) and p.proposal.duplicate_candidates[0].work_item_id == 'wi-1'
+
+
+def test_H4_router_wire_invalid_outputs_raise_invalid_output_not_fabricated():
+    """Không tự điền dữ liệu để vượt validation: thiếu dữ liệu theo kind / JSON hỏng / khóa lạ → LLMInvalidOutputError."""
+    from agent.llm_anthropic import AnthropicLLM
+    from agent.llm_wire import RouterDecisionWire
+    from agent.ports import LLMInvalidOutputError
+    bad = [
+        _router_wire(kind='BUILD_PROPOSAL', answer_text=''),                          # BUILD_PROPOSAL thiếu proposal
+        _router_wire(kind='ASK_CLARIFY', answer_text='', clarification_question='  '),
+        _router_wire(kind='CALL_READ_TOOL', answer_text=''),                          # thiếu tool_name
+        _router_wire(kind='BUILD_PROPOSAL', answer_text='', proposal_json='{"assignee": '),   # JSON hỏng
+        _router_wire(kind='BUILD_PROPOSAL', answer_text='', proposal_json='["x"]'),           # không phải object
+        _router_wire(kind='BUILD_PROPOSAL', answer_text='', proposal_json='{"approve": true}'),  # khóa lạ (extra=forbid)
+        _router_wire(kind='CALL_READ_TOOL', answer_text='', tool_name='x', tool_args_json='[1]'),
+    ]
+    for raw in bad:
+        llm = AnthropicLLM(model='claude-sonnet-5-5', client=_FakeClient([_Resp(RouterDecisionWire.model_validate(raw))]))
+        with pytest.raises(LLMInvalidOutputError):
+            llm.route(_ctx())
+    llm = AnthropicLLM(model='claude-sonnet-5-5', client=_FakeClient([_Resp({**_router_wire(), 'extra': 1})]))
+    with pytest.raises(LLMInvalidOutputError):
+        llm.route(_ctx())
+
+
+def test_H4_f05_wire_decodes_absence_and_keeps_evidence_checks():
+    from agent.llm_anthropic import AnthropicLLM
+    from agent.llm_wire import F05ExtractionWire
+    from agent.ports import LLMInvalidOutputError
+    raw = dict(title='API đăng nhập', description='', acceptance_criteria=[], priority='', due_date='',
+               required_skills=[], project_text='Sandbox', assignee_text='', cycle_text='', label_texts=[],
+               assignee_directive='NONE', field_evidence=[], missing_fields=[], ambiguities=[])
+    client = _FakeClient([_Resp(F05ExtractionWire.model_validate(raw))])
+    llm = AnthropicLLM(model='claude-sonnet-5-5', client=client)
+    ex = llm.extract_f05('Tạo task API đăng nhập trong Sandbox').value
+    assert client.messages.calls[0]['output_format'] is F05ExtractionWire
+    assert isinstance(ex, F05Extraction) and ex.title == 'API đăng nhập' and ex.project_text == 'Sandbox'
+    assert (ex.description, ex.acceptance_criteria, ex.priority, ex.due_date, ex.assignee_text) == (None,) * 5
+    dated = AnthropicLLM(model='claude-sonnet-5-5', client=_FakeClient([_Resp(F05ExtractionWire.model_validate(
+        {**raw, 'priority': 'high', 'due_date': '2026-11-30',
+         'field_evidence': [{'field': 'priority', 'quote': 'ưu tiên cao'}]}))])).extract_f05('x').value
+    assert dated.priority.value == 'high' and str(dated.due_date) == '2026-11-30'
+    with pytest.raises(LLMInvalidOutputError):                                   # ngày sai định dạng không bị đoán
+        AnthropicLLM(model='claude-sonnet-5-5', client=_FakeClient([_Resp(F05ExtractionWire.model_validate(
+            {**raw, 'due_date': '30/11'}))])).extract_f05('x')
+
+
+class _OptClient(_FakeClient):
+    """Client giả có with_options (như SDK): ghi lại timeout/max_retries của từng lần thử."""
+    def __init__(self, responses):
+        super().__init__(responses)
+        self.options = []
+
+    def with_options(self, **kw):
+        self.options.append(kw)
+        return self
+
+
+def _llm_with(responses):
+    from agent.llm_anthropic import AnthropicLLM
+    client = _OptClient(responses)
+    llm = AnthropicLLM(model='claude-sonnet-5-5', client=client)
+    llm.sleeps = []
+    llm._sleep = llm.sleeps.append
+    return llm, client
+
+
+def _http_errors():
+    import anthropic
+    import httpx2
+    req = httpx2.Request('POST', 'https://api.anthropic.com/v1/messages')
+    return anthropic, req, httpx2
+
+
+def test_H4_adapter_timeout_uses_full_remaining_budget_and_is_not_retried():
+    """Regression (UI 2026-11-22: 1 step llm.route ~61.8s → LIMIT_REACHED agent_time): adapter từng chia 60s thành
+    3 lần thử × 20s, SDK gửi lại sau mỗi timeout. Nay: một lần thử nhận toàn bộ thời gian còn lại, timeout không retry."""
+    from agent.ports import LLMUnavailableError
+    anthropic, req, _ = _http_errors()
+    llm, client = _llm_with([anthropic.APITimeoutError(request=req)])
+    with pytest.raises(LLMUnavailableError) as e:
+        llm.route(_ctx(), timeout_s=60.0)
+    assert len(client.messages.calls) == 1 and llm.sleeps == []
+    [opt] = client.options
+    assert opt['max_retries'] == 0 and 59.0 < opt['timeout'] <= 60.0       # không còn 60/3 = 20s
+    assert 'APITimeoutError' in str(e.value) and '1 lần thử' in str(e.value)
+
+
+def test_H4_adapter_retries_fast_transient_errors_within_budget():
+    from agent.routing import RouterDecision
+    anthropic, req, httpx2 = _http_errors()
+    rate = anthropic.RateLimitError('429', response=httpx2.Response(429, request=req), body=None)
+    conn = anthropic.APIConnectionError(request=req)
+    llm, client = _llm_with([rate, conn, _Resp(D('ANSWER_READ_ONLY', 'x', answer_text='ok'))])
+    call = llm.route(_ctx(), timeout_s=60.0)
+    assert isinstance(call.value, RouterDecision) and len(client.messages.calls) == 3
+    assert llm.sleeps == [0.5, 1.0] and all(o['max_retries'] == 0 for o in client.options)
+    assert client.options[1]['timeout'] <= client.options[0]['timeout']      # luôn là phần CÒN LẠI của cùng hạn chót
+
+
+def test_H4_adapter_stops_retrying_on_auth_error_retry_cap_or_deadline():
+    from agent.ports import LLMUnavailableError
+    anthropic, req, httpx2 = _http_errors()
+    auth = anthropic.AuthenticationError('401', response=httpx2.Response(401, request=req), body=None)
+    llm, client = _llm_with([auth])
+    with pytest.raises(LLMUnavailableError, match='AuthenticationError'):
+        llm.route(_ctx(), timeout_s=60.0)
+    assert len(client.messages.calls) == 1                                    # lỗi không tạm thời: không gửi lại
+
+    overloaded = lambda: anthropic.InternalServerError('529', response=httpx2.Response(529, request=req), body=None)  # noqa: E731
+    llm, client = _llm_with([overloaded(), overloaded(), overloaded(), overloaded()])
+    with pytest.raises(LLMUnavailableError, match='3 lần thử'):
+        llm.route(_ctx(), timeout_s=60.0)
+    assert len(client.messages.calls) == 3                                    # 1 + max_retries(2)
+
+    llm, client = _llm_with([overloaded(), overloaded()])
+    with pytest.raises(LLMUnavailableError, match='1 lần thử'):
+        llm.route(_ctx(), timeout_s=0.3)                                      # backoff 0.5s không kịp hạn → dừng
+    assert len(client.messages.calls) == 1 and llm.sleeps == []
+
+    llm, client = _llm_with([])
+    with pytest.raises(LLMUnavailableError, match='hết thời gian'):
+        llm.route(_ctx(), timeout_s=0.0)
+    assert client.messages.calls == []
 
 
 def test_H4_adapter_reports_actual_model_for_mismatch_check(monkeypatch):

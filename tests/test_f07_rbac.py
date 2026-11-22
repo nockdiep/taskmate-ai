@@ -160,6 +160,9 @@ def test_permission_snapshot_allowed_and_usable_in_approval():
     snap = build_permission_snapshot(a, M, OWNER_CTX, NOW, requester_member_id='m-ha')
     assert snap.allowed and snap.required_approval_role == O and snap.policy_version == POLICY_VERSION
     assert snap.actor_id == OWNER_CTX.actor_id and snap.plane_role == 'admin' and 'approve:owner' in snap.permissions
+    # actor_id (tài khoản TaskMate) ≠ Plane member ID → snapshot mang Plane member ID cho F08 kiểm tra membership
+    assert OWNER_CTX.actor_id != OWNER_CTX.plane_member_id
+    assert f'plane_member:{OWNER_CTX.plane_member_id}' in snap.permissions
     Approval(approval_id='apr-1', review_request_id='rr-1', submission_id='sub-1', action_id=a.action_id,
              project_id=a.project_id, operation=a.operation, actor_id=OWNER_CTX.actor_id, decision='APPROVE',
              revision=a.revision, reviewed_payload_hash=a.payload_hash, decided_at=NOW, permission_snapshot=snap)
@@ -167,4 +170,4 @@ def test_permission_snapshot_allowed_and_usable_in_approval():
 
 def test_permission_snapshot_denied_for_guest():
     snap = build_permission_snapshot(create(), M, GUEST, NOW, requester_member_id='m-guest')
-    assert not snap.allowed and snap.permissions == ['project:read'] and snap.plane_role == 'guest'
+    assert not snap.allowed and snap.permissions == ['project:read', 'plane_member:m-guest'] and snap.plane_role == 'guest'

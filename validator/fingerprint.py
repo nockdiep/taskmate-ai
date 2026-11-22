@@ -18,7 +18,13 @@ from shared.models import WorkItemSummary
 
 def compute_work_item_fingerprint(item: WorkItemSummary) -> str:
     """SHA-256(JCS) trạng thái nghiệp vụ của work item (mọi trường DTO trừ provenance; id list đã sắp xếp)."""
-    doc = item.model_dump(mode='json', exclude={'provenance'})
+    # D19 covers Plane business state only. Integration identity fields must
+    # not silently change the F07/F08 fingerprint contract.
+    doc = item.model_dump(mode='json', include={
+        'work_item_id', 'project_id', 'title', 'description', 'assignee_ids',
+        'state_id', 'cycle_id', 'label_ids', 'priority', 'due_date',
+        'created_at', 'updated_at',
+    })
     doc['assignee_ids'] = sorted(doc.get('assignee_ids') or [])
     doc['label_ids'] = sorted(doc.get('label_ids') or [])
     return sha256_hex(canonical_json(doc))

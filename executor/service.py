@@ -155,7 +155,11 @@ def compute_work_item_fingerprint(item: WorkItemSummary) -> str:
 
     Gồm updated_at: mọi thay đổi trên Plane (kể cả trường payload không đụng tới) đều làm fingerprint đổi.
     F07 PHẢI tính before_state_fingerprint bằng CÙNG hàm (hoặc truyền `fingerprint_fn` tương ứng vào F08)."""
-    doc = item.model_dump(mode='json', exclude={'provenance', 'external_source', 'external_id'})
+    doc = item.model_dump(mode='json', include={
+        'work_item_id', 'project_id', 'title', 'description', 'assignee_ids',
+        'state_id', 'cycle_id', 'label_ids', 'priority', 'due_date',
+        'created_at', 'updated_at',
+    })
     doc['assignee_ids'] = sorted(doc.get('assignee_ids') or [])
     doc['label_ids'] = sorted(doc.get('label_ids') or [])
     return sha256_hex(canonical_json(doc))
@@ -238,6 +242,16 @@ def _read_blocked(what: str, result: ToolResult[Any]) -> GuardResult:
     return GuardResult('BLOCKED', (err,))
 
 
+def approver_plane_member_id(approval: Approval) -> str | None:
+    """Plane member ID của người duyệt. Approval.actor_id là ID tài khoản TaskMate (server session); F06 ghi Plane
+    member ID vào permission_snapshot.permissions dạng 'plane_member:<id>' (snapshot thuộc approval trusted đã lưu).
+    Không có → dùng actor_id (tương thích approval có actor_id == member_id). Mơ hồ (≥2 giá trị) → None (fail-closed)."""
+    ids = {p.split(':', 1)[1] for p in approval.permission_snapshot.permissions if p.startswith('plane_member:')}
+    if not ids:
+        return approval.actor_id
+    return ids.pop() if len(ids) == 1 and '' not in ids else None
+
+
 def check_pre_write(action: ProposedAction, approval: Approval, reader: PlaneReadAdapter, *,
                     timeout_s: float = DEFAULT_READ_TIMEOUT_S,
                     fingerprint_fn: FingerprintFn = compute_work_item_fingerprint,
@@ -272,7 +286,7 @@ def check_pre_write(action: ProposedAction, approval: Approval, reader: PlaneRea
         if res.status != 'SUCCESS' or res.data is None or not res.data.complete:
             return _read_blocked('membership', res)
         members = {m.member_id: m for m in res.data.items}
-        actor = members.get(approval.actor_id)
+        actor = members.get(approver_plane_member_id(approval))
         if actor is None or actor.status != 'active':
             return GuardResult('INVALIDATED', (_rule_error(
                 PolicyRuleId.ROLE_001, 'người duyệt không còn là member active của project'),), observed)

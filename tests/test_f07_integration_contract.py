@@ -254,24 +254,68 @@ def _load_executor():
     return svc, wa, st
 
 
-@pytest.mark.parametrize('mode', ['success', 'partial', 'unknown', 'read-back'])
-def test_real_executor_after_revalidate(flow, tmp_path, mode):  # pragma: no cover - chạy khi F08 merge
-    svc, wa, st = _load_executor()
+def _executor_snapshot(wa, plane_members):
+    """Plane mock cho F08 với project MiniShop; member Plane là Plane member ID (≠ ID tài khoản TaskMate)."""
+    snap = wa.load_fixture()
+    snap['projects'].append({'id': P, 'name': 'Mini Shop', 'identifier': 'MINI'})
+    snap['states'][P] = {'results': [{'id': 's-todo', 'group': 'backlog'}]}
+    snap['cycles'][P] = {'results': [{'id': 'c-s12'}]}
+    snap['project_issues'][P] = {'total_count': 0, 'count': 0, 'results': []}
+    template = dict(snap['workspace_members'][0])
+    for mid, role, slug in plane_members:
+        snap['workspace_members'].append({**template, 'id': mid, 'display_name': mid, 'email': f'{mid}@example.com',
+                                          'role': role, 'role_slug': slug})
+    snap['project_members'][P] = [mid for mid, _, _ in plane_members]
+    return snap
+
+
+def _run_real_executor(svc, wa, st, flow, tmp_path, mode, plane_members):
     review, actions, store = flow
     _, [apr], _, actions = decide(review, actions, store, OWNER_CTX, (actions['act-new'], 'APPROVE'))
     action = actions['act-new']
+    assert apr.actor_id == OWNER_CTX.actor_id != OWNER_CTX.plane_member_id   # tài khoản ≠ Plane member
     try:
-        adapter = wa.MockPlaneWriteAdapter(mode=mode)
+        adapter = wa.MockPlaneWriteAdapter(mode=mode, snapshot=_executor_snapshot(wa, plane_members),
+                                           clock=lambda: LATER)
     except TypeError as e:
         pytest.skip(f'MockPlaneWriteAdapter không nhận mode={mode!r}: {e}')
-    outcome = svc.execute_approved_action(
-        action, apr, store=st.ExecutorStore(tmp_path / 'f08.sqlite3'), write_adapter=adapter,
-        read_adapter=adapter.read_adapter,
-        revalidate_fn=lambda a, p: revalidate_approved_action(
-            a, p, OWNER_CTX, plane(), now=LATER, required_role=review.required_roles_by_action[a.action_id],
-            review_expires_at=review.expires_at, requester_member_id=REQUESTERS[a.action_id],
-            review_request_id=review.review_request_id, current_review=review),
-        fingerprint_fn=compute_work_item_fingerprint)
+    db = tmp_path / 'f08.sqlite3'
+    with st.ExecutorStore(db, clock=lambda: LATER) as executor_store:
+        # F06 owns trusted durable state; F08 only consumes persisted records.
+        executor_store.save_action(action)
+        executor_store.save_approval(apr)
+        outcome = svc.execute_approved_action(
+            action, apr, store=executor_store, write_adapter=adapter,
+            read_adapter=adapter.read_adapter,
+            revalidate_fn=lambda a, p: revalidate_approved_action(
+                a, p, OWNER_CTX, plane(), now=LATER, required_role=review.required_roles_by_action[a.action_id],
+                review_expires_at=review.expires_at, requester_member_id=REQUESTERS[a.action_id],
+                review_request_id=review.review_request_id, current_review=review),
+            # verify_membership để mặc định (True) như production: F08 tự đọc membership Plane trước WRITE.
+            fingerprint_fn=compute_work_item_fingerprint, clock=lambda: LATER)
+    return action, apr, adapter, db, outcome
+
+
+@pytest.mark.parametrize('mode', ['success', 'partial', 'unknown', 'read-back'])
+def test_real_executor_after_revalidate(flow, tmp_path, mode):  # pragma: no cover - chạy khi F08 merge
+    svc, wa, st = _load_executor()
+    action, apr, _, db, outcome = _run_real_executor(svc, wa, st, flow, tmp_path, mode,
+                                                     [(OWNER_CTX.plane_member_id, 20, 'admin')])
     assert outcome.action_id == action.action_id and outcome.revision == action.revision
+    assert outcome.kind == 'EXECUTED', outcome.errors
     if mode == 'success':
-        assert 'SUCCESS' in str(outcome.kind)
+        assert outcome.execution is not None and outcome.execution.status.value == 'SUCCESS'
+        with st.ExecutorStore(db) as reopened:                               # durable, không chỉ trong outcome
+            assert reopened.get_action(action.action_id, action.revision).status == ActionStatus.SUCCESS
+            assert reopened.get_approval(apr.approval_id).consumed_at is not None
+            assert [e.status.value for e in reopened.list_executions(action.action_id)] == ['SUCCESS']
+
+
+def test_real_executor_blocks_write_when_approver_left_plane(flow, tmp_path):  # pragma: no cover
+    svc, wa, st = _load_executor()
+    action, apr, adapter, db, outcome = _run_real_executor(svc, wa, st, flow, tmp_path, 'success',
+                                                           [('m-khoa', 15, 'member')])
+    assert outcome.kind == 'INVALIDATED' and PolicyRuleId.ROLE_001.value in [e.policy_rule_id for e in outcome.errors]
+    with st.ExecutorStore(db) as reopened:
+        assert reopened.list_executions(action.action_id) == []                # không claim, không WRITE
+        assert reopened.get_approval(apr.approval_id).consumed_at is None

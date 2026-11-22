@@ -135,7 +135,9 @@ def check_approver(action: ProposedAction, required: ApproverRole, actor_ctx: Au
 
 
 def _permissions(actor_ctx: AuthenticatedActorContext) -> list[str]:
-    perms = ['project:read']
+    # plane_member:<id> — Approval.actor_id là ID tài khoản TaskMate; F08 cần Plane member ID của người duyệt để
+    # kiểm tra membership trước WRITE (cùng quy ước agent/hitl.py; không đổi schema PermissionSnapshot).
+    perms = ['project:read', f'plane_member:{actor_ctx.plane_member_id}']
     if actor_ctx.plane_can_write:
         perms.append('plane:write')
         perms.append('approve:member_self')

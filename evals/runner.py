@@ -214,10 +214,8 @@ def _resolve_adapter(suite: str) -> SuiteAdapter:
         "f02": (("agent", ("evaluate_f02_offline", "evaluate_offline")),),
         "f03": (("f03", ("recommend_assignees_offline", "evaluate_offline")),),
         "f05": (("agent", ("evaluate_f05_offline", "evaluate_offline")),),
-        "agent_policy": (
-            ("agent", ("evaluate_policy_offline", "evaluate_offline")),
-            ("executor", ("evaluate_offline",)),
-        ),
+        # G07: evals must never import executor/ (F08 owns the WRITE path).
+        "agent_policy": (("agent", ("evaluate_policy_offline", "evaluate_offline")),),
     }
     for module_name, names in real_targets[suite]:
         module = _optional_module(module_name)

@@ -88,9 +88,10 @@ def make_action(payload, *, revision: int = 1, fp: str | None = None, action_id:
 def approve(action: ProposedAction, *, decision: ReviewDecision = ReviewDecision.APPROVE, actor: str = ACTOR,
             allowed: bool = True, plane_role: str | None = None, decided_at: datetime | None = None,
             expires_at: datetime | None = None, reviewed_hash: str | None = None,
-            approval_id: str | None = None) -> Approval:
+            approval_id: str | None = None, permissions: list[str] | None = None) -> Approval:
     decided_at = decided_at or NOW - timedelta(minutes=1)
-    snap = PermissionSnapshot(actor_id=actor, project_id=P, required_approval_role='MEMBER', permissions=['write'],
+    snap = PermissionSnapshot(actor_id=actor, project_id=P, required_approval_role='MEMBER',
+                              permissions=permissions if permissions is not None else ['write'],
                               allowed=allowed, checked_at=decided_at, policy_version='v1', plane_role=plane_role)
     return Approval(approval_id=approval_id or f'apv-{action.action_id}-r{action.revision}', review_request_id='rr-1',
                     submission_id='sub-1', action_id=action.action_id, project_id=P, operation=action.operation,
@@ -545,19 +546,88 @@ def _non_executor_sources():
         yield rel, py
 
 
+_EXECUTOR_MODULE = re.compile(r'^executor(\.|$)')
+_EXECUTOR_SOURCE_IMPORT = re.compile(r'\b(import|from)\s+executor\b')
+_DYNAMIC_IMPORT_NAMES = {'importlib', '__import__', 'import_module', 'find_spec', 'spec_from_file_location',
+                         'runpy', 'run_module', 'run_path', 'pkgutil', 'exec', 'eval', 'compile'}
+_DYNAMIC_IMPORT_MODULES = {'importlib', 'runpy', 'pkgutil', 'builtins'}
+
+
+def _uses_dynamic_import(tree: ast.AST) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in _DYNAMIC_IMPORT_NAMES:
+            return True
+        if isinstance(node, ast.Attribute) and (
+                node.attr in _DYNAMIC_IMPORT_NAMES
+                or node.attr == 'modules' and isinstance(node.value, ast.Name) and node.value.id == 'sys'):
+            return True
+        if isinstance(node, ast.Import) and any(a.name.split('.')[0] in _DYNAMIC_IMPORT_MODULES for a in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and (node.module or '').split('.')[0] in _DYNAMIC_IMPORT_MODULES:
+            return True
+    return False
+
+
+def _g07_offenders(tree: ast.AST, rel: str) -> list[str]:
+    """Import tĩnh executor/ luôn bị cấm. Chuỗi 'executor…' chỉ được phép làm nhãn domain (vd channel='executor')
+    trong module KHÔNG dùng cơ chế import động; nếu module có importlib/__import__/runpy/sys.modules/exec…,
+    mọi chuỗi như vậy bị coi là import động tiềm năng (kể cả truyền gián tiếp qua biến/tuple)."""
+    offenders = []
+    dynamic = _uses_dynamic_import(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            offenders += [f'{rel}: import {a.name}' for a in node.names if _EXECUTOR_MODULE.match(a.name)]
+        elif isinstance(node, ast.ImportFrom) and node.module and _EXECUTOR_MODULE.match(node.module):
+            offenders.append(f'{rel}: from {node.module} import ...')
+        elif (dynamic and isinstance(node, ast.Constant) and isinstance(node.value, str)
+              and (_EXECUTOR_MODULE.match(node.value) or _EXECUTOR_SOURCE_IMPORT.search(node.value))):
+            offenders.append(f'{rel}: dynamic import string {node.value!r}')
+    return offenders
+
+
 def test_g07_static_no_module_outside_executor_imports_executor():
-    dynamic = re.compile(r'^executor(\.|$)')
     offenders = []
     for rel, py in _non_executor_sources():
-        tree = ast.parse(py.read_text(encoding='utf-8'))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                offenders += [f'{rel}: import {a.name}' for a in node.names if dynamic.match(a.name)]
-            elif isinstance(node, ast.ImportFrom) and node.module and dynamic.match(node.module):
-                offenders.append(f'{rel}: from {node.module} import ...')
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and dynamic.match(node.value):
-                offenders.append(f'{rel}: dynamic import string {node.value!r}')
+        offenders += _g07_offenders(ast.parse(py.read_text(encoding='utf-8')), str(rel))
     assert offenders == []
+
+
+@pytest.mark.parametrize('src', [
+    'import executor',
+    'import executor.service as s',
+    'from executor import execute_approved_action',
+    'from executor.write_adapter import X',
+    'import importlib\nimportlib.import_module("executor.service")',
+    'import importlib\nimportlib.import_module(name="executor")',
+    '__import__("executor")',
+    'import builtins\nbuiltins.__import__("executor.store")',
+    'import importlib\nfor m, n in (("agent", ()), ("executor", ())): importlib.import_module(m)',
+    'from importlib import import_module as im\nim("executor")',
+    'import importlib.util\nimportlib.util.find_spec("executor.service")',
+    'import runpy\nrunpy.run_module("executor.service")',
+    'import sys\nsys.modules.get("executor.write_adapter")',
+    'exec("import executor")',
+], ids=lambda s: s.splitlines()[-1][:48])
+def test_g07_scanner_flags_executor_imports(src):
+    assert _g07_offenders(ast.parse(src), 'x.py')
+
+
+@pytest.mark.parametrize('src', [
+    "from typing import Literal\nChannel = Literal['chat', 'executor']",
+    "def f(c):\n    return c == 'executor'",
+    "_input('executor', 'MEM-01')",
+], ids=['literal', 'compare', 'call-label'])
+def test_g07_scanner_allows_domain_labels_without_dynamic_import(src):
+    assert _g07_offenders(ast.parse(src), 'x.py') == []
+
+
+def test_g07_eval_runner_agent_policy_adapter_never_loads_executor():
+    """Hồi quy: runner từng import_module('executor') khi resolve adapter agent_policy."""
+    code = ('import sys\nfrom evals import runner\nrunner._resolve_adapter("agent_policy")\n'
+            "print(sorted(m for m in sys.modules if m == 'executor' or m.startswith('executor.')))\n")
+    proc = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == '[]'
 
 
 def test_g07_runtime_importing_every_non_executor_module_never_loads_executor():
@@ -743,6 +813,29 @@ def test_a13_permission_or_membership_changed_invalidates(store, build):
     w = MockPlaneWriteAdapter('success')
     action, kw = build()
     approval = approve(action, **kw)
+    out = run(store, w, action, approval)
+    assert out.kind == 'INVALIDATED' and out.action_status == ActionStatus.INVALIDATED
+    assert_nothing_written(store, w, action, approval)
+
+
+def test_membership_uses_plane_member_id_from_trusted_snapshot(store):
+    """Approval.actor_id là ID tài khoản TaskMate; F08 tra membership bằng 'plane_member:<id>' do F06 ghi."""
+    w = MockPlaneWriteAdapter('success')
+    action = make_action(CreateWorkItemPayload(title='account id differs'))
+    approval = approve(action, actor='u-taskmate-account', permissions=['write', f'plane_member:{ACTOR}'])
+    assert run(store, w, action, approval).kind == 'EXECUTED'
+
+
+@pytest.mark.parametrize('actor,permissions', [
+    (ACTOR, ['write', f'plane_member:{NON_MEMBER}']),                       # actor_id hợp lệ không vượt snapshot
+    (ACTOR, ['write', f'plane_member:{ACTOR}', f'plane_member:{NON_MEMBER}']),  # mơ hồ → fail-closed
+    (ACTOR, ['write', 'plane_member:']),                                     # rỗng → fail-closed
+    ('u-taskmate-account', ['write']),                                       # không có mapping → không phải member
+], ids=['snapshot-member-not-in-plane', 'ambiguous', 'empty', 'no-mapping'])
+def test_membership_identity_mismatch_invalidates(store, actor, permissions):
+    w = MockPlaneWriteAdapter('success')
+    action = make_action(CreateWorkItemPayload(title='identity'))
+    approval = approve(action, actor=actor, permissions=permissions)
     out = run(store, w, action, approval)
     assert out.kind == 'INVALIDATED' and out.action_status == ActionStatus.INVALIDATED
     assert_nothing_written(store, w, action, approval)

@@ -989,9 +989,13 @@ class _Nodes:
         actor = ReviewerContext(session_user_id=approval.actor_id, plane_member_id=member,
                                 project_id=approval.project_id,
                                 taskmate_role=ApproverRole(approval.permission_snapshot.taskmate_role),
-                                plane_can_write=approval.permission_snapshot.allowed)
+                                plane_can_write=approval.permission_snapshot.allowed,
+                                plane_role=approval.permission_snapshot.plane_role)
         try:
-            validation = self.d.approval_validator.revalidate_approved_action(a, approval, actor=actor, now=now)
+            # Approval durable đã được xác minh khớp action/revision ở trên → F07 kiểm lại action ĐÃ DUYỆT (cùng
+            # trạng thái truyền cho F08 bên dưới; F07 revalidate từ chối action không ở APPROVED).
+            validation = self.d.approval_validator.revalidate_approved_action(
+                _with_status(a, ActionStatus.APPROVED), approval, actor=actor, now=now)
         except Exception as exc:  # noqa: BLE001
             err(ErrorCode.UPSTREAM_ERROR, f'F07 revalidate lỗi ({type(exc).__name__}); không gọi F08')
             return ActionStatus.INVALIDATED

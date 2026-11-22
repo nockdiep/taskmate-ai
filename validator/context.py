@@ -35,11 +35,21 @@ _PLANE_ROLE_ALIASES: dict[str, PlaneRole] = {
 }
 
 
+_PLANE_ROLE_PREFIXES = ('workspace:', 'project:')
+
+
 def normalize_plane_role(value: object) -> PlaneRole:
-    """Chuẩn hóa vai trò Plane; giá trị lạ/thiếu → 'unknown' (fail-closed: không được ghi)."""
+    """Chuẩn hóa vai trò Plane; giá trị lạ/thiếu → 'unknown' (fail-closed: không được ghi).
+
+    Plane READ adapter trả `MemberSummary.role = "workspace:<role>"` (plane/mcp_read_adapter.py; F08 `_norm_role`
+    cũng bỏ tiền tố này) → bỏ tiền tố `workspace:` / `project:` rồi mới tra bảng alias."""
     if isinstance(value, bool) or value is None:
         return 'unknown'
     key = str(value).strip().lower()
+    for prefix in _PLANE_ROLE_PREFIXES:
+        if key.startswith(prefix):
+            key = key[len(prefix):].strip()
+            break
     return _PLANE_ROLE_ALIASES.get(key, 'unknown')
 
 

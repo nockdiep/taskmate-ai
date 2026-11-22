@@ -65,12 +65,15 @@ class ReviewerContext:
 
     session_user_id: ID tài khoản TaskMate; plane_member_id: Plane member ID mà server ánh xạ (F07/Plane dùng không
     gian ID này); project_id: project của phiên; taskmate_role: vai trò TaskMate; plane_can_write: quyền ghi thực tế trên
-    Plane theo dữ liệu server đã đọc (§6.2: TaskMate ∩ Plane)."""
+    Plane theo dữ liệu server đã đọc (§6.2: TaskMate ∩ Plane); plane_role: vai trò Plane thật server vừa đọc (vd.
+    "workspace:member"), ghi vào PermissionSnapshot.plane_role để F08 so với vai trò hiện tại trước WRITE.
+    None = server không có giá trị (PermissionSnapshot.plane_role=null, F08 bỏ qua so sánh này)."""
     session_user_id: str
     plane_member_id: str
     project_id: str
     taskmate_role: ApproverRole
     plane_can_write: bool
+    plane_role: str | None = None
 
     def __post_init__(self) -> None:
         if not (self.session_user_id and self.plane_member_id and self.project_id):
@@ -428,7 +431,9 @@ class InMemoryReviewService:
             approval_id = new_id()
             snap = PermissionSnapshot(actor_id=reviewer.session_user_id, project_id=r.project_id,
                                       taskmate_role=reviewer.taskmate_role.value,
-                                      plane_role='WRITE' if reviewer.plane_can_write else 'READ',
+                                      # Schema 4.5: vai trò Plane tại thời điểm duyệt (không phải cờ WRITE/READ);
+                                      # F08 so giá trị này với vai trò hiện tại trước khi ghi.
+                                      plane_role=reviewer.plane_role,
                                       required_approval_role=r.request.required_roles_by_action[item.action_id],
                                       permissions=['review:decide', f'plane_member:{reviewer.plane_member_id}'],
                                       allowed=True, checked_at=now,

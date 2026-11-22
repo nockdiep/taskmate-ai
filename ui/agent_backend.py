@@ -42,6 +42,7 @@ from shared.models import (
     ActionStatus,
     ApproverRole,
     ErrorCode,
+    StopReason,
     EventEnvelope,
     ProjectSummary,
     ReviewDecisionInput,
@@ -111,6 +112,7 @@ class _Thread:
 class _Session:
     chat: list[dict] = field(default_factory=list)
     current_thread: str | None = None
+    processing_chat: bool = False
 
 
 class AgentBackend:
@@ -254,9 +256,17 @@ class AgentBackend:
         text = (text or '').strip()[:MAX_CHAT_CHARS]
         if not text:
             raise BackendError(ErrorCode.VALIDATION_FAILED, 'Tin nhắn trống.')
-        ui.chat.append({'role': 'USER', 'content': text})
-        current = self._state(ui.current_thread) if ui.current_thread else None
+        # Streamlit may queue another rerun while the previous request is waiting
+        # for the LLM. AgentRunner only serializes one thread, while a new chat
+        # creates a new thread, so enforce the boundary at the UI session too.
+        with self._lock:
+            if ui.processing_chat:
+                raise BackendError(ErrorCode.VALIDATION_FAILED,
+                                   'Agent đang xử lý tin nhắn trước. Vui lòng chờ kết quả.')
+            ui.processing_chat = True
+            ui.chat.append({'role': 'USER', 'content': text})
         try:
+            current = self._state(ui.current_thread) if ui.current_thread else None
             if current is not None and current.wait_state == WaitState.WAIT_USER and current.pending_clarification_id:
                 res = self.runtime.runner.resume_user_reply(
                     thread_id=current.thread_id, session_user_id=actor.actor_id,
@@ -274,11 +284,15 @@ class AgentBackend:
                 state = self.runtime.runner.start_turn(
                     thread_id=thread_id, session_user_id=actor.actor_id, user_request=text,
                     project_id=actor.project_id, session_member_id=actor.plane_member_id)
+            reply = describe_state(state)
+            with self._lock:
+                ui.chat.append({'role': 'ASSISTANT', 'content': reply})
+            return reply
         except ThreadBusyError as exc:
             raise BackendError(ErrorCode.VALIDATION_FAILED, 'Hội thoại đang chờ xử lý, thử lại sau.') from exc
-        reply = describe_state(state)
-        ui.chat.append({'role': 'ASSISTANT', 'content': reply})
-        return reply
+        finally:
+            with self._lock:
+                ui.processing_chat = False
 
     def answer_clarification(self, token: str | None, value: str) -> str:
         if value == 'cancel':
@@ -481,6 +495,17 @@ def _status_note(status: ActionStatus) -> str | None:
     return _NOTES.get(status)
 
 
+# limit_kind do graph ghi (agent/graph.py _stop); chỉ diễn đạt lại, không suy đoán nguyên nhân sâu hơn.
+_LIMIT_NOTES = {
+    'agent_time': 'hết ngân sách thời gian của Agent (60s/run, §3.2) — xem trace agent.step để biết bước nào chậm',
+    'tool_calls': 'hết ngân sách lời gọi tool READ của run',
+    'reasoning_steps': 'hết số bước reasoning cho phép của run',
+    'non_progress': 'Agent nhiều lần liên tiếp không tiến triển (quyết định bị guard từ chối)',
+    'clarification_rounds': 'đã hỏi lại quá số vòng cho phép của hội thoại',
+    'recursion_limit': 'chạm giới hạn an toàn của graph',
+}
+
+
 def describe_state(st: AgentGraphState) -> str:
     """Câu trả lời hiển thị dựng từ trạng thái THẬT của graph (không suy diễn thêm)."""
     if st.wait_state == WaitState.WAIT_USER and st.clarification is not None:
@@ -493,8 +518,12 @@ def describe_state(st: AgentGraphState) -> str:
     if st.answer_text:
         return f'[Agent] {st.answer_text}'
     reason = st.stop_reason.value if st.stop_reason else 'NONE'
+    if st.stop_reason == StopReason.LIMIT_REACHED and st.limit_kind:
+        reason += f' · {st.limit_kind}'
     errs = '; '.join(e.safe_message for e in st.errors[-3:])
-    return f'[Agent] Dừng ({reason})' + (f': {errs}' if errs else '.')
+    limit = _LIMIT_NOTES.get(st.limit_kind) if st.stop_reason == StopReason.LIMIT_REACHED else None
+    detail = '; '.join(x for x in (limit, errs) if x)
+    return f'[Agent] Dừng ({reason})' + (f': {detail}' if detail else '.')
 
 
 def _dedupe(events: list[EventEnvelope]) -> list[EventEnvelope]:

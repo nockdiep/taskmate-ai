@@ -165,8 +165,13 @@ def _chat_panel(backend, mode: str, actor) -> None:
         prompt = st.chat_input('Nhập yêu cầu (ví dụ: "Tạo task …, giao cho …, ưu tiên …, hạn dd/mm")',
                                disabled=(mode != 'F05'))
     if prompt:
+        # The transcript was read at the start of this Streamlit run. Show the
+        # accepted prompt before the synchronous Agent/LLM call; the following
+        # rerun replaces it with the persisted transcript rather than duplicating it.
+        _render_message({'role': 'USER', 'content': prompt})
         try:
-            backend.send_chat(common.token(), prompt)
+            with st.spinner('Agent đang xử lý…'):
+                backend.send_chat(common.token(), prompt)
         except BackendError as e:
             common.handle_error(e)
             return

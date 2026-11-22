@@ -6,6 +6,7 @@ NOT WIRED trong process UI: F08 (G07) → approval dừng ở APPROVED, không g
 """
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import pytest
@@ -139,6 +140,71 @@ def test_llm_unavailable_is_reported_not_faked(backend):
     assert 'NOT CONFIGURED' in b.wiring_info()['llm']
 
 
+def test_slow_llm_error_past_budget_reports_limit_kind_not_bare_limit_reached(tmp_path):
+    """Regression trace UI 2026-11-22: 1 lời gọi llm.route ~61.8s rồi LLMUnavailableError → graph dừng
+    LIMIT_REACHED/agent_time (§3.2 ưu tiên hạn 60s), errors rỗng → UI từng chỉ hiện "Dừng (LIMIT_REACHED)."."""
+    from agent.ports import LLMUnavailableError
+    from tests.agent_doubles import FakeClock
+
+    clock = FakeClock()
+
+    class SlowFailingLLM(ScriptedLLM):
+        def route(self, context, *, timeout_s=None):
+            self.contexts.append(context)
+            clock.advance(61.8)
+            raise LLMUnavailableError('Claude API lỗi: APITimeoutError (1 lần thử, 61.8s)')
+
+    llm = SlowFailingLLM([])
+    sessions = StaticSessionDirectory({(a.actor_id, a.project_id): a.taskmate_role for a in ACTORS})
+    b = AgentBackend(build_runtime(data_dir=tmp_path / 'rt', llm=llm, sessions=sessions, clock=clock), ACTORS,
+                     project_names={P: 'Sandbox (Plane MOCK)'}, llm_configured=True)
+    try:
+        tok = b.login_sandbox(OWNER, P)
+        reply = b.send_chat(tok, 'Kiểm tra công việc hiện tại của tôi')
+        assert reply.startswith('[Agent] Dừng (LIMIT_REACHED · agent_time): hết ngân sách thời gian')
+        assert len(llm.contexts) == 1                                        # một lời gọi LLM, không vòng lặp
+        [summary] = b.list_traces(tok)
+        events = b.runtime.trace_store.events_by_trace(summary.trace_id)
+        steps = [e.payload for e in events if e.event_type.value == 'agent.step']
+        assert [(s['selected_tool'], s['error']) for s in steps] == [('llm.route', 'LLM_UNAVAILABLE')]
+        assert not any(e.event_type.value == 'agent.tool.called' for e in events)
+        [fin] = [e.payload for e in events if e.event_type.value == 'agent.run.finished']
+        assert (fin['stop_reason'], fin['limit_kind'], fin['tool_calls']) == ('LIMIT_REACHED', 'agent_time', 0)
+        assert [m['role'] for m in b.get_chat(tok)] == ['USER', 'ASSISTANT']   # một lượt, không nhân đôi
+    finally:
+        b.close()
+
+
+def test_same_ui_session_cannot_start_overlapping_agent_turns(backend):
+    """A queued/double Streamlit submit must not create a second thread or LLM call."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingLLM(ScriptedLLM):
+        def route(self, context, *, timeout_s=None):
+            entered.set()
+            assert release.wait(5), 'test did not release the blocked LLM'
+            return super().route(context, timeout_s=timeout_s)
+
+    llm = BlockingLLM([D('ANSWER_READ_ONLY', 'done', intent=Intent.READ_ONLY, answer_text='Done')])
+    b = backend(llm)
+    tok = b.login_sandbox(OWNER, P)
+    result: list[str] = []
+    first = threading.Thread(target=lambda: result.append(b.send_chat(tok, 'Tình hình?')))
+    first.start()
+    assert entered.wait(5), 'first turn did not reach the LLM'
+
+    with pytest.raises(BackendError) as exc:
+        b.send_chat(tok, 'Tình hình?')
+    assert exc.value.error.code == ErrorCode.VALIDATION_FAILED
+
+    release.set()
+    first.join(5)
+    assert not first.is_alive() and result == ['[Agent] Done']
+    assert len(llm.contexts) == 1
+    assert [m['role'] for m in b.get_chat(tok)] == ['USER', 'ASSISTANT']
+
+
 def test_clarification_question_is_answered_through_chat(backend):
     route = [D('RUN_F05_EXTRACTION', 'trích'),
              D('ASK_CLARIFY', 'hỏi', clarification_question='Có deadline không?', missing_fields=['due_date']),
@@ -250,6 +316,9 @@ def test_streamlit_pages_render_against_agent_backend(agent_ui):
     chat.chat_input[0].set_value(f'Tạo task "{TITLE}"').run()
     assert not chat.exception
     assert any('chờ phê duyệt' in m.value for m in chat.markdown)
+    # Prompt hiển thị tạm trước lời gọi Agent được rerun thay bằng transcript — không nhân đôi.
+    assert sum(TITLE in m.value for msg in chat.chat_message if msg.name == 'user' for m in msg.markdown) == 1
+    assert [m['role'] for m in b.get_chat(tok)] == ['USER', 'ASSISTANT']
     aid = b.session_proposal_ids(tok)[0]
     chat = _view('chat', tok)
     assert any('tm-sum__title' in m.value for m in chat.markdown)                   # thẻ đề xuất từ dữ liệu thật
@@ -265,3 +334,23 @@ def test_streamlit_pages_render_against_agent_backend(agent_ui):
     next(btn for btn in review.button if btn.label == 'Gửi quyết định').click().run()
     assert not review.exception
     assert b.get_result_view(tok).find(aid).action.status == ActionStatus.APPROVED
+
+
+def test_chat_view_shows_prompt_immediately_and_rejects_overlapping_submit(agent_ui):
+    """Lượt gửi chồng (fastReruns khi lượt trước còn chờ LLM): prompt vẫn hiện ngay cho người dùng, backend từ chối,
+    không gọi Agent, không ghi transcript."""
+    from ui.views import common
+    at = st_testing.AppTest.from_file(APP, default_timeout=30).run()
+    next(btn for btn in at.button if btn.label == 'Vào sandbox').click()
+    at.run()
+    b = agent_ui['b']
+    tok = at.session_state[common.TOKEN_KEY]
+    b._ctx(tok)[2].processing_chat = True                     # lượt trước của CÙNG phiên đang xử lý
+    chat = _view('chat', tok)
+    chat.chat_input[0].set_value('Kiểm tra công việc hiện tại').run()
+    assert not chat.exception
+    assert sum('Kiểm tra công việc hiện tại' in m.value
+               for msg in chat.chat_message if msg.name == 'user' for m in msg.markdown) == 1
+    assert b.get_chat(tok) == [] and b.list_traces(tok) == []                # không thread/run mới
+    assert any('đang xử lý tin nhắn trước' in e.value for e in [*chat.error, *chat.warning, *chat.toast]) or \
+        any('đang xử lý tin nhắn trước' in m.value for m in chat.markdown)

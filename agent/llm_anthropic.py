@@ -9,7 +9,9 @@ Quy tắc:
   khác mặc định — sai khác với "temperature thấp" của SPEC §0.1/D01, đã ghi nhận, không tự sửa SPEC.
 - KHÔNG ép tool_choice, KHÔNG bật fallbacks/đổi model giữa run (§0.1). Model trả về được báo qua LLMUsage.model;
   graph dừng LLM_UNAVAILABLE nếu khác model đã cấu hình.
-- Lỗi SDK (mạng, 429, 5xx, timeout, auth…) sau retry của SDK → LLMUnavailableError; refusal → LLMUnavailableError;
+- Lỗi SDK (mạng, 429, 5xx, timeout, auth…) sau retry → LLMUnavailableError (message ghi chuỗi lớp lỗi + số lần thử,
+  không chứa nội dung/khóa); khi có thời gian Agent còn lại, adapter tự retry trong hạn, timeout không retry;
+  refusal → LLMUnavailableError;
   output không parse được / max_tokens → LLMInvalidOutputError.
 - API key: đọc LLM_API_KEY (Leader duyệt) và truyền vào client; không log key.
 - effort: không gửi trừ khi cấu hình (không phải phương án thay temperature).
@@ -29,6 +31,8 @@ from agent.ports import LLMCall, LLMInvalidOutputError, LLMUnavailableError, LLM
 from agent.routing import ROUTER_SYSTEM_PROMPT, RouterContext, RouterDecision
 
 API_KEY_ENV = 'LLM_API_KEY'
+_RETRY_BACKOFF_S = 0.5      # như SDK (INITIAL_RETRY_DELAY), không đổi ngân sách 60s của Agent
+_RETRY_BACKOFF_MAX_S = 8.0  # như SDK (MAX_RETRY_DELAY)
 
 
 class AnthropicLLM:
@@ -43,6 +47,7 @@ class AnthropicLLM:
         self.max_tokens = max_tokens
         self.max_retries = max_retries
         self.effort = effort
+        self._sleep = time.sleep
 
     @classmethod
     def from_settings(cls, settings: Any | None = None, **kw: Any) -> 'AnthropicLLM':
@@ -81,26 +86,59 @@ class AnthropicLLM:
             kwargs['output_config'] = {'effort': self.effort}
         return kwargs
 
-    def _client_for(self, timeout_s: float | None) -> Any:
-        """Áp thời gian Agent còn lại cho lời gọi LLM (§3.2). SDK retry tối đa max_retries lần nên chia đều timeout
-        để tổng thời gian chờ không vượt phần còn lại (backoff của SDK vẫn có thể cộng thêm; graph kiểm hạn sau lời gọi)."""
-        if timeout_s is None or not hasattr(self._client, 'with_options'):
+    def _client_for(self, deadline: float | None) -> Any:
+        """Áp thời gian Agent còn lại cho MỘT lần thử (§3.2). Khi có hạn chót, adapter tự retry (SDK max_retries=0):
+        mỗi lần thử nhận TOÀN BỘ phần thời gian còn lại thay vì 1/(max_retries+1) — trước đây một lời gọi chậm hơn
+        60s/3 = 20s bị cắt và gửi lại 3 lần cho tới khi cạn 60s (trace UI 2026-11-22: 1 step, duration ~61.8s)."""
+        if deadline is None:
             return self._client
-        if timeout_s <= 0:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise LLMUnavailableError('hết thời gian Agent trước khi gọi LLM')
-        return self._client.with_options(timeout=max(0.1, timeout_s / (self.max_retries + 1)))
+        if not hasattr(self._client, 'with_options'):
+            return self._client
+        return self._client.with_options(timeout=remaining, max_retries=0)
 
-    def _parse(self, system: str, user: str, output_model: type[BaseModel], timeout_s: float | None = None) -> LLMCall:
+    @staticmethod
+    def _retryable(exc: Exception) -> bool:
+        """Chỉ retry lỗi tạm thời trả về NHANH (mạng, 408/409/429/5xx — như SDK). Timeout KHÔNG retry: lần thử đã
+        dùng hết thời gian Agent còn lại, gửi lại chỉ tốn thêm token mà không thể kịp hạn."""
         import anthropic
 
+        if isinstance(exc, anthropic.APITimeoutError):
+            return False
+        if isinstance(exc, anthropic.APIConnectionError):
+            return True
+        status = getattr(exc, 'status_code', None)
+        return isinstance(status, int) and (status in (408, 409, 429) or status >= 500)
+
+    def _send(self, kwargs: dict[str, Any], timeout_s: float | None, t0: float) -> Any:
+        import anthropic
+
+        deadline = None if timeout_s is None else t0 + timeout_s
+        errors: list[str] = []
+        while True:
+            client = self._client_for(deadline)
+            try:
+                return client.messages.parse(**kwargs)
+            except anthropic.APIError as exc:
+                errors.append(type(exc).__name__)
+                # Không có hạn chót: giữ hành vi cũ (retry nằm trong SDK). Có hạn chót: retry có giới hạn trong hạn.
+                delay = min(_RETRY_BACKOFF_S * 2 ** (len(errors) - 1), _RETRY_BACKOFF_MAX_S)
+                give_up = (deadline is None or not self._retryable(exc) or len(errors) > self.max_retries
+                           or deadline - time.monotonic() <= delay)
+                if give_up:
+                    raise LLMUnavailableError(
+                        f'Claude API lỗi: {" → ".join(errors)} ({len(errors)} lần thử, '
+                        f'{time.monotonic() - t0:.1f}s)') from exc
+                self._sleep(delay)
+
+    def _parse(self, system: str, user: str, output_model: type[BaseModel], timeout_s: float | None = None) -> LLMCall:
         t0 = time.monotonic()
-        client = self._client_for(timeout_s)
         try:
-            resp = client.messages.parse(**self.request_kwargs(system, user, output_model))
+            resp = self._send(self.request_kwargs(system, user, output_model), timeout_s, t0)
         except (ValidationError, json.JSONDecodeError) as exc:
             raise LLMInvalidOutputError(f'output không đúng schema {output_model.__name__}') from exc
-        except anthropic.APIError as exc:
-            raise LLMUnavailableError(f'Claude API lỗi: {type(exc).__name__}') from exc
         latency_ms = int(round((time.monotonic() - t0) * 1000))
 
         stop = getattr(resp, 'stop_reason', None)

@@ -866,6 +866,54 @@ def test_H4_router_wire_invalid_outputs_raise_invalid_output_not_fabricated():
         llm.route(_ctx())
 
 
+def test_H4_proposal_json_description_carries_schema_and_errors_are_actionable():
+    """Regression live WI-23: BUILD_PROPOSAL (F05, assignee nêu tên) INVALID_OUTPUT ×2 → LLM_UNAVAILABLE. Mô tả
+    proposal_json chỉ có tên khóa; lỗi trả về chung chung nên model lặp lại. Nay: mô tả có kiểu + enum, cấm khóa draft;
+    lỗi nêu vị trí + loại (không có giá trị) để graph đưa vào guard_feedback."""
+    from agent.llm_anthropic import AnthropicLLM
+    from agent.llm_wire import RouterDecisionWire
+    from agent.ports import LLMInvalidOutputError
+    desc = RouterDecisionWire.model_fields['proposal_json'].description
+    for needle in ('EXPLICIT_RESOLVED', 'UNASSIGNED', 'F03_UNAVAILABLE', 'work_item_id', 'additionalProperties',
+                   'KHÔNG đưa title/description/priority/due_date'):
+        assert needle in desc, needle
+    assert '500' in RouterDecisionWire.model_fields['decision_summary'].description
+    assert _sent_schema_stats(RouterDecisionWire) == (0, 0)                  # mô tả không đổi cấu trúc grammar
+
+    cases = {
+        'proposal.title: extra_forbidden': _router_wire(
+            kind='BUILD_PROPOSAL', answer_text='',
+            proposal_json='{"assignment_resolution": "EXPLICIT_RESOLVED", "assignee_member_id": "m-2", '
+                          '"title": "Bí mật 0912345678"}'),
+        'proposal.assignment_resolution: enum': _router_wire(
+            kind='BUILD_PROPOSAL', answer_text='', proposal_json='{"assignment_resolution": "ASSIGNED"}'),
+        'decision_summary: string_too_long': _router_wire(decision_summary='x' * 501),
+        'BUILD_PROPOSAL cần proposal': _router_wire(kind='BUILD_PROPOSAL', answer_text=''),
+    }
+    for expected, raw in cases.items():
+        llm = AnthropicLLM(model='claude-sonnet-5-5', client=_FakeClient([_Resp(RouterDecisionWire.model_validate(raw))]))
+        with pytest.raises(LLMInvalidOutputError) as e:
+            llm.route(_ctx())
+        assert expected in str(e.value), (expected, str(e.value))
+        assert '0912345678' not in str(e.value) and 'Bí mật' not in str(e.value)   # không lộ giá trị
+
+
+def test_H4_invalid_output_detail_reaches_next_router_context():
+    """Graph đưa chi tiết lỗi (đã an toàn) vào guard_feedback của lượt route kế tiếp."""
+    from agent.ports import LLMInvalidOutputError
+    detail = 'output không đúng schema RouterDecision: proposal.title: extra_forbidden'
+    s = _state(project_id='proj-web')
+    from agent.graph import _Nodes
+    from agent.graph import AgentDeps
+    from tests.agent_doubles import FakeClock, FakePlaneRead, ScriptedLLM
+    clock = FakeClock()
+    llm = ScriptedLLM([LLMInvalidOutputError(detail), D('ANSWER_READ_ONLY', 'x', answer_text='ok')])
+    nodes = _Nodes(AgentDeps(plane=FakePlaneRead(clock), llm=llm, clock=clock, recommender=None))
+    s1 = s.model_copy(update=nodes.reason_and_route(s))
+    nodes.reason_and_route(s1)
+    assert any('proposal.title: extra_forbidden' in f for f in llm.contexts[1].guard_feedback)
+
+
 def test_H4_f05_wire_decodes_absence_and_keeps_evidence_checks():
     from agent.llm_anthropic import AnthropicLLM
     from agent.llm_wire import F05ExtractionWire

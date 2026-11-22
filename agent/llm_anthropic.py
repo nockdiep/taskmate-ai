@@ -38,6 +38,21 @@ _RETRY_BACKOFF_S = 0.5      # như SDK (INITIAL_RETRY_DELAY), không đổi ngâ
 _RETRY_BACKOFF_MAX_S = 8.0  # như SDK (MAX_RETRY_DELAY)
 
 
+def _safe_error_detail(exc: Exception, limit: int = 5) -> str:
+    """Tóm tắt lỗi validate CHỈ gồm vị trí trường + loại lỗi (pydantic 'type'), không có giá trị đầu vào."""
+    if isinstance(exc, ValidationError):
+        parts = []
+        for err in exc.errors(include_input=False, include_url=False)[:limit]:
+            loc = '.'.join(str(p)[:40] for p in err.get('loc', ())) or '<root>'
+            kind = err.get('type', 'invalid')
+            # value_error = thông điệp CỐ ĐỊNH do validator của contract viết (vd. "BUILD_PROPOSAL cần proposal").
+            note = f' ({str(err.get("msg", ""))[:120]})' if kind == 'value_error' else ''
+            parts.append(f'{loc}: {kind}{note}')
+        more = exc.error_count() - len(parts)
+        return '; '.join(parts) + (f'; +{more} lỗi' if more > 0 else '')
+    return str(exc)[:200]  # ValueError do llm_wire tự dựng (thông điệp cố định, không chứa nội dung)
+
+
 class AnthropicLLM:
     def __init__(self, *, model: str, client: Any | None = None, api_key: str | None = None, max_tokens: int = 4096,
                  timeout_s: float = 30.0, max_retries: int = 2, effort: str | None = None):
@@ -149,7 +164,10 @@ class AnthropicLLM:
                 return decode(parsed if isinstance(parsed, wire) else wire.model_validate(parsed))
             return output_model.model_validate(parsed)
         except (ValidationError, ValueError) as exc:
-            raise LLMInvalidOutputError(f'output không đúng schema {output_model.__name__}') from exc
+            # Chi tiết AN TOÀN (vị trí + loại lỗi, không chứa giá trị) → graph đưa vào guard_feedback để LLM tự sửa ở
+            # lần sau; trước đây thông báo chung khiến model lặp đúng lỗi cũ (live WI-23).
+            raise LLMInvalidOutputError(
+                f'output không đúng schema {output_model.__name__}: {_safe_error_detail(exc)}') from exc
 
     def _parse(self, system: str, user: str, output_model: type[BaseModel], timeout_s: float | None = None) -> LLMCall:
         t0 = time.monotonic()

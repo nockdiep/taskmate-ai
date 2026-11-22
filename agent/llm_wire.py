@@ -39,14 +39,25 @@ class _Wire(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
 
-def _proposal_keys_doc() -> str:
-    props = ProposalSpec.model_json_schema().get('properties', {})
-    return ', '.join(props)
+def _proposal_schema_doc() -> str:
+    """JSON schema gọn của ProposalSpec (kiểu + enum) cho mô tả proposal_json. Mô tả không thuộc cấu trúc grammar nên
+    không tăng chi phí compile; thiếu nó, model chỉ biết tên khóa (live WI-23: BUILD_PROPOSAL F05 INVALID_OUTPUT ×2)."""
+    schema = ProposalSpec.model_json_schema()
+    schema.pop('description', None)
+    schema.pop('title', None)
+
+    def strip(node):
+        if isinstance(node, dict):
+            return {k: strip(v) for k, v in node.items() if k not in ('title', 'default')}
+        if isinstance(node, list):
+            return [strip(v) for v in node]
+        return node
+    return json.dumps(strip(schema), ensure_ascii=False, separators=(',', ':'))
 
 
 class RouterDecisionWire(_Wire):
     kind: DecisionKind
-    decision_summary: str = Field(description='Một câu ngắn nêu lý do chọn bước.')
+    decision_summary: str = Field(description='Một câu ngắn nêu lý do chọn bước (1–500 ký tự).')
     intent: IntentOrEmpty = Field(description=_EMPTY)
     project_id: str = Field(description=_EMPTY)
     tool_name: str = Field(description='Tên read tool khi kind=CALL_READ_TOOL. ' + _EMPTY)
@@ -56,8 +67,10 @@ class RouterDecisionWire(_Wire):
     answer_text: str = Field(description='Câu trả lời khi kind=ANSWER_READ_ONLY. ' + _EMPTY)
     asserts_absence: bool
     proposal_json: str = Field(description=(
-        'Khi kind=BUILD_PROPOSAL: phần "proposal" dưới dạng CHUỖI JSON object, chỉ dùng các khóa '
-        f'{_proposal_keys_doc()} (ý nghĩa như quy tắc trong system prompt). Các kind khác: "".'))
+        'Khi kind=BUILD_PROPOSAL: phần "proposal" dưới dạng CHUỖI JSON object theo đúng schema sau (không thêm khóa '
+        'khác; KHÔNG đưa title/description/priority/due_date — backend lấy từ kết quả F05/F02 đã kiểm tra; khóa '
+        f'không dùng thì bỏ qua): {_proposal_schema_doc()}. Ý nghĩa các khóa như quy tắc trong system prompt. '
+        'Các kind khác: "".'))
 
 
 class F05ExtractionWire(_Wire):

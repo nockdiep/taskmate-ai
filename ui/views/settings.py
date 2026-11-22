@@ -37,9 +37,19 @@ SCENARIOS = [
 
 
 def _status_cards(wi, actor) -> None:
+    if common.backend_mode() == 'agent':
+        info = common.get_backend().wiring_info()
+        live = info.get('plane_read', '').startswith('LIVE')
+        mode_card = ('Chế độ', 'AGENT', 'blue', 'bot', 'Agent LangGraph + F07 + F06 thật (ui.agent_backend).')
+        plane_card = ('Kết nối Plane', 'LIVE (chưa xác minh)' if live else 'MOCK', 'orange', 'link',
+                      info.get('plane_read', '?'))
+    else:
+        mode_card = ('Chế độ', 'MOCK', 'violet', 'database',
+                     'Agent F05, F03, F07, F08 và Plane đều là mock trong ui/services.')
+        plane_card = ('Kết nối Plane', 'Chưa kết nối', 'orange', 'link', 'Plane MOCK in-memory — không gọi Plane Cloud.')
     cards = [
-        ('Chế độ', 'MOCK', 'violet', 'database', 'Agent F05, F03, F07, F08 và Plane đều là mock trong ui/services.'),
-        ('Kết nối Plane', 'Chưa kết nối', 'orange', 'link', 'Plane MOCK in-memory — không gọi Plane Cloud.'),
+        mode_card,
+        plane_card,
         ('Schema version', SCHEMA_VERSION, 'blue', 'file', 'shared/models.py (Schema D0).'),
         ('Dữ liệu đọc', 'Đủ' if wi.read_complete else 'Thiếu', 'green' if wi.read_complete else 'orange', 'check',
          f'{len(wi.items)} Work Item · {len(wi.members)} member · {len(wi.cycles)} cycle'),
@@ -109,9 +119,19 @@ def _settings_columns(wi, actor) -> None:
                     for name, how, expect in SCENARIOS]
             ui.html(ui.table(['Kịch bản', 'Cách kích hoạt', 'Kết quả mong đợi'], rows))
     with right:
+        if common.backend_mode() == 'agent':
+            from ui.agent_backend import MAPPING_NOTES
+            with ui.card('set_wiring'):
+                ui.html(ui.card_head('Wiring UI → Agent', 'activity',
+                                     sub='Trạng thái thật của từng thành phần (runtime.build_runtime).'))
+                ui.html(ui.kv([(k, ui.esc(v)) for k, v in common.get_backend().wiring_info().items()]))
+                st.caption('Chưa có hợp đồng UI ↔ backend: ' + common.md_inline(' '.join(MAPPING_NOTES.values())))
         with ui.card('set_plane'):
             ui.html(ui.card_head('Kết nối Plane', 'database'))
-            ui.html(ui.kv([('Adapter', ui.badge('MOCK', 'violet')), ('Provenance', ui.esc(wi.provenance)),
+            live = common.backend_mode() == 'agent' and \
+                common.get_backend().wiring_info().get('plane_read', '').startswith('LIVE')
+            adapter = ui.badge('LIVE — chưa xác minh Gate', 'orange') if live else ui.badge('MOCK', 'violet')
+            ui.html(ui.kv([('Adapter', adapter), ('Provenance', ui.esc(wi.provenance)),
                            ('Đọc lúc', ui.esc(common.fmt_dt(wi.fetched_at))),
                            ('Ghi Plane thật', ui.badge('Tắt', 'gray')),
                            ('WRITE credential', ui.esc('Chỉ Executor (F08) — UI/Agent không giữ'))]))

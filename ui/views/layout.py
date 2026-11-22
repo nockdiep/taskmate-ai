@@ -33,10 +33,19 @@ def _brand() -> None:
 
 
 def _demo_box() -> None:
+    if common.backend_mode() == 'agent':
+        info = getattr(common.get_backend(), 'wiring_info', dict)()
+        title = 'Chế độ: Agent runtime'
+        body = (f'Agent LangGraph, F07, F06 chạy thật. LLM: {ui.esc(info.get("llm", "?"))}. '
+                f'Plane READ: {ui.esc(info.get("plane_read", "?"))}. F08 chưa nối trong UI (G07) — '
+                'duyệt xong dừng ở APPROVED, không ghi Plane. Đăng nhập giả lập.')
+    else:
+        title = 'Chế độ: Demo (Mock)'
+        body = ('Dữ liệu mô phỏng, chưa kết nối Plane thật. Agent, F03, F07, F08 '
+                'đều là mock; đăng nhập giả lập, không phải RBAC production.')
     ui.html('<div class="tm-demo-box"><div class="tm-demo-box__title">'
-            f'{ui.icon("info", size=18, color="#FFFFFF")}<span>Chế độ: Demo (Mock)</span></div>'
-            '<div class="tm-demo-box__body">Dữ liệu mô phỏng, chưa kết nối Plane thật. Agent, F03, F07, F08 '
-            'đều là mock; đăng nhập giả lập, không phải RBAC production.</div></div>')
+            f'{ui.icon("info", size=18, color="#FFFFFF")}<span>{title}</span></div>'
+            f'<div class="tm-demo-box__body">{body}</div></div>')
 
 
 def render_login_sidebar() -> None:

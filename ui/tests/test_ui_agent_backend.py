@@ -1,0 +1,267 @@
+"""UI ↔ Agent runtime THẬT qua ui.agent_backend.AgentBackend.
+
+REAL: AgentRunner LangGraph, F07 validate_proposal, F06 SQLiteReviewService, observability TraceStore, runtime/.
+MOCK: LLM (ScriptedLLM — không có LLM_API_KEY), Plane READ (PlaneMockAdapter, snapshot tổng hợp; Gate PENDING).
+NOT WIRED trong process UI: F08 (G07) → approval dừng ở APPROVED, không ghi Plane.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from runtime import StaticSessionDirectory, build_runtime
+from shared.models import ActionStatus, ErrorCode, Intent
+from tests.agent_doubles import D, ScriptedLLM, T
+from ui.agent_backend import DEFAULT_ACTORS, AgentActor, AgentBackend, UnavailableLLM
+from ui.demo_backend import BackendError
+
+P = DEFAULT_ACTORS[0].project_id
+OWNER, MEMBER = DEFAULT_ACTORS[0].actor_id, DEFAULT_ACTORS[1].actor_id
+TITLE = 'Viết báo cáo kiểm thử UI'
+PROPOSE = D('BUILD_PROPOSAL', 'đề xuất tạo', intent=Intent.CHAT_TO_WORK,
+            proposal={'assignment_resolution': 'UNASSIGNED', 'f03_skip_reason': 'F03_UNAVAILABLE'})
+F05_ROUTE = [D('RUN_F05_EXTRACTION', 'trích yêu cầu'),
+             T('search_work_items', 'kiểm tra trùng', project_id=P, query='báo cáo'), PROPOSE]
+F05 = {'title': TITLE, 'project_text': 'Sandbox'}
+OTHER_PROJECT = '8e609f62-a4ab-4945-b48b-02440cfa0145'
+ACTORS = [*DEFAULT_ACTORS, AgentActor('dev-owner', 'Dev owner', OTHER_PROJECT, 'bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3',
+                                      DEFAULT_ACTORS[0].taskmate_role),
+          AgentActor('sbx-member-2', 'member_2', P, 'fd14a82b-8b78-491b-a8f3-2b90666b4a40',
+                     DEFAULT_ACTORS[1].taskmate_role)]
+
+
+def make_backend(tmp_path: Path, llm) -> AgentBackend:
+    sessions = StaticSessionDirectory({(a.actor_id, a.project_id): a.taskmate_role for a in ACTORS})
+    return AgentBackend(build_runtime(data_dir=tmp_path / 'rt', llm=llm, sessions=sessions), ACTORS,
+                        project_names={P: 'Sandbox (Plane MOCK)'}, llm_configured=not isinstance(llm, UnavailableLLM))
+
+
+@pytest.fixture
+def backend(tmp_path):
+    made = []
+
+    def _make(llm):
+        b = make_backend(tmp_path / f'b{len(made)}', llm)
+        made.append(b)
+        return b
+    yield _make
+    for b in made:
+        b.close()
+
+
+def _propose(b, actor=OWNER):
+    tok = b.login_sandbox(actor, P)
+    reply = b.send_chat(tok, f'Tạo task "{TITLE}"')
+    return tok, reply
+
+
+def _body(group, decision='APPROVE', **extra):
+    a = group.actions[0].action
+    return {'review_request_id': group.review.review_request_id, 'submission_id': 'sub-ui-1', **extra,
+            'decisions': [{'action_id': a.action_id, 'decision': decision, 'revision': a.revision,
+                           'reviewed_payload_hash': a.payload_hash}]}
+
+
+def test_login_uses_server_side_directory_and_plane_role(backend):
+    b = backend(ScriptedLLM([]))
+    assert {o.project.project_id for o in b.list_login_options()} == {P, OTHER_PROJECT}
+    tok = b.login_sandbox(OWNER, P)
+    me = b.whoami(tok)
+    assert (me.actor_id, me.project_id, me.plane_role) == (OWNER, P, 'workspace:owner')
+    with pytest.raises(BackendError):
+        b.login_sandbox(OWNER, OTHER_PROJECT)                         # không có trong danh bạ project đó
+    b.logout(tok)
+    with pytest.raises(BackendError) as e:
+        b.whoami(tok)
+    assert e.value.error.code == ErrorCode.AUTH_FAILED
+
+
+def test_chat_runs_real_agent_and_f07_then_pending_review(backend):
+    b = backend(ScriptedLLM(list(F05_ROUTE), [F05]))
+    tok, reply = _propose(b)
+    assert reply.startswith('[Agent]') and 'chờ phê duyệt' in reply
+    rv = b.get_review_view(tok)
+    [g] = rv.groups
+    av = g.actions[0]
+    assert g.review.status == 'PENDING' and av.action.status == ActionStatus.PENDING_REVIEW
+    assert av.validation is not None and av.validation.passed           # F07 production đã chạy
+    assert av.can_decide and g.decidable_ids == [av.action.action_id]
+    assert b.session_proposal_ids(tok) == [av.action.action_id]
+    assert b.get_chat(tok)[-1]['role'] == 'ASSISTANT'
+
+
+def test_owner_approval_goes_through_f06_and_stops_at_approved_without_f08(backend):
+    b = backend(ScriptedLLM(list(F05_ROUTE), [F05]))
+    tok, _ = _propose(b)
+    g = b.get_review_view(tok).groups[0]
+    resp = b.submit_review_decisions(tok, _body(g))
+    assert (resp.status, resp.resume_status) == ('ACCEPTED', 'RESUMED')
+    res = b.get_result_view(tok)
+    av = res.find(g.actions[0].action.action_id)
+    assert av.action.status == ActionStatus.APPROVED and av.execution is None    # F08 NOT WIRED (G07)
+    assert 'F08 chưa được nối' in (av.note or '') and res.plane_writes == []
+    assert av.approvals and av.approvals[0].decision.value == 'APPROVE'
+    assert b.get_review_view(tok).groups[0].review.status == 'COMPLETED'
+    again = b.submit_review_decisions(tok, _body(g))
+    assert again.status == 'ALREADY_PROCESSED'                            # idempotency D25 của F06 thật
+
+
+def test_reject_and_forged_actor_id(backend):
+    b = backend(ScriptedLLM(list(F05_ROUTE), [F05]))
+    tok, _ = _propose(b)
+    g = b.get_review_view(tok).groups[0]
+    with pytest.raises(BackendError) as e:
+        b.submit_review_decisions(tok, _body(g, actor_id='sbx-member'))     # client chèn danh tính
+    assert e.value.error.code == ErrorCode.VALIDATION_FAILED
+    resp = b.submit_review_decisions(tok, _body(g, 'REJECT'))
+    assert resp.status == 'ACCEPTED'
+    assert b.get_result_view(tok).actions[0].action.status == ActionStatus.REJECTED
+
+
+def test_member_cannot_approve_another_members_proposal(backend):
+    b = backend(ScriptedLLM(list(F05_ROUTE), [F05]))
+    owner_token, _ = _propose(b, actor=MEMBER)
+    group = b.get_review_view(owner_token).groups[0]
+    other = b.login_sandbox('sbx-member-2', P)
+    with pytest.raises(BackendError) as exc:
+        b.submit_review_decisions(other, _body(group))
+    assert exc.value.error.code == ErrorCode.FORBIDDEN
+    assert b.get_result_view(owner_token).find(group.actions[0].action.action_id).action.status == \
+        ActionStatus.PENDING_REVIEW
+
+
+def test_llm_unavailable_is_reported_not_faked(backend):
+    b = backend(UnavailableLLM())
+    tok, reply = _propose(b)
+    assert 'LLM_UNAVAILABLE' in reply
+    assert b.get_review_view(tok).groups == [] and b.session_proposal_ids(tok) == []
+    assert 'NOT CONFIGURED' in b.wiring_info()['llm']
+
+
+def test_clarification_question_is_answered_through_chat(backend):
+    route = [D('RUN_F05_EXTRACTION', 'trích'),
+             D('ASK_CLARIFY', 'hỏi', clarification_question='Có deadline không?', missing_fields=['due_date']),
+             D('RUN_F05_EXTRACTION', 'trích lại'), *F05_ROUTE[1:]]
+    b = backend(ScriptedLLM(route, [F05, F05]))
+    tok, reply = _propose(b)
+    q = b.get_pending_clarification(tok)
+    assert q is not None and q.question == 'Có deadline không?' and q.options == []
+    assert reply == '[Agent] Có deadline không?'
+    reply2 = b.send_chat(tok, 'Không cần deadline')                     # resume_user_reply cùng thread
+    assert 'chờ phê duyệt' in reply2 and b.get_pending_clarification(tok) is None
+    assert len(b.get_review_view(tok).groups) == 1
+
+
+def test_project_scope_and_trace_isolation(backend):
+    b = backend(ScriptedLLM(list(F05_ROUTE), [F05]))
+    tok, _ = _propose(b)
+    g = b.get_review_view(tok).groups[0]
+    traces = b.list_traces(tok)
+    assert traces and b.get_trace_view(tok, traces[0].trace_id).trace_id == traces[0].trace_id
+    assert b.trace_for_action(tok, g.actions[0].action.action_id) == traces[0].trace_id
+    other = b.login_sandbox('dev-owner', OTHER_PROJECT)
+    assert b.get_review_view(other).groups == [] and b.list_traces(other) == []
+    with pytest.raises(BackendError) as e:
+        b.get_trace_view(other, traces[0].trace_id)
+    assert e.value.error.code == ErrorCode.NOT_FOUND
+    with pytest.raises(BackendError) as e:
+        b.submit_review_decisions(other, _body(g))
+    assert e.value.error.code == ErrorCode.NOT_FOUND
+
+
+def test_result_view_carries_real_trace_and_work_items_from_plane_read(backend):
+    b = backend(ScriptedLLM(list(F05_ROUTE), [F05]))
+    tok, _ = _propose(b)
+    kinds = {e.event_type.value for e in b.get_result_view(tok).trace_events}
+    assert {'agent.run.started', 'agent.tool.called', 'f07.validation'} <= kinds
+    assert 'f06.review' not in kinds                     # Agent chỉ ghi f06.review khi áp dụng quyết định
+    b.submit_review_decisions(tok, _body(b.get_review_view(tok).groups[0]))
+    kinds = {e.event_type.value for e in b.get_result_view(tok).trace_events}
+    assert 'f06.review' in kinds
+    wi = b.get_work_items_view(tok)
+    assert wi.items and wi.read_complete and wi.done_state_ids == frozenset() and not wi.done_states_known
+    assert not b.describe_reset(tok).allowed
+    with pytest.raises(BackendError):
+        b.reset_project(tok)
+
+
+def test_agent_backend_does_not_use_ui_mock_services():
+    """Agent không bị thay bằng ui/services/mock_*. (Cô lập F08/credential do scanner G07 của
+    tests/test_executor_f08.py kiểm cho mọi module ngoài executor/, gồm ui/agent_backend.py.)"""
+    import ast
+    src = Path('ui/agent_backend.py').read_text(encoding='utf-8')
+    mods = {n.module for n in ast.walk(ast.parse(src)) if isinstance(n, ast.ImportFrom) and n.module}
+    mods |= {a.name for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Import) for a in n.names}
+    assert not any(m.startswith('ui.services.mock_') for m in mods)
+
+
+# ------------------------------------------------------------------ Streamlit (AppTest) ở chế độ agent
+
+st_testing = pytest.importorskip('streamlit.testing.v1')
+APP = str(Path(__file__).resolve().parents[1] / 'app.py')
+
+
+@pytest.fixture
+def agent_ui(tmp_path, monkeypatch):
+    from ui.views import common
+    holder = {}
+
+    def from_env():
+        holder['b'] = make_backend(tmp_path / 'ui', ScriptedLLM(list(F05_ROUTE), [F05]))
+        return holder['b']
+    monkeypatch.setenv(common.BACKEND_ENV, 'agent')
+    monkeypatch.setattr(AgentBackend, 'from_env', classmethod(lambda cls: from_env()))
+    common.get_backend.clear()
+    yield holder
+    common.get_backend.clear()
+    if 'b' in holder:
+        holder['b'].close()
+
+
+def _render_view(name: str) -> None:
+    import importlib
+    importlib.import_module(f'ui.views.{name}').render()
+
+
+def _view(name, token, **qp):
+    from ui.views import common
+    at = st_testing.AppTest.from_function(_render_view, args=(name,), default_timeout=30)
+    at.session_state[common.TOKEN_KEY] = token
+    for k, v in qp.items():
+        at.query_params[k] = v
+    return at.run()
+
+
+def test_streamlit_pages_render_against_agent_backend(agent_ui):
+    from ui.views import common
+    at = st_testing.AppTest.from_file(APP, default_timeout=30).run()
+    assert not at.exception
+    assert any('Agent runtime' in m.value for m in at.sidebar.markdown)            # nhãn chế độ đúng
+    b = agent_ui['b']
+    assert next(s for s in at.selectbox if s.label == 'Project').value == P
+    next(btn for btn in at.button if btn.label == 'Vào sandbox').click()
+    at.run()
+    assert not at.exception
+    tok = at.session_state[common.TOKEN_KEY]
+    assert b.whoami(tok).actor_id == OWNER
+
+    chat = _view('chat', tok)
+    chat.chat_input[0].set_value(f'Tạo task "{TITLE}"').run()
+    assert not chat.exception
+    assert any('chờ phê duyệt' in m.value for m in chat.markdown)
+    aid = b.session_proposal_ids(tok)[0]
+    chat = _view('chat', tok)
+    assert any('tm-sum__title' in m.value for m in chat.markdown)                   # thẻ đề xuất từ dữ liệu thật
+
+    for page in ('dashboard', 'review', 'trace', 'work_items', 'settings'):
+        v = _view(page, tok)
+        assert not v.exception, (page, v.exception)
+    assert not _view('proposal', tok, **{common.PROPOSAL_PARAM: aid}).exception
+    settings = _view('settings', tok)
+    assert any('AGENT' in m.value for m in settings.markdown)
+
+    review = _view('review', tok)
+    next(btn for btn in review.button if btn.label == 'Gửi quyết định').click().run()
+    assert not review.exception
+    assert b.get_result_view(tok).find(aid).action.status == ActionStatus.APPROVED

@@ -29,25 +29,31 @@ def _pct(a: int, b: int) -> float | None:
 
 def _kpis(wi: WorkItemsView, res: ResultView, rv: ReviewView, now: datetime) -> None:
     total = len(wi.items)
-    closed = sum(1 for w in wi.items if w.state_id in wi.done_state_ids)
-    open_items = [w for w in wi.items if w.state_id not in wi.done_state_ids]
-    unassigned = sum(1 for w in open_items if not w.assignee_ids)
-    overdue = sum(1 for w in open_items if w.due_date and is_due_date_in_past(w.due_date, now=now))
+    known = wi.done_states_known
+    closed = sum(1 for w in wi.items if w.state_id in wi.done_state_ids) if known else 0
+    open_items = [w for w in wi.items if w.state_id not in wi.done_state_ids] if known else []
+    unassigned = sum(1 for w in open_items if not w.assignee_ids) if known else 0
+    overdue = sum(1 for w in open_items if w.due_date and is_due_date_in_past(w.due_date, now=now)) if known else 0
     pending = [av for av in res.actions if av.action.status == ActionStatus.PENDING_REVIEW]
     decidable = sum(len(g.decidable_ids) for g in rv.groups if g.review.status == 'PENDING')
     open_reviews = sum(1 for g in rv.groups if g.review.status == 'PENDING')
     attention = sum(1 for av in res.actions if av.action.status in ATTENTION)
 
     cards = [
-        dict(label='Work Items', value=total, tone='blue', icon_name='layers', ratio=_pct(closed, total),
-             meta=f'<b>{len(open_items)}</b> đang mở · <b>{closed}</b> đã đóng'),
-        dict(label='Chưa giao', value=unassigned, tone='violet', icon_name='user', ratio=_pct(unassigned, len(open_items)),
-             meta=f'trong <b>{len(open_items)}</b> Work Item đang mở'),
+        dict(label='Work Items', value=total, tone='blue', icon_name='layers',
+             ratio=_pct(closed, total) if known else None,
+             meta=(f'<b>{len(open_items)}</b> đang mở · <b>{closed}</b> đã đóng' if known
+                   else 'Chưa có contract nhóm trạng thái open/closed')),
+        dict(label='Chưa giao', value=unassigned if known else '—', tone='violet', icon_name='user',
+             ratio=_pct(unassigned, len(open_items)) if known else None,
+             meta=(f'trong <b>{len(open_items)}</b> Work Item đang mở' if known else 'Không suy đoán khi thiếu state group')),
         dict(label='Chờ phê duyệt', value=len(pending), tone='orange', icon_name='clock',
              ratio=_pct(len(pending), len(res.actions)),
              meta=f'<b>{decidable}</b> bạn đủ quyền duyệt · <b>{open_reviews}</b> review mở'),
-        dict(label='Cần xử lý', value=overdue + attention, tone='green', icon_name='alert', ratio=None,
-             meta=f'<b>{overdue}</b> Work Item quá hạn · <b>{attention}</b> action cần kiểm tra'),
+        dict(label='Cần xử lý', value=(overdue + attention) if known else attention, tone='green',
+             icon_name='alert', ratio=None,
+             meta=(f'<b>{overdue}</b> Work Item quá hạn · <b>{attention}</b> action cần kiểm tra' if known
+                   else f'Work Item overdue chưa xác định · <b>{attention}</b> action cần kiểm tra')),
     ]
     with st.container(key='tm_kpi_row'):
         for col, c in zip(st.columns(4, gap='medium'), cards):

@@ -5,6 +5,7 @@ do backend tra từ token.
 """
 from __future__ import annotations
 
+import os
 import re
 from datetime import date, datetime, timezone
 
@@ -70,10 +71,25 @@ FIT_LABEL = {'HIGH': 'Phù hợp cao', 'MEDIUM': 'Phù hợp khá', 'LOW': 'Ít 
              'INSUFFICIENT_DATA': 'Cần xác minh (thiếu dữ liệu)'}
 
 
+BACKEND_ENV = 'TASKMATE_UI_BACKEND'
+
+
+def backend_mode() -> str:
+    """'demo' (mặc định: orchestration MOCK trong ui/services) | 'agent' (Agent runtime thật qua ui.agent_backend)."""
+    return 'agent' if (os.getenv(BACKEND_ENV) or 'demo').strip().lower() == 'agent' else 'demo'
+
+
 @st.cache_resource(show_spinner=False)
 def get_backend() -> DemoBackend:
     """Một backend cho cả process Streamlit (giống một server dùng chung cho mọi phiên)."""
+    if backend_mode() == 'agent':
+        from ui.agent_backend import AgentBackend   # chỉ nạp khi bật: không ảnh hưởng chế độ demo
+        return AgentBackend.from_env()
     return DemoBackend.from_fixture()
+
+
+def is_agent_backend() -> bool:
+    return getattr(get_backend(), 'mode', 'demo') == 'agent'
 
 
 def token() -> str | None:

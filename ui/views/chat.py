@@ -127,7 +127,10 @@ def _chat_proposals(backend, actor) -> None:
     except BackendError as e:
         common.handle_error(e)
         return
-    ids = chat_proposal_ids(res, actor)
+    # Agent runtime thật: backend trả action_id từ draft_actions của các thread của phiên (payload trace f06.review
+    # của Agent không mang 'source'). Chế độ demo: lọc trace như trước.
+    session_ids = getattr(backend, 'session_proposal_ids', None)
+    ids = session_ids(common.token()) if callable(session_ids) else chat_proposal_ids(res, actor)
     if not ids:
         return
     ui.html(f'<div class="tm-section-label">Đề xuất từ hội thoại ({len(ids)})</div>')

@@ -142,7 +142,8 @@ class FakePlaneRead:
 
     def _summary(self, project_id: str, w: dict[str, Any], cls=WorkItemSummary, **extra):
         return cls(project_id=project_id, created_at=BASE_TIME - timedelta(days=30), updated_at=BASE_TIME - timedelta(days=1),
-                   **{k: w.get(k) for k in ('work_item_id', 'title', 'description', 'state_id', 'priority')},
+                   **{k: w.get(k) for k in ('work_item_id', 'title', 'description', 'state_id', 'priority',
+                                            'due_date')},
                    assignee_ids=w.get('assignee_ids', []), **extra)
 
     def search_work_items(self, *, project_id, query, page_cursor, timeout_s):

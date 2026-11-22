@@ -65,6 +65,7 @@ from agent.routing import (
     RouterDecision,
     check_decision,
     current_draft_fp,
+    due_answer_issues,
     effective_project_id,
     f02_assignment,
     f02_duplicate_check_complete,
@@ -73,6 +74,7 @@ from agent.routing import (
     read_complete_for,
     resolve_member,
     unresolved_reads,
+    work_item_due_view,
 )
 from agent.state import (
     AgentGraphState,
@@ -226,7 +228,13 @@ class _Nodes:
 
     def _context(self, state: AgentGraphState, timer: NodeTimer) -> RouterContext:
         b = state.tool_budget
+        # D27: cùng công thức reference_date của F05/F02 (Clock của deps → BUSINESS_TIMEZONE).
+        business_date = self._now().astimezone(BUSINESS_TIMEZONE).date()
+        due_rows, due_truncated = work_item_due_view(state, business_date)
         return RouterContext(
+            business_date=business_date.isoformat(),
+            work_item_due_status=due_rows,
+            due_status_truncated=due_truncated,
             user_request=state.user_request,
             user_replies=[t.text for t in state.user_turns],
             intent=state.intent.value if state.intent else None,
@@ -626,8 +634,15 @@ class _Nodes:
             # regex/cờ không bắt được). Câu trả lời cuối do backend dựng từ trạng thái READ.
             answer, basis = unverified_read_answer(pending), 'BACKEND_UNVERIFIED_READ'
         else:
-            read_any = any(c.tool_contract != 'recommend_assignees' for c in state.tool_calls)
-            answer, basis = d.answer_text, ('LLM_VERIFIED_READ' if read_any else 'LLM_NO_READ')
+            # P2-1/P2-2: câu trả lời về hạn chót cần bằng chứng riêng (đọc toàn project không lọc; không suy diễn
+            # trạng thái hoàn thành). Thiếu → câu trả lời an toàn của backend, không hiển thị kết luận của LLM.
+            issues = due_answer_issues(d, state, self._now().astimezone(BUSINESS_TIMEZONE).date())
+            if issues:
+                pending = [{'tool': 'work_item_due_status', 'reason': code} for code in issues]
+                answer, basis = unverified_read_answer(pending), 'BACKEND_UNVERIFIED_READ'
+            else:
+                read_any = any(c.tool_contract != 'recommend_assignees' for c in state.tool_calls)
+                answer, basis = d.answer_text, ('LLM_VERIFIED_READ' if read_any else 'LLM_NO_READ')
         upd: dict[str, Any] = {'answer_text': answer, 'answer_basis': basis, 'answer_limitations': pending,
                                'pending_decision': None, 'pending_stop': StopReason.ANSWER_READ_ONLY}
         if state.intent is None:
@@ -1144,16 +1159,26 @@ _UNVERIFIED_REASON_TEXT = {
     'NOT_FOUND': 'phạm vi đọc không hợp lệ',
     'PAGINATION_INCOMPLETE': 'mới đọc được một phần kết quả (còn trang chưa đọc)',
     'OBSERVATION_TRUNCATED': 'nội dung bị rút gọn khi phân tích nên chưa đối chiếu được đầy đủ',
+    'NO_FULL_PROJECT_SEARCH': 'chưa đọc đủ toàn bộ Work Item của project bằng tìm kiếm không lọc',
+    'DUE_STATUS_TRUNCATED': 'danh sách hạn chót vượt giới hạn hiển thị nên chưa đối chiếu hết',
+    'INVALID_DUE_DATE': 'có Work Item mang dữ liệu hạn chót không hợp lệ',
+    'COMPLETION_STATUS_UNKNOWN': 'chưa có dữ liệu phân loại trạng thái hoàn thành đáng tin cậy',
 }
+_DUE_REASONS = frozenset({'NO_FULL_PROJECT_SEARCH', 'DUE_STATUS_TRUNCATED', 'INVALID_DUE_DATE',
+                          'COMPLETION_STATUS_UNKNOWN'})
 
 
 def unverified_read_answer(pending: list[dict[str, str]]) -> str:
     """Câu trả lời an toàn CỐ ĐỊNH, dựng hoàn toàn từ trạng thái READ (B2) — không kết luận tồn tại/vắng mặt."""
     lines = [f'- {p["tool"]}: {_UNVERIFIED_REASON_TEXT.get(p["reason"], "chưa đọc được đầy đủ")} ({p["reason"]})'
              for p in pending]
-    return ('Chưa thể trả lời chắc chắn vì dữ liệu cần thiết chưa được đọc đầy đủ:\n' + '\n'.join(lines) +
-            '\nHệ thống chưa kết luận Work Item có tồn tại hay không. '
-            'Vui lòng kiểm tra quyền truy cập hoặc thử lại sau.')
+    if pending and all(p['reason'] in _DUE_REASONS for p in pending):
+        conclusion = ('\nHệ thống chưa kết luận về việc quá hạn: hạn chót đã qua chỉ là so sánh ngày, không cho biết '
+                      'công việc đã hoàn thành hay chưa.')
+    else:
+        conclusion = ('\nHệ thống chưa kết luận Work Item có tồn tại hay không. '
+                      'Vui lòng kiểm tra quyền truy cập hoặc thử lại sau.')
+    return 'Chưa thể trả lời chắc chắn vì dữ liệu cần thiết chưa được đọc đầy đủ:\n' + '\n'.join(lines) + conclusion
 
 
 def _f03_outcome(state: AgentGraphState, project_id: str, spec) -> F03Outcome:

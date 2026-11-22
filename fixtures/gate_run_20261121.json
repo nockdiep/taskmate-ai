@@ -1,0 +1,350 @@
+{
+  "schema": "wi07.gate_run.v1",
+  "run_at": "2026-11-21T04:54:31.215315Z",
+  "mode": "LIVE_READ_ONLY",
+  "verdicts": "NOT_COMPUTED: reviewer quyết định theo SPEC §9.2",
+  "G01": {
+    "status": "OBSERVED",
+    "connected": true,
+    "server": {
+      "package": "@makeplane/plane-mcp-server@0.1.5",
+      "name": "plane-mcp-server",
+      "version": "0.1.5"
+    }
+  },
+  "G02": {
+    "status": "OBSERVED",
+    "tool_count": 47,
+    "tools": [
+      "add_cycle_issues",
+      "add_issue_comment",
+      "add_module_issues",
+      "create_cycle",
+      "create_issue",
+      "create_issue_type",
+      "create_label",
+      "create_module",
+      "create_project",
+      "create_state",
+      "create_worklog",
+      "delete_cycle",
+      "delete_cycle_issue",
+      "delete_issue_type",
+      "delete_label",
+      "delete_module",
+      "delete_module_issue",
+      "delete_state",
+      "delete_worklog",
+      "get_cycle",
+      "get_issue_comments",
+      "get_issue_type",
+      "get_issue_using_readable_identifier",
+      "get_issue_worklogs",
+      "get_label",
+      "get_module",
+      "get_projects",
+      "get_state",
+      "get_total_worklogs",
+      "get_user",
+      "get_workspace_members",
+      "list_cycle_issues",
+      "list_cycles",
+      "list_issue_types",
+      "list_labels",
+      "list_module_issues",
+      "list_modules",
+      "list_project_issues",
+      "list_states",
+      "transfer_cycle_issues",
+      "update_cycle",
+      "update_issue",
+      "update_issue_type",
+      "update_label",
+      "update_module",
+      "update_state",
+      "update_worklog"
+    ],
+    "allowlist_missing": [],
+    "allowlist_input_schemas": {
+      "list_states": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "description": "The uuid identifier of the project to get states for"
+          }
+        },
+        "required": [
+          "project_id"
+        ]
+      },
+      "list_labels": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "description": "The uuid identifier of the project to get labels for"
+          }
+        },
+        "required": [
+          "project_id"
+        ]
+      },
+      "get_workspace_members": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {}
+      },
+      "get_projects": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {}
+      },
+      "list_project_issues": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "description": "The uuid identifier of the project to get issues for"
+          }
+        },
+        "required": [
+          "project_id"
+        ]
+      },
+      "get_issue_using_readable_identifier": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "project_identifier": {
+            "type": "string",
+            "description": "The readable identifier of the project (e.g., 'FIRST' for FIRST-123)"
+          },
+          "issue_identifier": {
+            "type": "string",
+            "description": "The issue number (e.g., '123' for FIRST-123)"
+          }
+        },
+        "required": [
+          "project_identifier",
+          "issue_identifier"
+        ]
+      },
+      "list_cycles": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "description": "The uuid identifier of the project to get cycles for"
+          }
+        },
+        "required": [
+          "project_id"
+        ]
+      }
+    },
+    "project_member_tool_candidates": []
+  },
+  "G03": {
+    "status": "OBSERVED",
+    "projects": {
+      "error": null,
+      "shape": "bare_list",
+      "count": 3,
+      "pagination_meta": null,
+      "expected_count": 3,
+      "count_matches_expected": true
+    },
+    "workspace_members": {
+      "error": null,
+      "shape": "bare_list",
+      "count": 6,
+      "pagination_meta": null,
+      "expected_count": 6,
+      "count_matches_expected": true
+    },
+    "project_member_source": "workspace only (no project-member tool in allowlist)"
+  },
+  "G04": {
+    "status": "OBSERVED",
+    "project_id": "<SANDBOX_PROJECT_ID>",
+    "list": {
+      "error": null,
+      "shape": "envelope",
+      "count": 7,
+      "pagination_meta": {
+        "total_count": 7,
+        "count": 7
+      },
+      "row_keys": [
+        "created_at",
+        "id",
+        "name",
+        "priority",
+        "sequence_id",
+        "state",
+        "updated_at"
+      ]
+    },
+    "details_checked": 7,
+    "details_with_assignees": 0,
+    "details": [
+      {
+        "id": "<WORK_ITEM_1>",
+        "project_matches": true,
+        "assignee_count": 0,
+        "assignee_item_types": [],
+        "label_count": 0,
+        "has": {
+          "state": true,
+          "state_group": true,
+          "cycle_id": false,
+          "target_date": false,
+          "completed_at": false,
+          "created_at": true,
+          "updated_at": true
+        }
+      },
+      {
+        "id": "<WORK_ITEM_2>",
+        "project_matches": true,
+        "assignee_count": 0,
+        "assignee_item_types": [],
+        "label_count": 0,
+        "has": {
+          "state": true,
+          "state_group": true,
+          "cycle_id": false,
+          "target_date": false,
+          "completed_at": false,
+          "created_at": true,
+          "updated_at": true
+        }
+      },
+      {
+        "id": "<WORK_ITEM_3>",
+        "project_matches": true,
+        "assignee_count": 0,
+        "assignee_item_types": [],
+        "label_count": 0,
+        "has": {
+          "state": true,
+          "state_group": true,
+          "cycle_id": false,
+          "target_date": false,
+          "completed_at": false,
+          "created_at": true,
+          "updated_at": true
+        }
+      },
+      {
+        "id": "<WORK_ITEM_4>",
+        "project_matches": true,
+        "assignee_count": 0,
+        "assignee_item_types": [],
+        "label_count": 2,
+        "has": {
+          "state": true,
+          "state_group": true,
+          "cycle_id": false,
+          "target_date": false,
+          "completed_at": false,
+          "created_at": true,
+          "updated_at": true
+        }
+      },
+      {
+        "id": "<WORK_ITEM_5>",
+        "project_matches": true,
+        "assignee_count": 0,
+        "assignee_item_types": [],
+        "label_count": 1,
+        "has": {
+          "state": true,
+          "state_group": true,
+          "cycle_id": false,
+          "target_date": true,
+          "completed_at": false,
+          "created_at": true,
+          "updated_at": true
+        }
+      },
+      {
+        "id": "<WORK_ITEM_6>",
+        "project_matches": true,
+        "assignee_count": 0,
+        "assignee_item_types": [],
+        "label_count": 0,
+        "has": {
+          "state": true,
+          "state_group": true,
+          "cycle_id": false,
+          "target_date": false,
+          "completed_at": false,
+          "created_at": true,
+          "updated_at": true
+        }
+      },
+      {
+        "id": "<WORK_ITEM_7>",
+        "project_matches": true,
+        "assignee_count": 0,
+        "assignee_item_types": [],
+        "label_count": 1,
+        "has": {
+          "state": true,
+          "state_group": true,
+          "cycle_id": false,
+          "target_date": false,
+          "completed_at": false,
+          "created_at": true,
+          "updated_at": true
+        }
+      }
+    ]
+  },
+  "G07": {
+    "status": "OBSERVED",
+    "level": "dispatcher (offline, no write sent to Plane)",
+    "non_allowlisted_count": 40,
+    "blocked_count": 40,
+    "reached_transport": 0
+  },
+  "G08": {
+    "status": "OBSERVED",
+    "not_found": "NOT_FOUND",
+    "invalid_token": "FORBIDDEN",
+    "forbidden_403": "NOT_TESTED: cần project mà token không có quyền (--forbidden-project-id)",
+    "rate_limited_429": {
+      "status": "OBSERVED",
+      "tool": "get_user",
+      "max_requests": 20,
+      "requests_sent": 20,
+      "first_429_at": null,
+      "stop_reason": "LIMIT_REACHED_NO_429",
+      "other_error": null
+    },
+    "pagination_continuation": "NOT_SUPPORTED_BY_TOOL_SCHEMA",
+    "client_timeout": "TIMEOUT"
+  },
+  "G09": {
+    "status": "OBSERVED",
+    "error": null,
+    "token_owner_id": "<TOKEN_OWNER_ID>",
+    "owner_workspace_role": "member",
+    "write_capability": "NOT_TESTED: không thực hiện WRITE (cấm ở Gate đọc)"
+  },
+  "G10": {
+    "status": "OBSERVED",
+    "current_member_count": 6,
+    "duplicate_display_name_groups": 0,
+    "free_plan_seat_limit": "NOT_TESTED: cần tài liệu gói/billing của workspace",
+    "past_timestamps_settable": "NOT_TESTED: cần WRITE (G05/F08)",
+    "can_create_duplicate_display_name": "NOT_TESTED: cần đổi tên tài khoản (thao tác ngoài API đọc)"
+  },
+  "redaction": "2026-11-21: ID thật (project, chủ token, 7 work item) thay bằng placeholder ổn định; không phát hiện token/email/URL riêng/workspace slug. Bản thô không lưu trong repo."
+}

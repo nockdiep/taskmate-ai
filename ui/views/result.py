@@ -1,11 +1,16 @@
-"""Trang Result — trạng thái từng action, Execution + read-back (Executor MOCK), tổng hợp lô, trace và audit."""
+"""Kết quả thực thi — trạng thái từng action, Execution + read-back (Executor MOCK), tổng hợp lô, approval và
+Work Item đã ghi lên Plane MOCK. Hiển thị trong tab “Kết quả thực thi” của trang Phê duyệt.
+
+Chỉ hiển thị thành công khi Executor MOCK đã trả kết quả SUCCESS (kèm read-back); trace/audit ở trang Trace & Audit.
+"""
 from __future__ import annotations
 
 import streamlit as st
 
 from shared.models import ActionStatus
 from ui.demo_backend import BackendError
-from ui.views import common
+from ui.views import common, layout
+from ui.views import ui_kit as ui
 
 _STATUS_NOTE = {
     ActionStatus.APPROVED: 'Đã duyệt, đang chờ F07 revalidate / Executor.',
@@ -18,13 +23,7 @@ _STATUS_NOTE = {
 }
 
 
-def render() -> None:
-    actor = common.current_actor()
-    if actor is None:
-        st.rerun()
-
-    st.title('📊 Result')
-    common.demo_banner()
+def render_body() -> None:
     try:
         view = common.get_backend().get_result_view(common.token())
     except BackendError as e:
@@ -39,16 +38,19 @@ def render() -> None:
         for col, (status, n) in zip(cols, sorted(view.status_counts.items())):
             col.metric(status, n)
         if view.batch_summaries:
-            st.markdown('**Tổng hợp theo lô / review**')
-            st.dataframe([{'lô / review': k, **{s: n for s, n in sorted(c.items())}} for k, c in view.batch_summaries],
-                         hide_index=True)
+            with ui.card('res_batches'):
+                ui.html(ui.card_head('Tổng hợp theo lô / review', 'bookmark'))
+                st.dataframe([{'lô / review': k, **{s: n for s, n in sorted(c.items())}}
+                              for k, c in view.batch_summaries], hide_index=True)
 
     for av in view.actions:
         a = av.action
-        with st.container(border=True):
-            st.markdown(f'#### {common.md_inline(getattr(a.payload, "title", None) or a.action_id)}')
-            st.markdown(f'{common.status_md(a.status)} · {common.md_code(a.action_id)} · rev {a.revision} · '
-                        f'hash `{a.payload_hash[:16]}…` · nguồn {a.source_feature.value}')
+        with ui.card(f'res_{a.action_id}'):
+            ui.html(f'<div class="tm-proposal__meta">{ui.op_badge(a.operation)}{ui.status_badge(a.status)}'
+                    f'{ui.badge(a.source_feature.value, "indigo")}<span>{ui.esc(a.action_id)} · rev {a.revision} · '
+                    f'hash {ui.esc(a.payload_hash[:16])}…</span></div><div class="tm-card-title" '
+                    f'style="margin:.5rem 0 .6rem">{ui.esc(common.action_title(av))}</div>')
+            ui.html(ui.steps(common.pipeline_steps(av)))
             if a.status == ActionStatus.PENDING_REVIEW:
                 st.warning('⏳ Đang chờ duyệt. Chưa thực thi.')
             elif a.status == ActionStatus.EXPIRED:
@@ -60,7 +62,6 @@ def render() -> None:
             common.render_execution(av.execution)
 
             if av.approvals:
-                st.markdown('**Approval**')
                 st.dataframe([{
                     'approval_id': x.approval_id, 'decision': x.decision.value, 'actor_id (server)': x.actor_id,
                     'role': x.permission_snapshot.taskmate_role, 'revision': x.revision,
@@ -71,27 +72,17 @@ def render() -> None:
             elif a.status == ActionStatus.PENDING_REVIEW:
                 st.caption('Chưa có approval.')
 
-    st.divider()
-    st.markdown('### Trace luồng (EventEnvelope §10.2, in-memory)')
-    st.caption('UI → Agent (agent.run.*, agent.tool.*) → F03 → F07 (f07.validation) → F06 (f06.review) → '
-               'F07 revalidate → Executor (f08.execution). Thư viện trace chung thuộc nhánh khác; đây là bản tạm.')
-    if view.trace_events:
-        st.dataframe([{
-            'thời điểm': common.fmt_dt(e.occurred_at), 'event_type': e.event_type.value, 'run_id': e.run_id,
-            'action_id': e.action_id or '', 'actor': e.actor_ref or '',
-            'tóm tắt': ', '.join(f'{k}={v}' for k, v in e.payload.items()
-                                 if k in ('intent', 'tool_contract', 'phase', 'passed', 'policy_rule_ids', 'decision',
-                                          'result', 'stop_reason', 'wait_state', 'plane_work_item_id', 'status')),
-        } for e in reversed(view.trace_events[-200:])], hide_index=True)
-    else:
-        st.caption('Chưa có sự kiện trace. Gửi một yêu cầu ở trang Chat để bắt đầu.')
+    with ui.card('res_plane_writes'):
+        ui.html(ui.card_head('Work Item đã ghi lên Plane MOCK', 'layers',
+                             sub='Đọc lại qua adapter READ sau khi Executor MOCK ghi (không phải Plane thật).'))
+        rows = [[ui.esc(w.work_item_id), f'<span class="tm-cell-title">{ui.esc(w.title)}</span>', ui.esc(aid),
+                 ui.priority_badge(w.priority), ui.esc(common.fmt_date(w.due_date))] for aid, w in view.plane_writes]
+        ui.html(ui.table(['Plane ID', 'Tiêu đề', 'action_id', 'Priority', 'Hạn chót'], rows,
+                         empty_text='Chưa có Work Item nào được Executor MOCK ghi.'))
 
-    st.markdown('### Nhật ký sandbox (AuditEvent)')
-    if view.audit_events:
-        st.dataframe([{
-            'thời điểm': common.fmt_dt(e.occurred_at), 'event_type': e.event_type, 'actor': e.actor_ref,
-            'action_id': e.action_id or '', 'revision': e.revision if e.revision is not None else '',
-            'result': e.result,
-        } for e in reversed(view.audit_events)], hide_index=True)
-    else:
-        st.caption('Chưa có sự kiện.')
+
+def render() -> None:
+    """Trang độc lập (giữ cho tương thích/test): header chung + thân “Kết quả thực thi”."""
+    actor = common.require_actor()
+    layout.page_header(actor, 'Kết quả thực thi', 'Trạng thái từng action, Execution và read-back (Executor MOCK).')
+    render_body()

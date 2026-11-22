@@ -1,19 +1,37 @@
-"""Trang Trace Viewer — đọc bảng trace_events theo trace_id (qua backend, phạm vi project của phiên).
+"""Trace & Audit — đọc bảng trace_events theo trace_id (qua backend, phạm vi project của phiên) + dòng sự kiện + audit.
 
-Hiển thị theo thứ tự luồng: quyết định tool của Agent → F03 (ứng viên + bằng chứng) → F07 (pass/block +
-policy_rule_id) → HITL (chờ duyệt, APPROVE/REJECT/EDIT) → F08 (các bước, Plane ID, read-back).
-Bảng (st.dataframe) không render Markdown; mọi chuỗi đưa vào markdown/caption/error đều được escape.
+Trace theo yêu cầu, theo thứ tự luồng: quyết định tool của Agent → F03 (ứng viên + bằng chứng) → F07 (pass/block +
+policy_rule_id) → HITL (chờ duyệt, APPROVE/REJECT/EDIT) → F08 (các bước, Plane ID, read-back/đối soát).
+Payload trace chỉ chứa ID, nhãn, số đếm, safe_message — không có token/secret hay chain-of-thought.
+Bảng (st.dataframe) không render Markdown; mọi chuỗi đưa vào markdown/caption/error/HTML đều được escape.
 """
 from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
 
 import streamlit as st
 
 from ui.demo_backend import BackendError, TraceView
-from ui.views import common
+from ui.views import common, layout
+from ui.views import ui_kit as ui
 
 SELECT_KEY = 'tm_trace_select'
 QUERY_KEY = 'tm_trace_query'
 _STEP_ICON = {'SUCCESS': '✅', 'FAILED': '❌', 'UNKNOWN': '❓'}
+# Nhóm sự kiện §10.2 để lọc.
+EVENT_GROUPS = {
+    'Agent run': ('agent.run.started', 'agent.run.finished', 'agent.step', 'agent.llm.usage'),
+    'Tool call/result': ('agent.tool.called', 'agent.tool.result'),
+    'F03 gợi ý': ('f03.recommendation',),
+    'F07 validation': ('f07.validation',),
+    'F06 review': ('f06.review',),
+    'F08 execution': ('f08.execution',),
+}
+TIME_WINDOWS = {'Tất cả': None, '1 giờ qua': timedelta(hours=1), '24 giờ qua': timedelta(hours=24),
+                '7 ngày qua': timedelta(days=7)}
+# Khóa payload an toàn để tóm tắt (không có nội dung tự do ngoài title đã có trong trace).
+_SUMMARY_KEYS = ('intent', 'tool_contract', 'phase', 'passed', 'policy_rule_ids', 'decision', 'result',
+                 'stop_reason', 'wait_state', 'plane_work_item_id', 'status', 'reconciliation_status')
 
 
 def _label(t) -> str:
@@ -28,6 +46,24 @@ def _label(t) -> str:
         flags.append('F08: ' + '/'.join(t.f08_results))
     return f'{common.fmt_dt(t.last_at)} · {t.label[:60]} · {", ".join(flags) or "—"} · {t.trace_id}'
 
+
+def _event_state(e) -> str:
+    """Trạng thái hiển thị của một sự kiện: PASS / BLOCK / PENDING_REVIEW / quyết định / kết quả F08 / —."""
+    p = e.payload
+    if e.event_type.value == 'f07.validation':
+        return 'PASS' if p.get('passed') else 'BLOCK'
+    if e.event_type.value == 'f06.review':
+        return p.get('decision') or p.get('status') or '—'
+    if e.event_type.value == 'f08.execution':
+        return p.get('result') or '—'
+    if e.event_type.value == 'agent.run.finished':
+        return p.get('stop_reason') or p.get('wait_state') or '—'
+    if e.event_type.value == 'agent.tool.result':
+        return p.get('status') or '—'
+    return '—'
+
+
+# ----------------------------------------------------------------------------- tab 1: trace theo yêu cầu
 
 def _section_tools(v: TraceView) -> None:
     st.subheader('1. Agent — quyết định gọi tool')
@@ -110,29 +146,21 @@ def _section_f08(v: TraceView) -> None:
     st.caption('Adapter MOCK: ghi vào Plane giả lập trong bộ nhớ, không phải Plane thật.')
 
 
-def render() -> None:
-    actor = common.current_actor()
-    if actor is None:
-        st.rerun()
-    backend = common.get_backend()
-
-    st.title('🔎 Trace Viewer')
-    common.demo_banner()
-    st.caption('Đọc bảng trace_events theo trace_id (EventEnvelope §10.2). Chỉ thấy trace của project trong phiên.')
-
+def _trace_tab(backend) -> None:
     try:
         traces = backend.list_traces(common.token())
     except BackendError as e:
         common.handle_error(e)
         return
     if not traces:
-        st.info('Chưa có trace nào. Gửi một yêu cầu ở trang Chat để bắt đầu.')
+        st.info('Chưa có trace nào. Gửi một yêu cầu ở AI Workspace để bắt đầu.')
         return
 
     by_id = {t.trace_id: t for t in traces}
-    chosen = st.selectbox('Chọn trace (mới nhất trước)', list(by_id), format_func=lambda i: _label(by_id[i]),
+    c1, c2 = st.columns([2, 1])
+    chosen = c1.selectbox('Chọn trace (mới nhất trước)', list(by_id), format_func=lambda i: _label(by_id[i]),
                           key=SELECT_KEY)
-    query = st.text_input('Hoặc nhập trace_id / action_id', key=QUERY_KEY).strip()
+    query = c2.text_input('Hoặc nhập trace_id / action_id', key=QUERY_KEY).strip()
     trace_id = chosen
     if query:
         trace_id = backend.trace_for_action(common.token(), query) if query.startswith('act-') else query
@@ -146,25 +174,105 @@ def render() -> None:
         return
 
     s = view.summary
-    st.markdown(f'**Trace** {common.md_code(view.trace_id)} — {common.md_inline(s.label)}')
-    st.caption(f'{common.fmt_dt(s.started_at)} → {common.fmt_dt(s.last_at)} · action: '
-               + (', '.join(common.md_code(a) for a in s.action_ids) or '—'))
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric('Sự kiện', s.event_count)
-    c2.metric('Tool call', s.counts.get('agent.tool.called', 0))
-    c3.metric('F07 chặn', sum(1 for x in view.f07 if not x['passed']))
-    c4.metric('Quyết định HITL', len(s.hitl_decisions))
-    c5.metric('F08', ', '.join(s.f08_results) or '—')
+    with ui.card('trace_summary'):
+        flags = ''.join([ui.badge('F07 chặn', 'red') if s.f07_blocked else '',
+                         ui.badge('Chờ duyệt', 'orange') if s.waiting_review else '',
+                         *[ui.status_badge(d) for d in s.hitl_decisions], *[ui.status_badge(r) for r in s.f08_results]])
+        ui.html(f'<div class="tm-card-head"><div class="tm-card-title">{ui.icon("activity", size=22)}'
+                f'<span>{ui.esc(s.label)}</span></div><div class="tm-proposal__meta">{flags}</div></div>')
+        st.caption(f'Trace {common.md_code(view.trace_id)} · {common.fmt_dt(s.started_at)} → {common.fmt_dt(s.last_at)} '
+                   '· action: ' + (', '.join(common.md_code(a) for a in s.action_ids) or '—'))
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric('Sự kiện', s.event_count)
+        c2.metric('Tool call', s.counts.get('agent.tool.called', 0))
+        c3.metric('F07 chặn', sum(1 for x in view.f07 if not x['passed']))
+        c4.metric('Quyết định HITL', len(s.hitl_decisions))
+        c5.metric('F08', ', '.join(s.f08_results) or '—')
 
-    _section_tools(view)
-    _section_f03(view)
-    _section_f07(view)
-    _section_hitl(view)
-    _section_f08(view)
+    for i, section in enumerate((_section_tools, _section_f03, _section_f07, _section_hitl, _section_f08), 1):
+        with ui.card(f'trace_sec{i}'):
+            section(view)
 
-    with st.expander(f'Sự kiện gốc ({len(view.events)})'):
+    with st.expander(f'Sự kiện gốc ({len(view.events)})', icon=':material/list:'):
         st.dataframe([{
             'thời điểm': common.fmt_dt(e.occurred_at), 'event_type': e.event_type.value, 'run_id': e.run_id,
             'action_id': e.action_id or '', 'actor': e.actor_ref or '',
             'payload': ', '.join(sorted(e.payload)),
         } for e in view.events], hide_index=True)
+
+
+# ----------------------------------------------------------------------------- tab 2–3: dòng sự kiện + audit
+
+def _since(window: str) -> datetime | None:
+    delta = TIME_WINDOWS.get(window)
+    return datetime.now(timezone.utc) - delta if delta else None
+
+
+def _events_tab(res) -> None:
+    c1, c2, c3 = st.columns([2, 1.2, 1])
+    groups = c1.multiselect('Loại sự kiện', list(EVENT_GROUPS), key='tm_ev_groups',
+                            placeholder='Tất cả loại sự kiện')
+    states = sorted({_event_state(e) for e in res.trace_events} - {'—'})
+    state = c2.selectbox('Trạng thái', ['Tất cả', *states], key='tm_ev_state')
+    window = c3.selectbox('Thời gian', list(TIME_WINDOWS), key='tm_ev_window')
+    allowed = {t for g in groups for t in EVENT_GROUPS[g]} if groups else None
+    since = _since(window)
+    rows = []
+    for e in reversed(res.trace_events):
+        st_ = _event_state(e)
+        if allowed is not None and e.event_type.value not in allowed:
+            continue
+        if state != 'Tất cả' and st_ != state:
+            continue
+        if since is not None and e.occurred_at < since:
+            continue
+        rows.append({'thời điểm': common.fmt_dt(e.occurred_at), 'event_type': e.event_type.value, 'trạng thái': st_,
+                     'action_id': e.action_id or '', 'trace_id': e.trace_id, 'actor': e.actor_ref or '',
+                     'tóm tắt': ', '.join(f'{k}={v}' for k, v in e.payload.items() if k in _SUMMARY_KEYS)})
+    st.caption(f'{len(rows)}/{len(res.trace_events)} sự kiện (EventEnvelope §10.2, tối đa 500 gần nhất). '
+               'Agent run, tool call/result, F03, F07, F06 và F08 (gồm read-back/đối soát).')
+    if rows:
+        st.dataframe(rows, hide_index=True)
+    else:
+        ui.html(ui.empty('Không có sự kiện khớp bộ lọc', 'Đổi bộ lọc hoặc gửi yêu cầu ở AI Workspace.'))
+
+
+def _audit_tab(res) -> None:
+    types = sorted({e.event_type for e in res.audit_events})
+    c1, c2, c3 = st.columns([2, 1.2, 1])
+    chosen = c1.multiselect('Loại audit', types, key='tm_audit_types', placeholder='Tất cả loại audit')
+    q = c2.text_input('Kết quả chứa', key='tm_audit_q').strip().lower()
+    window = c3.selectbox('Thời gian', list(TIME_WINDOWS), key='tm_audit_window')
+    since = _since(window)
+    rows = [{'thời điểm': common.fmt_dt(e.occurred_at), 'event_type': e.event_type, 'actor': e.actor_ref,
+             'action_id': e.action_id or '', 'revision': e.revision if e.revision is not None else '',
+             'result': e.result}
+            for e in reversed(res.audit_events)
+            if (not chosen or e.event_type in chosen) and (not q or q in e.result.lower())
+            and (since is None or e.occurred_at >= since)]
+    st.caption(f'{len(rows)}/{len(res.audit_events)} sự kiện audit (append-only; reset sandbox không xóa audit).')
+    if rows:
+        st.dataframe(rows, hide_index=True)
+    else:
+        ui.html(ui.empty('Không có audit khớp bộ lọc', ''))
+
+
+def render() -> None:
+    actor = common.require_actor()
+    backend = common.get_backend()
+    layout.page_header(actor, 'Trace & Audit',
+                       'Agent run, tool call/result, F03, F07, quyết định phê duyệt, thực thi, đối soát và audit — '
+                       'chỉ trong dự án của phiên.')
+    try:
+        res = backend.get_result_view(common.token())
+    except BackendError as e:
+        common.handle_error(e)
+        return
+    t_trace, t_events, t_audit = st.tabs(['Trace theo yêu cầu', f'Dòng sự kiện ({len(res.trace_events)})',
+                                          f'Audit log ({len(res.audit_events)})'])
+    with t_trace:
+        _trace_tab(backend)
+    with t_events:
+        _events_tab(res)
+    with t_audit:
+        _audit_tab(res)

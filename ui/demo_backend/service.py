@@ -240,6 +240,25 @@ class ResultView:
         return next((av for av in self.actions if av.action.action_id == action_id), None)
 
 
+@dataclass(frozen=True)
+class WorkItemsView:
+    """Ảnh chụp READ-only của Plane MOCK cho trang Work Items / Dashboard (đọc qua adapter READ, không ghi).
+
+    `read_complete=False` nghĩa là một tool READ trả thiếu trang: UI không được kết luận "không có" từ dữ liệu này."""
+    actor: ActorContext
+    items: list[WorkItemSummary]
+    states: list[tuple[str, str]]          # (state_id, tên) theo thứ tự Plane
+    done_state_ids: frozenset[str]         # trạng thái kết thúc (Done/Cancelled) theo seed Plane MOCK
+    members: dict[str, str]                # member_id -> tên hiển thị (mọi member, kể cả guest)
+    assignable_members: list[tuple[str, str]]  # (member_id, tên) — active + eligible
+    cycles: list[tuple[str, str]]          # (cycle_id, tên)
+    labels: dict[str, str]                 # label_id -> tên
+    read_complete: bool
+    provenance: str
+    fetched_at: datetime
+    created_by_action: dict[str, str] = field(default_factory=dict)   # work_item_id -> action_id (Executor MOCK)
+
+
 # ----------------------------------------------------------------------------- trạng thái sandbox
 
 @dataclass
@@ -984,6 +1003,35 @@ class DemoBackend:
                       if (w := reader.get_work_item(actor.project_id, wid)) is not None]
         return ResultView(actor=actor, actions=views, status_counts=dict(counts), audit_events=audit,
                           trace_events=trace, batch_summaries=batches, plane_writes=writes)
+
+    # ------------------------------------------------------------------ Work Items (READ-only)
+
+    def get_work_items_view(self, token: str | None) -> WorkItemsView:
+        """Đọc Work Item / member / cycle / label của project trong phiên qua adapter READ của Plane MOCK.
+
+        Chỉ đọc: không có đường ghi nào ở đây. Mọi thay đổi Work Item phải là ProposedAction đi qua
+        F07 → F06 → F07 → F08 (UI không gọi writer)."""
+        actor, _ = self._ctx(token)
+        pid = actor.project_id
+        with self._lock:
+            store = self._state[pid].svc.store
+            reader = store.reader()
+            items = reader.search_work_items(pid)
+            members = reader.list_members(pid)
+            cycles = reader.list_cycles(pid)
+            labels = reader.list_labels(pid)
+            states = [(s.id, s.name) for s in store.states]
+            done = frozenset(store.done_state_ids)
+            created = {wid: aid for aid, wid in store.client_refs.items()}
+        pages = (items, members, cycles, labels)
+        return WorkItemsView(
+            actor=actor, items=list(items.items), states=states, done_state_ids=done,
+            members={m.member_id: m.display_name for m in members.items},
+            assignable_members=[(m.member_id, m.display_name) for m in members.items
+                                if m.status == 'active' and m.eligible],
+            cycles=[(c.id, c.name) for c in cycles.items], labels={x.id: x.name for x in labels.items},
+            read_complete=all(p.complete for p in pages), provenance=items.provenance or '—',
+            fetched_at=items.fetched_at, created_by_action=created)
 
     # ------------------------------------------------------------------ Trace Viewer
 

@@ -1,0 +1,32 @@
+# Theme TaskMate AI — design tokens khớp ui/views/theme.py (Dashboard reference).
+# Streamlit >= 1.46 đọc file này vì nằm cạnh main script (ui/app.py), nên `streamlit run ui/app.py` từ gốc repo
+# vẫn áp dụng. Phần còn lại (card, KPI, sidebar menu...) do CSS trong ui/views/theme.py đảm nhận.
+
+[theme]
+base = "light"
+primaryColor = "#5145D9"
+backgroundColor = "#F7F8FC"
+secondaryBackgroundColor = "#F1F3FA"
+textColor = "#171936"
+linkColor = "#4F46E5"
+borderColor = "#E6E8F2"
+showWidgetBorder = true
+baseRadius = "12px"
+baseFontSize = 15
+# Inter hỗ trợ đầy đủ tiếng Việt. Không có mạng → rơi về sans-serif hệ thống.
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap, sans-serif"
+headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap, sans-serif"
+
+[theme.sidebar]
+backgroundColor = "#1C1B4B"
+secondaryBackgroundColor = "#26265C"
+textColor = "#E6E7F7"
+borderColor = "#2E2E68"
+primaryColor = "#7C6CF2"
+
+[client]
+toolbarMode = "minimal"
+showSidebarNavigation = false
+
+[browser]
+gatherUsageStats = false

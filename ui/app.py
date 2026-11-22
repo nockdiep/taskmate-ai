@@ -1,4 +1,5 @@
-"""TaskMate AI — Streamlit UI demo (Nhánh 4): Chat / Review / Result / Trace Viewer nối service MOCK.
+"""TaskMate AI — Streamlit UI demo (Nhánh 4): Dashboard / AI Workspace / Phê duyệt / Work Items / Trace & Audit /
+Cài đặt demo, nối service MOCK.
 
 Chạy từ thư mục gốc repo:
     streamlit run ui/app.py
@@ -18,23 +19,44 @@ if str(ROOT) not in sys.path:
 
 import streamlit as st  # noqa: E402
 
-from ui.views import chat, common, login, result, review, trace  # noqa: E402
+from ui.views import (  # noqa: E402
+    chat,
+    common,
+    dashboard,
+    layout,
+    login,
+    proposal,
+    review,
+    settings,
+    theme,
+    trace,
+    work_items,
+)
 
-st.set_page_config(page_title='TaskMate AI — Demo', page_icon='✅', layout='wide')
+st.set_page_config(page_title='TaskMate AI', page_icon='✨', layout='wide', initial_sidebar_state='auto')
+theme.inject_css()
+
+_RENDER = {
+    'dashboard': dashboard.render, 'chat': chat.render, 'review': review.render,
+    'work_items': work_items.render, 'trace': trace.render, 'settings': settings.render,
+}
 
 actor = common.current_actor()
 if actor is None:
     common.set_pages({})
-    nav = st.navigation([st.Page(login.render, title='Chọn actor (sandbox)', icon='🔑', url_path='login')])
+    layout.render_login_sidebar()
+    nav = st.navigation([st.Page(login.render, title='Đăng nhập sandbox', icon=':material/login:', url_path='login')],
+                        position='hidden')
 else:
-    pages = {
-        'chat': st.Page(chat.render, title='Chat', icon='💬', url_path='chat', default=True),
-        'review': st.Page(review.render, title='Review', icon='📝', url_path='review'),
-        'result': st.Page(result.render, title='Result', icon='📊', url_path='result'),
-        'trace': st.Page(trace.render, title='Trace Viewer', icon='🔎', url_path='trace'),
-    }
+    pages = {key: st.Page(_RENDER[key], title=title, icon=f':material/{icon}:', url_path=key,
+                          default=(key == 'dashboard'))
+             for key, title, icon in layout.NAV}
+    # Trang chi tiết đề xuất: có trong navigation (điều hướng thật, giữ session) nhưng không hiện trên menu.
+    pages['proposal'] = st.Page(proposal.render, title='Chi tiết đề xuất', icon=':material/description:',
+                                url_path='proposal')
     common.set_pages(pages)  # registry theo phiên (st.session_state), không dùng biến module chung
-    common.render_sidebar(actor)
-    nav = st.navigation({'TaskMate': list(pages.values())})
+    nav = st.navigation(list(pages.values()), position='hidden')
+    current = next((k for k, p in pages.items() if p.title == nav.title), None)
+    layout.render_sidebar(actor, current)
 
 nav.run()

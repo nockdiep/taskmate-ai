@@ -1,9 +1,10 @@
-"""Trang Review (F06) — hiển thị proposal theo lô, F03 top 3, và quyết định TỪNG action: duyệt / từ chối / sửa.
+"""Phê duyệt (F06) — proposal theo lô, F03 top 3, quyết định TỪNG action: duyệt / từ chối / sửa; kết quả thực thi.
 
 - "Duyệt tất cả" chỉ là phím tắt: gửi nhiều quyết định APPROVE trong một submission; backend tạo Approval riêng
   cho từng action với payload_hash của chính action đó (§6.3). Không có hash chung cho cả lô.
 - Body gửi đi KHÔNG có actor_id; backend tự lấy actor từ session token.
-- UI không gọi Plane: APPROVE → backend F07 revalidate → Executor (mock).
+- UI không gọi Plane: APPROVE → backend F07 revalidate → Executor (mock). REJECT không ghi. EDIT → revision mới,
+  approval cũ mất hiệu lực, phải duyệt lại. Không hiển thị thành công trước khi Executor trả kết quả.
 """
 from __future__ import annotations
 
@@ -24,11 +25,16 @@ from shared.models import (
     ReviewDecisionItem,
 )
 from ui.demo_backend import ActionView, BackendError, EditOptions, ReviewGroup
-from ui.views import common
+from ui.views import common, layout, result
+from ui.views import ui_kit as ui
 
 LAST_RESPONSE_KEY = 'tm_last_review_response'
 NO_VALUE = '__none__'
 _PRIORITY_OPTIONS = [NO_VALUE, *[p.value for p in Priority]]
+SUBMIT_LABEL = 'Gửi quyết định'
+EDIT_SAVE_LABEL = 'Lưu bản sửa (EDIT)'
+SPOOF_LABEL = 'Gửi request giả mạo'
+BATCH_CONFIRM_LABEL = 'Tôi đã xem nội dung từng action'
 
 
 def _submission_id(key_suffix: str) -> str:
@@ -61,24 +67,24 @@ def _item(av: ActionView, decision: ReviewDecision, edited=None) -> ReviewDecisi
 
 def _render_status(group: ReviewGroup) -> None:
     rr = group.review
-    c1, c2, c3, c4 = st.columns(4)
-    c1.markdown(f'Review  \n{common.status_md(rr.status)}')
-    c2.markdown(f'Lô  \n{common.md_code(rr.batch_id or "—")}')
-    c3.markdown(f'Số action  \n**{len(rr.action_ids)}**')
-    c4.markdown(f'Hết hạn  \n{common.fmt_dt(rr.expires_at)}')
-
+    kind = f'Lô {rr.batch_id}' if rr.batch_id else 'Đề xuất đơn'
+    ui.html(f'<div class="tm-card-head"><div class="tm-card-title">{ui.icon("bookmark", size=22)}'
+            f'<span>{ui.esc(kind)}</span></div>{ui.status_badge(rr.status)}</div>'
+            f'<div class="tm-status-row"><span>Review <b>{ui.esc(rr.review_request_id)}</b></span>'
+            f'<span>Số action <b>{len(rr.action_ids)}</b></span>'
+            f'<span>Hết hạn <b>{ui.esc(common.fmt_dt(rr.expires_at))}</b></span>'
+            f'<span>Thread <b>{ui.esc(rr.thread_id)}</b></span></div>')
     if rr.status == 'PENDING':
         pending = sum(av.action.status == ActionStatus.PENDING_REVIEW for av in group.actions)
         st.warning(f'⏳ **Đang chờ duyệt (PENDING_REVIEW)** — {pending}/{len(group.actions)} action, '
                    f'{common.fmt_remaining(rr.expires_at)} (D20: 24h). Chưa action nào được ghi khi chưa duyệt.')
     elif rr.status == 'COMPLETED':
-        st.success('Review đã có quyết định cho mọi action. Xem kết quả ở trang Result.')
+        st.success('Review đã có quyết định cho mọi action. Xem tab “Kết quả thực thi”.')
     elif rr.status == 'EXPIRED':
         st.error('Review đã hết hạn — cần tạo review mới.')
     else:
         st.info(f'Review ở trạng thái {rr.status}.')
-    st.caption(f'Tóm tắt: {common.md_inline(rr.review_summary)}  ·  phát hành {common.fmt_dt(rr.issued_at)}  ·  '
-               f'thread {common.md_code(rr.thread_id)}')
+    st.caption(f'Tóm tắt: {common.md_inline(rr.review_summary)}  ·  phát hành {common.fmt_dt(rr.issued_at)}')
 
 
 def _render_batch_bar(group: ReviewGroup) -> None:
@@ -87,39 +93,38 @@ def _render_batch_bar(group: ReviewGroup) -> None:
     if group.review.status != 'PENDING' or len(pending) < 2:
         return
     ids = group.decidable_ids
-    with st.container(border=True):
-        st.markdown(f'**Duyệt theo lô** — bạn đủ quyền duyệt **{len(ids)}/{len(pending)}** action đang chờ.')
-        if not ids:
-            st.caption('Không có action nào bạn đủ quyền duyệt. Action cần Owner sẽ chờ Owner (§6.3).')
+    st.markdown(f'**Duyệt theo lô** — bạn đủ quyền duyệt **{len(ids)}/{len(pending)}** action đang chờ.')
+    if not ids:
+        st.caption('Không có action nào bạn đủ quyền duyệt. Action cần Owner sẽ chờ Owner (§6.3).')
+        return
+    rr_id = group.review.review_request_id
+    # Snapshot (action_id, revision, payload_hash) ĐANG hiển thị. Khi bấm nút, Streamlit chạy lại script và
+    # đọc view MỚI từ backend; quyết định phải gắn với snapshot của lần hiển thị TRƯỚC (thứ người dùng đã xem),
+    # không phải revision mới do phiên khác vừa sửa (§6.1, D25: APPROVE khớp revision/hash được xem).
+    current = [[av.action.action_id, av.action.revision, av.action.payload_hash]
+               for av in pending if av.action.action_id in ids]
+    seen_key = f'tm_batch_seen_{rr_id}'
+    seen = st.session_state.get(seen_key)
+    st.session_state[seen_key] = current
+    digest = sha256_hex(canonical_json(current))
+    with st.form(key=f'tm_batch_form_{rr_id}_{digest}', border=True):
+        st.caption('Sẽ gửi MỘT submission gồm các quyết định APPROVE riêng cho: '
+                   + ', '.join(common.md_code(i) for i in ids)
+                   + '. Mỗi action có Approval và payload_hash riêng; action còn lại vẫn chờ.')
+        # Khóa gắn với nội dung: nội dung lô đổi → ô xác nhận trở về chưa tick, phải xác nhận lại.
+        confirm = st.checkbox(BATCH_CONFIRM_LABEL, key=f'tm_batch_confirm_{rr_id}_{digest}')
+        go = st.form_submit_button(f'✅ Duyệt tất cả ({len(ids)})', type='primary')
+    if seen is not None and seen != current:
+        st.error('Nội dung lô đã thay đổi kể từ khi bạn xem. Hãy xem lại các action và xác nhận lại.')
+        return
+    if go and seen == current:
+        if not confirm:
+            st.error('Hãy tick xác nhận đã xem từng action trước khi duyệt cả lô.')
             return
-        rr_id = group.review.review_request_id
-        # Snapshot (action_id, revision, payload_hash) ĐANG hiển thị. Khi bấm nút, Streamlit chạy lại script và
-        # đọc view MỚI từ backend; quyết định phải gắn với snapshot của lần hiển thị TRƯỚC (thứ người dùng đã xem),
-        # không phải revision mới do phiên khác vừa sửa (§6.1, D25: APPROVE khớp revision/hash được xem).
-        current = [[av.action.action_id, av.action.revision, av.action.payload_hash]
-                   for av in pending if av.action.action_id in ids]
-        seen_key = f'tm_batch_seen_{rr_id}'
-        seen = st.session_state.get(seen_key)
-        st.session_state[seen_key] = current
-        digest = sha256_hex(canonical_json(current))
-        with st.form(key=f'tm_batch_form_{rr_id}_{digest}', border=False):
-            st.caption('Sẽ gửi MỘT submission gồm các quyết định APPROVE riêng cho: '
-                       + ', '.join(common.md_code(i) for i in ids)
-                       + '. Mỗi action có Approval và payload_hash riêng; action còn lại vẫn chờ.')
-            # Khóa gắn với nội dung: nội dung lô đổi → ô xác nhận trở về chưa tick, phải xác nhận lại.
-            confirm = st.checkbox('Tôi đã xem nội dung từng action', key=f'tm_batch_confirm_{rr_id}_{digest}')
-            go = st.form_submit_button(f'✅ Duyệt tất cả ({len(ids)})', type='primary')
-        if seen is not None and seen != current:
-            st.error('Nội dung lô đã thay đổi kể từ khi bạn xem. Hãy xem lại các action và xác nhận lại.')
-            return
-        if go and seen == current:
-            if not confirm:
-                st.error('Hãy tick xác nhận đã xem từng action trước khi duyệt cả lô.')
-                return
-            items = [ReviewDecisionItem(action_id=aid, decision=ReviewDecision.APPROVE, revision=rev,
-                                        reviewed_payload_hash=h) for aid, rev, h in seen]
-            key = f'batch_{rr_id}_{digest}'
-            _submit(rr_id, items, key)
+        items = [ReviewDecisionItem(action_id=aid, decision=ReviewDecision.APPROVE, revision=rev,
+                                    reviewed_payload_hash=h) for aid, rev, h in seen]
+        key = f'batch_{rr_id}_{digest}'
+        _submit(rr_id, items, key)
 
 
 # ----------------------------------------------------------------------------- quyết định từng action
@@ -132,8 +137,8 @@ def _render_decision_form(rr_id: str, av: ActionView) -> None:
                             format_func=lambda d: common.DECISION_LABEL[d.value], label_visibility='collapsed',
                             key=f'tm_decision_{a.action_id}_{a.revision}')
         st.caption(f'Sẽ gửi kèm revision **{a.revision}** và hash `{a.payload_hash[:16]}…` bạn đang xem. '
-                   'Duyệt → backend F07 revalidate → Executor (MOCK) ghi và read-back.')
-        submitted = st.form_submit_button('Gửi quyết định', type='primary', disabled=not av.can_decide)
+                   'Duyệt → backend F07 revalidate → Executor (MOCK) ghi và read-back. Từ chối → không ghi.')
+        submitted = st.form_submit_button(SUBMIT_LABEL, type='primary', disabled=not av.can_decide)
     if not av.can_decide:
         st.caption('Nút bị khóa vì vai trò hiện tại không đủ cho action này. Hãy “Đổi actor” sang người có quyền.')
     if submitted:
@@ -165,7 +170,7 @@ def _render_edit_form(rr_id: str, av: ActionView, opts: EditOptions) -> None:
         return
     p = a.payload
     k = f'tm_edit_{a.action_id}_{a.revision}'
-    with st.expander('✏️ Sửa đề xuất (EDIT → revision mới, phải duyệt lại)'):
+    with st.expander('Sửa đề xuất (EDIT → revision mới, phải duyệt lại)', icon=':material/edit:'):
         if not av.can_decide:
             st.caption('Bạn không đủ quyền sửa action này.')
             return
@@ -189,8 +194,9 @@ def _render_edit_form(rr_id: str, av: ActionView, opts: EditOptions) -> None:
             cycle = c2.selectbox('Cycle', c_order, index=c_order.index(p.cycle_id or NO_VALUE)
                                  if (p.cycle_id or NO_VALUE) in c_order else 0,
                                  format_func=lambda x: c_labels[x], key=f'{k}_cycle')
-            st.caption('Sửa không làm giảm mức duyệt cần thiết (§6.2: không hạ priority/bỏ Cycle để né duyệt).')
-            saved = st.form_submit_button('Lưu bản sửa (EDIT)')
+            st.caption('EDIT tăng revision, tạo payload_hash mới, F07 kiểm tra lại và làm mất hiệu lực approval cũ. '
+                       'Sửa không làm giảm mức duyệt cần thiết (§6.2: không hạ priority/bỏ Cycle để né duyệt).')
+            saved = st.form_submit_button(EDIT_SAVE_LABEL)
         if saved:
             try:
                 edited = CreateWorkItemPayload(
@@ -207,10 +213,10 @@ def _render_edit_form(rr_id: str, av: ActionView, opts: EditOptions) -> None:
 
 
 def _render_spoof_demo(rr_id: str, av: ActionView) -> None:
-    with st.expander('🛡️ Thử giả mạo: gửi body có actor_id của người khác'):
+    with st.expander('Thử giả mạo: gửi body có actor_id của người khác', icon=':material/shield:'):
         st.caption('Mô phỏng một client sửa request để mạo danh Owner. Backend phải từ chối vì '
                    'ReviewDecisionInput không có trường actor_id (extra=forbid) và actor chỉ lấy từ session.')
-        if st.button('Gửi request giả mạo', key=f'spoof_{av.action.action_id}_{av.action.revision}'):
+        if st.button(SPOOF_LABEL, key=f'spoof_{av.action.action_id}_{av.action.revision}'):
             forged = {
                 'review_request_id': rr_id,
                 'submission_id': str(uuid.uuid4()),
@@ -225,6 +231,20 @@ def _render_spoof_demo(rr_id: str, av: ActionView) -> None:
             except BackendError as e:
                 st.success('Backend đã từ chối như mong đợi.')
                 common.handle_error(e)
+
+
+def _render_revisions(av: ActionView) -> None:
+    """Lịch sử quyết định/revision của action (Approval: APPROVE/REJECT/EDIT; actor lấy từ server session)."""
+    if not av.approvals:
+        return
+    rows = []
+    for apv in av.approvals:
+        state = 'đã dùng' if apv.consumed_at else ('mất hiệu lực' if apv.invalidated_at else '—')
+        rows.append([ui.status_badge(apv.decision.value), f'rev {apv.revision}', ui.esc(apv.actor_id),
+                     ui.esc(common.fmt_dt(apv.decided_at)), ui.esc(apv.reviewed_payload_hash[:16] + '…'),
+                     ui.esc(state)])
+    with st.expander(f'Lịch sử quyết định / revision ({len(av.approvals)})', icon=':material/history:'):
+        ui.html(ui.table(['Quyết định', 'Revision', 'Actor (server)', 'Lúc', 'Hash đã xem', 'Approval'], rows))
 
 
 # ----------------------------------------------------------------------------- trang
@@ -252,30 +272,43 @@ def _render_last_response() -> None:
                    'Executor MOCK). Chưa nối LangGraph Command(resume) thật.')
 
 
-def _render_group(group: ReviewGroup, opts: EditOptions) -> None:
+def _render_group(group: ReviewGroup, opts: EditOptions, ctx: str) -> None:
     rr_id = group.review.review_request_id
-    _render_status(group)
-    _render_batch_bar(group)
+    with ui.card(f'{ctx}_rr_{rr_id}'):
+        _render_status(group)
+        _render_batch_bar(group)
     for av in group.actions:
-        common.render_action_card(av)
-        common.render_recommendation(av.recommendation)
-        if group.review.status == 'PENDING' and av.action.status == ActionStatus.PENDING_REVIEW:
-            _render_decision_form(rr_id, av)
-            _render_edit_form(rr_id, av, opts)
-            _render_spoof_demo(rr_id, av)
-        common.render_execution(av.execution)
-        for apv in av.approvals:
-            st.caption(f'Đã quyết định: **{apv.decision.value}** (rev {apv.revision}) bởi {common.md_code(apv.actor_id)} '
-                       f'(từ server session) lúc {common.fmt_dt(apv.decided_at)}')
+        with ui.card(f'{ctx}_act_{av.action.action_id}'):
+            common.render_action_card(av)
+            ui.html(ui.steps(common.pipeline_steps(av)))
+            common.render_recommendation(av.recommendation)
+            if group.review.status == 'PENDING' and av.action.status == ActionStatus.PENDING_REVIEW:
+                _render_decision_form(rr_id, av)
+                _render_edit_form(rr_id, av, opts)
+                _render_spoof_demo(rr_id, av)
+            common.render_execution(av.execution)
+            _render_revisions(av)
+
+
+def _summary(view, pending_groups) -> None:
+    pending = [av for g in pending_groups for av in g.actions if av.action.status == ActionStatus.PENDING_REVIEW]
+    decidable = sum(len(g.decidable_ids) for g in pending_groups)
+    done = sum(1 for g in view.groups for av in g.actions if av.action.status != ActionStatus.PENDING_REVIEW)
+    owner = sum(1 for av in pending if av.required_role.value != 'MEMBER')
+    cards = [('Chờ phê duyệt', len(pending), 'orange', 'clock', 'action PENDING_REVIEW'),
+             ('Bạn đủ quyền duyệt', decidable, 'blue', 'check', 'theo vai trò hiện tại (backend kiểm tra lại)'),
+             ('Cần Owner', owner, 'violet', 'user', 'vai trò duyệt OWNER / AUTHORIZED_ROLE'),
+             ('Đã có quyết định', done, 'green', 'shield', 'đã duyệt / từ chối / vô hiệu / hết hạn')]
+    with st.container(key='tm_kpi_row'):
+        for col, (label, value, tone, icon_name, meta) in zip(st.columns(4, gap='medium'), cards):
+            with col:
+                ui.html(ui.kpi_card(label=label, value=value, tone=tone, icon_name=icon_name, meta=ui.esc(meta)))
 
 
 def render() -> None:
-    actor = common.current_actor()
-    if actor is None:
-        st.rerun()
-
-    st.title('📝 Review')
-    common.demo_banner()
+    actor = common.require_actor()
+    layout.page_header(actor, 'Phê duyệt',
+                       'F06 — duyệt / từ chối / sửa từng action. Proposal → F07 → F06 → F07 revalidate → F08 → read-back.')
     try:
         view = common.get_backend().get_review_view(common.token())
     except BackendError as e:
@@ -285,18 +318,18 @@ def render() -> None:
     _render_last_response()
     pending = [g for g in view.groups if g.review.status == 'PENDING']
     done = [g for g in view.groups if g.review.status != 'PENDING']
-    if not pending:
-        st.info('Project này không có đề xuất nào đang chờ duyệt.')
-    for g in pending:
-        st.divider()
-        _render_group(g, view.edit_options)
-    if done:
-        st.divider()
-        st.markdown(f'### Review đã xong ({len(done)})')
-        st.caption('Các review dưới đây không còn action chờ duyệt (kết quả chi tiết ở trang Result).')
+    _summary(view, pending)
+    t_pending, t_done, t_result = st.tabs([f'Chờ phê duyệt ({len(pending)})', f'Đã xử lý ({len(done)})',
+                                           'Kết quả thực thi'])
+    with t_pending:
+        if not pending:
+            st.info('Project này không có đề xuất nào đang chờ duyệt.')
+        for g in pending:
+            _render_group(g, view.edit_options, 'p')
+    with t_done:
+        if not done:
+            ui.html(ui.empty('Chưa có review hoàn tất', 'Review đã có quyết định cho mọi action sẽ hiện ở đây.'))
         for g in done:
-            with st.container(border=True):   # không dùng expander: thẻ action bên trong đã có expander
-                _render_group(g, view.edit_options)
-
-    if 'result' in common.pages():
-        st.page_link(common.pages()['result'], label='Xem trang Result →', icon='📊')
+            _render_group(g, view.edit_options, 'd')
+    with t_result:
+        result.render_body()

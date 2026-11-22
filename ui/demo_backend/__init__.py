@@ -15,6 +15,7 @@ from .service import (
     ResultView,
     ReviewGroup,
     ReviewView,
+    WorkItemsView,
     can_reset_sandbox,
     request_fingerprint,
     role_satisfies,
@@ -25,7 +26,8 @@ from .trace_view import TraceView
 __all__ = [
     'DEFAULT_FIXTURE_PATH', 'DemoFixture', 'load_fixture',
     'ActionView', 'BackendError', 'ClarificationView', 'DemoBackend', 'EditOptions', 'LoginOption',
-    'RecommendationView', 'ResetScope', 'ResultView', 'ReviewGroup', 'ReviewView', 'can_reset_sandbox',
+    'RecommendationView', 'ResetScope', 'ResultView', 'ReviewGroup', 'ReviewView', 'WorkItemsView',
+    'can_reset_sandbox',
     'request_fingerprint', 'role_satisfies',
     'ActorContext', 'SandboxSessionStore', 'TraceView',
 ]

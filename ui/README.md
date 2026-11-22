@@ -1,4 +1,9 @@
-# UI demo — Chat / Review / Result / Trace Viewer nối service mock (Nhánh 4)
+# UI demo — Dashboard / AI Workspace / Phê duyệt / Work Items / Trace & Audit / Cài đặt demo (Nhánh 4)
+
+> Giao diện dùng **một design system chung** (theo ảnh Dashboard reference): `views/theme.py` (design tokens +
+> CSS), `views/ui_kit.py` (KPI card, badge, bảng, donut, timeline, stepper — escape mọi dữ liệu không tin cậy),
+> `views/layout.py` (sidebar navy + menu + hộp Demo Mock, header với dự án/tài khoản), `ui/.streamlit/config.toml`
+> (theme Streamlit, font Inter). Chuyển trang chỉ đổi nội dung chính; sidebar/header/card giữ nguyên.
 
 > ⚠️ **Mô phỏng cho demo — MOCK.** Đăng nhập = chọn actor/project trong sandbox phía server (KHÔNG phải
 > xác thực/RBAC production). Agent F05, F03, F07, Executor F08 và Plane đều là **mock trong `ui/services/`**:
@@ -58,14 +63,14 @@ Sinh lại từ file Excel (chỉ cần `openpyxl` lúc sinh): `python ui/mock/b
 ## Kịch bản demo MiniShop (5–7 phút)
 
 1. Đăng nhập **Nguyễn Thu Hà — MEMBER** (project MiniShop).
-2. **Chat**:
+2. **AI Workspace**:
    - `Tạo task sửa lỗi màn hình theo dõi đơn hàng khi mất mạng, ưu tiên cao` → chưa giao → **F03 top 3** (evidence MS-…).
    - `Tạo task Xuất báo cáo doanh thu ra file Excel` → trùng **MS-22** → Agent hỏi lại.
    - `Giao cho Lan kiểm tra nội dung trang khuyến mãi` → Lan là guest → **F07 chặn** (`F07-SCOPE-001`), không có review.
-3. **Review**: lô F02 (biên bản 20/11) — Hà chỉ duyệt được việc chưa giao/ưu tiên thấp; 2 việc cần Owner vẫn chờ.
+3. **Phê duyệt**: lô F02 (biên bản 20/11) — Hà chỉ duyệt được việc chưa giao/ưu tiên thấp; 2 việc cần Owner vẫn chờ.
 4. **Đổi actor → Trần Quốc Hưng (OWNER)**: sửa (EDIT) chọn người F03, duyệt; duyệt `act-ms-0001` (gắn Sprint 13).
-5. **Result**: trạng thái từng action, Execution + read-back, **Work Item đã ghi lên Plane MOCK**.
-6. **Trace Viewer**: chọn trace (hoặc nhập `act-ms-0001` / trace_id) → 5 phần: quyết định tool (kèm lý do) →
+5. **Phê duyệt → tab Kết quả thực thi**: trạng thái từng action, Execution + read-back, **Work Item đã ghi lên Plane MOCK**.
+6. **Trace & Audit**: chọn trace (hoặc nhập `act-ms-0001` / trace_id) → 5 phần: quyết định tool (kèm lý do) →
    F03 (ứng viên, Work Item bằng chứng) → F07 (PASS/BLOCK + policy_rule_id) → HITL (chờ duyệt, EDIT/APPROVE/REJECT,
    người duyệt đã ẩn danh) → F08 (CREATE → ATTACH_CYCLE → READBACK, Plane ID).
 
@@ -81,15 +86,28 @@ Sinh lại từ file Excel (chỉ cần `openpyxl` lúc sinh): `python ui/mock/b
 - Payload chỉ chứa ID, nhãn, số đếm và safe_message của F07; reviewer được ẩn danh (`pseud-…`); không lưu token,
   chain-of-thought hay toàn văn biên bản. Tiêu đề (dữ liệu người dùng) được escape khi hiển thị.
 
+## Màn hình
+
+| Menu | File | Nội dung |
+|---|---|---|
+| Dashboard (mặc định) | `views/dashboard.py` | 4 KPI (Work Items, Chưa giao, Chờ phê duyệt, Cần xử lý) **tính từ mock**, donut trạng thái, đề xuất chờ duyệt, hoạt động gần đây (từ trace). Không có lịch sử → không hiển thị xu hướng 7 ngày. |
+| AI Workspace | `views/chat.py` | Chat với Agent F05 mock (một cột rộng), câu hỏi lại. Sau khi Agent lập đề xuất: chỉ hiện **Proposal Summary Card** (tên, loại thao tác, trạng thái dễ hiểu) với nút **Xem đề xuất** → điều hướng thật tới trang chi tiết. Card dựng từ ActionView + trace `f06.review` — không parse phản hồi Agent. F01/F02: chỉ hiển thị trạng thái "chưa có Agent thật". |
+| (ẩn khỏi menu) Chi tiết đề xuất | `views/proposal.py` | `/proposal?action=<action_id>` (dự phòng: session). Nội dung đề xuất, F03 xếp dọc (tối đa 3, fit_level, lý do, bằng chứng, workload, lưu ý), cảnh báo dữ liệu không che giới hạn, nút Quay lại / Đi tới Phê duyệt. Thông tin kỹ thuật (nguồn F05/F07/F08, ID, hash, pipeline, JSON) trong mục "Chi tiết kỹ thuật". Chỉ hiển thị — không duyệt. |
+| Phê duyệt (F06) | `views/review.py` + `views/result.py` | Tab Chờ phê duyệt / Đã xử lý / Kết quả thực thi; duyệt, từ chối, EDIT, duyệt lô, lịch sử revision, lỗi F07, Execution + read-back. |
+| Work Items | `views/work_items.py` | Bảng Work Item (Plane MOCK, READ) có tìm kiếm + lọc; form CREATE / UPDATE / ASSIGN / ATTACH_CYCLE theo Schema 1.2.0. Cả 4 form chỉ kiểm tra + xem trước payload; nút gửi khóa, ghi rõ **chưa khả dụng (BLOCKED)** kèm dependency. Không chuyển payload thành câu chat (từng làm mất description / acceptance_criteria). |
+| Trace & Audit | `views/trace.py` | Trace theo yêu cầu (5 phần), dòng sự kiện (lọc loại / trạng thái / thời gian), audit log (lọc). |
+| Cài đặt demo | `views/settings.py` | Chế độ MOCK, kết nối Plane, schema version, API Gate (PENDING GATE), kịch bản mô phỏng lỗi, phiên, reset sandbox. |
+
 ## Cấu trúc
 
 ```
 ui/
-├── app.py                     # entry: st.navigation (Chọn actor | Chat / Review / Result)
+├── app.py                     # entry: st.navigation(position='hidden') + sidebar tùy biến; Dashboard mặc định
+├── .streamlit/config.toml     # theme (đọc vì nằm cạnh app.py — Streamlit ≥ 1.46)
 ├── views/                     # chỉ hiển thị; gọi backend bằng session token, escape mọi text không tin cậy
-│   ├── common.py              # backend, sidebar, thẻ proposal, panel F03, execution, định dạng giờ GMT+7
-│   ├── login.py · chat.py (nút trả lời câu hỏi lại) · review.py (lô, quyết định, sửa) · result.py
-│   └── trace.py               # Trace Viewer: đọc trace_events theo trace_id / action_id
+│   ├── theme.py · ui_kit.py · layout.py   # design system dùng chung
+│   ├── common.py              # backend, phiên, thẻ proposal, panel F03, execution, pipeline, định dạng giờ GMT+7
+│   ├── dashboard.py · chat.py · review.py · result.py · work_items.py · trace.py · settings.py · login.py
 ├── demo_backend/              # KHÔNG import streamlit → test bằng pytest
 │   ├── session.py             # token opaque (SHA-256), TTL 8h, câu hỏi lại đang chờ, thread_id
 │   ├── service.py             # DemoBackend = F06 backend + điều phối luồng với các service
@@ -109,7 +127,8 @@ ui/
     ├── test_ui_sandbox.py     # phiên, idempotency, reset (không cần Streamlit)
     ├── test_ui_pipeline.py    # luồng Chat → Agent → F07 → Review → F07 → Executor, F03, lô, EDIT, các ca chặn
     ├── test_ui_trace.py       # trace_events, trace xuyên suốt, Trace Viewer, dữ liệu MiniShop
-    └── test_ui_app.py         # app + views bằng AppTest (skip nếu chưa cài streamlit)
+    ├── test_ui_app.py         # app + views bằng AppTest (skip nếu chưa cài streamlit)
+    └── test_ui_redesign.py    # mọi trang render, KPI từ mock, escape HTML, form Work Items không ghi trực tiếp
 ```
 
 ## Ranh giới tin cậy đã cài đặt
@@ -141,6 +160,7 @@ Không reset: phiên, chat, project khác, audit, trace, sổ `submission_id`.
 - F03 thật (LLM + RAG), F07 chính thức (nhánh Validator), Executor/Plane thật (sau API Gate G05–G09).
 - Xác thực thật; lưu SQLite cho state proposal/approval (đang ở bộ nhớ, mất khi restart); trace đã ở SQLite `trace_events` (in-memory mặc định) — khi nhóm có thư viện trace chung, thay `SqliteTraceStore` bằng thư viện đó.
 - Executor mock chỉ hỗ trợ `CREATE_WORK_ITEM` (F05); UPDATE/ASSIGN/ATTACH_CYCLE chờ F01/F02 thật.
+- **Dependency tích hợp — form Work Items (BLOCKED):** (1) entrypoint backend CÓ CẤU TRÚC nhận `CreateWorkItemPayload` / `UpdateWorkItemPayload` / `AssignPayload` / `AttachCyclePayload` rồi đi F07 → F06 (cần chốt SourceFeature cho đề xuất tạo từ form — hiện chỉ F01/F02/F05); (2) Executor hỗ trợ UPDATE / ASSIGN / ATTACH_CYCLE độc lập + read-back. Đề xuất nhỏ nhất cho CREATE: một method công khai trên F06 backend tái dùng `_accept_proposal` (F07 validate → ReviewRequest) cho payload có sẵn. Tạm thời: tạo bằng AI Workspace, bổ sung mô tả / tiêu chí bằng EDIT (đường có cấu trúc, giữ nguyên dữ liệu).
 
 ## Thay mock bằng module thật
 

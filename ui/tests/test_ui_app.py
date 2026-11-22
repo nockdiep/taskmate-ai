@@ -23,12 +23,14 @@ from shared.models import (  # noqa: E402
     ReviewDecisionItem,
 )
 from ui.demo_backend import BackendError  # noqa: E402
-from ui.views import common  # noqa: E402
+from ui.views import common, layout  # noqa: E402
 
 APP = str(Path(__file__).resolve().parents[1] / 'app.py')
 P, MKT = 'proj-taskmate-demo', 'proj-marketing-demo'
 OWNER, MEMBER = 'demo-user-an', 'demo-user-binh'
 TIMEOUT = 30
+DASHBOARD_TITLE = 'Chào mừng đến với TaskMate AI 👋'
+PAGE_KEYS = {'dashboard', 'chat', 'review', 'work_items', 'trace', 'settings', 'proposal'}
 
 
 @pytest.fixture
@@ -84,10 +86,10 @@ def test_app_starts_on_login_page_without_backend(backend):
     assert common.TOKEN_KEY not in at.session_state
 
 
-def test_login_opens_chat_and_ui_keeps_only_opaque_token(backend):
+def test_login_opens_dashboard_and_ui_keeps_only_opaque_token(backend):
     at = _login(_app(), MEMBER)
     assert not at.exception
-    assert _texts(at.title) == ['💬 Chat']
+    assert _texts(at.title) == [DASHBOARD_TITLE]
     # UI chỉ giữ token opaque; danh tính hiển thị lấy từ backend.
     assert _ui_keys(at) == {common.TOKEN_KEY}
     token = at.session_state[common.TOKEN_KEY]
@@ -97,7 +99,7 @@ def test_login_opens_chat_and_ui_keeps_only_opaque_token(backend):
 
 
 def test_chat_input_returns_mock_reply(backend):
-    at = _login(_app(), MEMBER)
+    at = _view('chat', _login(_app(), MEMBER).session_state[common.TOKEN_KEY])
     at.chat_input[0].set_value('Tình hình?').run()
     assert not at.exception
     # Nội dung chat được escape Markdown (hiển thị y nguyên chữ) → so với dạng đã escape.
@@ -157,7 +159,7 @@ def test_switch_actor_clears_ui_state_and_revokes_old_session(backend):
     old = at.session_state[common.TOKEN_KEY]
     at.session_state['tm_submission_act-demo-0001_1'] = 'sub-from-member'
     at.session_state['tm_last_review_response'] = {'status': 'REJECTED'}
-    next(b for b in at.sidebar.button if b.label.startswith('🔄')).click().run()
+    next(b for b in at.sidebar.button if b.label == layout.LOGOUT_LABEL).click().run()
     assert not at.exception
     assert _texts(at.title) == ['TaskMate AI — Demo sandbox']
     assert _ui_keys(at) == set()
@@ -187,11 +189,11 @@ def test_page_registry_is_per_session_not_module_global(backend):
     assert not hasattr(common, 'PAGES')
     logged_in = _login(_app(), OWNER)
     logged_out = _app()                       # một phiên khác chạy sau, chưa đăng nhập
-    assert set(logged_in.session_state[common.PAGES_KEY]) == {'chat', 'review', 'result', 'trace'}
+    assert set(logged_in.session_state[common.PAGES_KEY]) == PAGE_KEYS
     assert logged_out.session_state[common.PAGES_KEY] == {}
     logged_in.run()
     assert not logged_in.exception
-    assert _texts(logged_in.title) == ['💬 Chat']
+    assert _texts(logged_in.title) == [DASHBOARD_TITLE]
 
 
 def test_lost_session_clears_all_ui_state(backend):
@@ -265,7 +267,7 @@ def test_error_details_from_client_are_escaped():
 
 
 def test_chat_messages_are_not_rendered_as_markdown(backend):
-    at = _login(_app(), MEMBER)
+    at = _view('chat', _login(_app(), MEMBER).session_state[common.TOKEN_KEY])
     at.chat_input[0].set_value(f'Xem {EVIL_IMG}').run()
     assert not at.exception
     sources = _texts(at.markdown)
@@ -301,23 +303,23 @@ def test_auth_failed_clears_state_and_redirects(backend):
 # ------------------------------------------------------------------ nối service mock: Chat → Agent → Review → F07 → F08
 
 def test_chat_request_creates_proposal_shown_on_review(backend):
-    at = _login(_app(), MEMBER)
+    token = _login(_app(), MEMBER).session_state[common.TOKEN_KEY]
+    at = _view('chat', token)
     at.chat_input[0].set_value('Tạo task kiểm thử màn hình Result, giao cho tôi').run()
     assert not at.exception
     assert any(common.md('PENDING_REVIEW') in m and common.md('[Agent mock]') in m for m in _texts(at.markdown))
-    token = at.session_state[common.TOKEN_KEY]
     rv = _view('review', token)
     assert not rv.exception
     assert any('Kiểm thử màn hình Result' in m for m in _texts(rv.markdown))
-    res = _view('result', token)
-    assert not res.exception and len(res.dataframe) >= 2                      # trace + audit
+    tr = _view('trace', token)
+    assert not tr.exception and len(tr.dataframe) >= 2                        # dòng sự kiện + audit
 
 
 def test_clarification_buttons_resolve_ambiguous_name(backend):
-    at = _login(_app(), OWNER)
+    token = _login(_app(), OWNER).session_state[common.TOKEN_KEY]
+    at = _view('chat', token)
     at.chat_input[0].set_value('Giao cho Minh làm test API đăng nhập').run()
     assert not at.exception
-    token = at.session_state[common.TOKEN_KEY]
     assert backend.get_pending_clarification(token) is not None
     next(b for b in at.button if b.label == 'Vũ Minh').click().run()
     assert not at.exception
@@ -331,7 +333,7 @@ def test_unassigned_proposal_shows_f03_top3(backend):
     rv = _view('review', token)
     assert not rv.exception
     assert any('Phù hợp cao' in m for m in _texts(rv.markdown))
-    assert any(e.label.startswith('👥 Gợi ý người thực hiện F03') for e in rv.expander)
+    assert any(e.label.startswith(common.F03_EXPANDER_PREFIX) for e in rv.expander)
 
 
 def test_batch_approve_button_only_approves_allowed_actions(backend):

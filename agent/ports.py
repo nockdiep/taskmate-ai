@@ -4,6 +4,7 @@
                    của Agent quản lý để đếm physical attempt); lỗi dự kiến trả ToolResult(status=ERROR).
 - RecommenderPort: WI-08 (F03 recommend_assignees, tool tổng hợp; ngân sách nội bộ 45s do F03 tự quản).
 - TraceSink      : WI-11 (trace logger). Phải bỏ qua bản trùng theo event_id (UNIQUE(event_id), docstring EventEnvelope).
+- MeetingSourceRegistrarPort: kho nguồn biên bản phía server (F02 từ ô chat chung; cùng kho F07 kiểm MEETING_SPAN).
 - LLMPort        : WI-09 (adapter Claude ở agent/llm_anthropic.py; test dùng LLM giả).
 - Clock          : đồng hồ tiêm vào để test giới hạn thời gian.
 
@@ -60,6 +61,17 @@ class RecommenderPort(Protocol):
 @runtime_checkable
 class TraceSink(Protocol):
     def emit(self, event: EventEnvelope) -> None: ...
+
+
+@runtime_checkable
+class MeetingSourceRegistrarPort(Protocol):
+    """Kho văn bản GỐC biên bản họp phía server (runtime.MeetingSourceStore) — CÙNG kho F07 dùng để kiểm MEETING_SPAN.
+
+    Dùng khi LLM chọn REGISTER_MEETING_SOURCE từ ô chat chung: Agent đăng ký nguyên văn tin nhắn người dùng làm nguồn
+    F02 (Contracts §4: meeting_text, project_id, source_ref) trước khi RUN_F02_EXTRACTION. source_ref do server cấp.
+    source_ref đã dùng cho văn bản khác → ValueError (không ghi đè bằng chứng)."""
+
+    def register(self, *, project_id: str, source_ref: str, meeting_text: str) -> None: ...
 
 
 @runtime_checkable

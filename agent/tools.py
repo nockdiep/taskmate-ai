@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Literal
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from agent.ports import Clock, PlaneReadPort, RecommenderPort
 from shared.contracts import ToolResult
@@ -64,9 +64,15 @@ class GetWorkItemArgs(StrictModel):
 
 
 class RecommendAssigneesArgs(StrictModel):
-    """Chỉ project_id do LLM chọn. work_item_draft lấy từ kết quả F05; explicit_assignee lấy từ việc resolve
-    tên người dùng nêu (deterministic); action_id/request_id do Agent cấp — LLM không tự điền các trường này."""
+    """project_id do LLM chọn. Mặc định work_item_draft lấy từ kết quả F05; explicit_assignee lấy từ việc resolve tên
+    người dùng nêu (deterministic); action_id/request_id do Agent cấp — LLM không tự điền các trường này.
+
+    title/description (tùy chọn, SPEC §4.5 "F03 cho từng action chưa có assignee"): bản nháp của MỘT hạng mục F01 CREATE
+    mà LLM sắp đề xuất (không có F05). Chỉ dùng khi phiên không có F05/F02; khi BUILD_PROPOSAL, guard đối chiếu
+    recommendation_id của hạng mục với đúng title đã dùng để gọi F03."""
     project_id: NonEmptyStr
+    title: str | None = Field(default=None, max_length=300)
+    description: str | None = Field(default=None, max_length=2000)
 
 
 @dataclass(frozen=True)
@@ -89,7 +95,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         ToolSpec('list_labels', ProjectPageArgs, 'plane', 'Label của project.'),
         ToolSpec('list_states', ProjectPageArgs, 'plane', 'State của project.'),
         ToolSpec('recommend_assignees', RecommendAssigneesArgs, 'f03',
-                 'F03: gợi ý tối đa 3 người cho Work Item đang soạn (cần kết quả F05). Không tự giao việc.',
+                 'F03: gợi ý tối đa 3 người cho Work Item đang soạn (kết quả F05), hoặc cho MỘT hạng mục F01 CREATE '
+                 '(truyền title/description của hạng mục). Không tự giao việc.',
                  counts_agent_time=False),
     )
 }
@@ -399,8 +406,9 @@ def extract_records(result: ToolResult[Any]) -> list[ExtractedRecord]:
         if isinstance(it, ProjectSummary):
             out.append(ExtractedRecord('PROJECT', it.project_id, it.project_id, it.name, {}))
         elif isinstance(it, MemberSummary):
-            out.append(ExtractedRecord('MEMBER', it.member_id, it.project_id, it.display_name,
-                                       {'status': it.status, 'role': it.role, 'eligible': it.eligible}))
+            out.append(ExtractedRecord('MEMBER', it.member_id, it.project_id, it.full_name or it.display_name,
+                                       {'display_name': it.display_name, 'full_name': it.full_name,
+                                        'status': it.status, 'role': it.role, 'eligible': it.eligible}))
         elif isinstance(it, (WorkItemSummary, WorkItemDetail)):
             out.append(ExtractedRecord('WORK_ITEM', it.work_item_id, it.project_id, it.title,
                                        {'state_id': it.state_id, 'assignee_ids': list(it.assignee_ids),
@@ -447,7 +455,8 @@ def _item_view(item: Any) -> tuple[dict[str, Any], bool]:
     if isinstance(item, ProjectSummary):
         return {'project_id': item.project_id, 'name': item.name}, False
     if isinstance(item, MemberSummary):
-        return {'member_id': item.member_id, 'display_name': item.display_name, 'status': item.status, 'eligible': item.eligible}, False
+        return {'member_id': item.member_id, 'full_name': item.full_name,
+                'display_name': item.display_name, 'status': item.status, 'eligible': item.eligible}, False
     if isinstance(item, (WorkItemSummary, WorkItemDetail)):
         # title/description là nội dung từ Plane → dữ liệu không tin cậy (§7.2), cắt ngắn; bị cắt thì đánh dấu.
         title, title_clipped = _clip(item.title), _clip(item.title) != item.title

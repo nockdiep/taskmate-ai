@@ -508,13 +508,15 @@ def test_f02_named_assignee_requires_member_read_and_ambiguous_name_is_not_guess
     text = 'Họp nhanh\nChốt: Nam làm báo cáo doanh thu.\n'
     script = [D('RUN_F02_EXTRACTION', 'trích', intent=Intent.MEETING_TO_WORK),
               T('search_work_items', project_id='proj-web'), PROPOSE_F02,          # chưa đọc members → veto
-              T('list_members', project_id='proj-web'), PROPOSE_F02]
+              T('list_members', project_id='proj-web'), PROPOSE_F02,
+              D('ASK_CLARIFY', 'tên ngắn trùng', clarification_question='Bạn muốn giao cho Nam nào?',
+                missing_fields=['assignee'])]
     h = Harness(ScriptedLLM(script, f02=[nam]))
     s = h.meeting(text)
     assert ('BUILD_PROPOSAL', False, 'ASSIGNEE_UNKNOWN') in h.steps()
-    [a] = s.draft_actions
-    assert a.assignment_resolution == AssignmentResolution.EXPLICIT_AMBIGUOUS and a.payload.assignee_ids is None
-    assert any('không đoán danh tính' in x for x in s.f02_result.limitations)
+    assert ('BUILD_PROPOSAL', False, 'ASSIGNEE_AMBIGUOUS') in h.steps()
+    assert s.wait_state == WaitState.WAIT_USER and s.draft_actions == []
+    assert 'member ID' in s.clarification.question
 
 
 def test_f02_duplicate_exclusion_must_be_backed_by_observed_search_result():

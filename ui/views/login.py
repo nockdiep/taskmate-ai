@@ -20,7 +20,11 @@ def render() -> None:
             st.info(flash)
 
         backend = common.get_backend()
-        options = backend.list_login_options()
+        try:
+            options = backend.list_login_options()
+        except BackendError as e:
+            common.handle_error(e)
+            return
         if not options:
             st.error('Mock không có project nào.')
             return

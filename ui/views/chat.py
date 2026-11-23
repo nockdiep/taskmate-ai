@@ -1,7 +1,12 @@
-"""AI Workspace — làm việc với Agent (MOCK, theo luật, không gọi LLM).
+"""AI Workspace — MỘT ô chat thống nhất với Agent.
 
+Người dùng không chọn chức năng: Agent LangGraph (runtime thật) tự nhận diện theo nội dung — tạo một việc (F05),
+mục tiêu cần phân rã (F01 Goal-to-Work), biên bản họp (F02, lô nhiều đề xuất), câu hỏi dữ liệu (READ/F03). Bản demo
+mock chỉ xử lý F05 và câu hỏi chỉ đọc.
 Agent chỉ đọc (READ + F03) và lập ProposedAction; F07 kiểm tra; đề xuất hợp lệ chuyển sang Phê duyệt (F06).
-Workspace không bao giờ ghi Plane. Câu hỏi lại (trùng tên, thiếu tiêu đề, trùng Work Item...) hiển thị kèm nút chọn.
+Workspace không bao giờ ghi Plane. Câu hỏi lại (trùng tên, thiếu tiêu đề, trùng Work Item...) hiển thị kèm nút chọn;
+khi đang có câu hỏi chờ, tin nhắn gửi đi là CÂU TRẢ LỜI (ô nhập ghi rõ) — muốn yêu cầu mới thì bấm "Hủy câu hỏi".
+Tin nhắn dài (biên bản họp) không bị cắt: vượt giới hạn kỹ thuật thì backend từ chối rõ ràng.
 
 Sau khi Agent lập đề xuất, khu vực chat chỉ hiện một Proposal Summary Card (tên, loại thao tác, trạng thái, nút
 “Xem đề xuất”). Nút điều hướng THẬT sang trang chi tiết đề xuất (views/proposal.py) với `?action=<action_id>`.
@@ -24,12 +29,12 @@ EXAMPLES = [
     'Tạo task kiểm thử tích hợp F07 vào Sprint 2',
     'Tình hình?',
 ]
-MODE_KEY = 'tm_ws_mode'
-MODES = {
-    'F05': 'F05 · Chat-to-Work',
-    'F01': 'F01 · Goal-to-Work',
-    'F02': 'F02 · Meeting-to-Work',
-}
+AGENT_EXAMPLES = [
+    'Mục tiêu: hệ thống có giám sát lỗi production trước khi demo',
+    'Biên bản họp 23/11\n1. Chốt: An hoàn thiện Dashboard trước 28/11.\n2. Đã thống nhất: viết tài liệu staging.',
+]
+PROMPT_NEW = 'Nhập yêu cầu, mục tiêu hoặc dán biên bản họp — Agent tự nhận diện'
+PROMPT_REPLY = 'Trả lời câu hỏi của Agent (muốn gửi yêu cầu mới: bấm “Hủy câu hỏi”)'
 CHAT_PROPOSALS_SHOWN = 3          # số Proposal Summary Card trong khu vực chat (còn lại xem ở Phê duyệt)
 LONG_REPLY = 240                  # phản hồi Agent dài hơn → hiện đoạn đầu, nguyên văn trong expander
 VIEW_LABEL = 'Xem đề xuất'
@@ -50,14 +55,15 @@ def chat_proposal_ids(res, actor) -> list[str]:
     return seen
 
 
-def _render_clarification(backend) -> None:
+def _render_clarification(backend):
+    """Hiện câu hỏi đang chờ (nếu có) và trả về nó — ô nhập dùng để ghi rõ tin nhắn kế tiếp là câu trả lời."""
     try:
         pending = backend.get_pending_clarification(common.token())
     except BackendError as e:
         common.handle_error(e)
-        return
+        return None
     if pending is None:
-        return
+        return None
     ui.html(ui.note(f'<b>Agent cần bạn trả lời:</b> {ui.esc(pending.question)}', 'warn', 'bot'))
     if pending.options:
         cols = st.columns(min(len(pending.options), 4))
@@ -65,9 +71,10 @@ def _render_clarification(backend) -> None:
             if cols[i % len(cols)].button(label, key=f'tm_clarify_{pending.kind}_{i}'):
                 _answer(backend, value)
     else:
-        st.caption('Gõ câu trả lời vào ô nhập bên dưới.')
-    if pending.kind != 'DUPLICATE' and st.button('Hủy yêu cầu', key=f'tm_clarify_{pending.kind}_cancel'):
+        st.caption('Gõ câu trả lời vào ô nhập bên dưới — tin nhắn sẽ tiếp tục đúng yêu cầu đang chờ.')
+    if pending.kind != 'DUPLICATE' and st.button('Hủy câu hỏi', key=f'tm_clarify_{pending.kind}_cancel'):
         _answer(backend, 'cancel')
+    return pending
 
 
 def _answer(backend, value: str) -> None:
@@ -79,24 +86,16 @@ def _answer(backend, value: str) -> None:
     st.rerun()
 
 
-def _mode_note(mode: str) -> None:
+def _capability_note() -> None:
+    """Thông tin (không phải lựa chọn): người dùng không phải chọn chức năng trước khi gửi."""
     if common.backend_mode() == 'agent':
-        if mode == 'F01':
-            ui.html(ui.note('<b>F01 Goal-to-Work: BLOCKED.</b> Agent runtime chưa có logic F01 (KEEP/PARTIAL/CREATE/'
-                            'CLARIFY) — không giả lập kết quả.', 'warn', 'alert'))
-        elif mode == 'F02':
-            ui.html(ui.note('<b>F02 Meeting-to-Work (Agent thật).</b> Dán biên bản họp; Agent chỉ đề xuất mục ACTION/'
-                            'DECISION đã chốt, kèm span/hash bằng chứng. Mọi đề xuất qua F07 và phê duyệt từng action.',
-                            'info', 'info'))
+        ui.html(ui.note('<b>Một ô chat cho mọi yêu cầu.</b> Agent tự nhận diện: tạo một việc, mục tiêu cần phân rã '
+                        '(Goal-to-Work), biên bản họp (Meeting-to-Work — nhiều đề xuất trong một lô) hoặc câu hỏi về dữ '
+                        'liệu dự án. Mọi đề xuất qua F07 và phê duyệt từng action trước khi ghi.', 'info', 'info'))
         return
-    if mode == 'F01':
-        ui.html(ui.note('<b>F01 Goal-to-Work chưa có trong bản demo.</b> Agent mock hiện chỉ xử lý F05 '
-                        '(Chat-to-Work) và câu hỏi chỉ đọc. F01 (KEEP/PARTIAL/CREATE/CLARIFY) chờ Agent thật '
-                        '(LangGraph) — không giả lập kết quả.', 'warn', 'alert'))
-    elif mode == 'F02':
-        ui.html(ui.note('<b>F02 Meeting-to-Work chưa nhận biên bản mới trong bản demo.</b> Sandbox có sẵn một lô '
-                        'F02 mẫu (biên bản họp, có span/hash bằng chứng) đang chờ duyệt ở trang Phê duyệt. Trích '
-                        'biên bản mới chờ Agent thật.', 'info', 'info'))
+    ui.html(ui.note('<b>Bản demo (Agent mock theo luật).</b> Chỉ xử lý tạo một việc và câu hỏi chỉ đọc; Goal-to-Work '
+                    'và biên bản họp mới cần Agent thật (LangGraph). Sandbox có sẵn một lô F02 mẫu ở trang Phê duyệt.',
+                    'info', 'info'))
 
 
 def _render_message(m: dict) -> None:
@@ -132,46 +131,31 @@ def _summary_card(av: ActionView) -> None:
 def _chat_proposals(backend, actor) -> None:
     """Đề xuất do hội thoại của actor tạo ra — chỉ hiện Summary Card trong khu vực chat."""
     try:
-        res = backend.get_result_view(common.token())
+        # Agent runtime thật: thẻ tóm tắt lấy từ draft_actions của các thread của PHIÊN (mới nhất trước), không đọc
+        # Plane (thẻ chỉ cần tiêu đề/thao tác/trạng thái). Chế độ demo: lọc trace của result view như trước.
+        session_views = getattr(backend, 'session_proposal_views', None)
+        if callable(session_views):
+            found = session_views(common.token())
+            total = len(found)
+        else:
+            res = backend.get_result_view(common.token())
+            session_ids = getattr(backend, 'session_proposal_ids', None)
+            ids = session_ids(common.token()) if callable(session_ids) else chat_proposal_ids(res, actor)
+            found = [av for av in (res.find(aid) for aid in ids[:CHAT_PROPOSALS_SHOWN]) if av is not None]
+            total = len(ids)
     except BackendError as e:
         common.handle_error(e)
         return
-    # Agent runtime thật: backend trả action_id từ draft_actions của các thread của phiên (payload trace f06.review
-    # của Agent không mang 'source'). Chế độ demo: lọc trace như trước.
-    session_ids = getattr(backend, 'session_proposal_ids', None)
-    ids = session_ids(common.token()) if callable(session_ids) else chat_proposal_ids(res, actor)
-    if not ids:
+    if not total:
         return
-    ui.html(f'<div class="tm-section-label">Đề xuất từ hội thoại ({len(ids)})</div>')
-    for aid in ids[:CHAT_PROPOSALS_SHOWN]:
-        av = res.find(aid)
-        if av is not None:
-            _summary_card(av)
-    if len(ids) > CHAT_PROPOSALS_SHOWN:
-        st.caption(f'Hiển thị {CHAT_PROPOSALS_SHOWN}/{len(ids)} đề xuất mới nhất — xem tất cả ở trang Phê duyệt.')
+    ui.html(f'<div class="tm-section-label">Đề xuất từ hội thoại ({total})</div>')
+    for av in found[:CHAT_PROPOSALS_SHOWN]:
+        _summary_card(av)
+    if total > CHAT_PROPOSALS_SHOWN:
+        st.caption(f'Hiển thị {CHAT_PROPOSALS_SHOWN}/{total} đề xuất mới nhất — xem tất cả ở trang Phê duyệt.')
 
 
-MEETING_KEY = 'tm_ws_meeting_text'
-
-
-def _meeting_form(backend) -> None:
-    """F02 (chỉ backend có submit_meeting — Agent runtime): gửi nguyên văn biên bản; backend cấp source_ref."""
-    text = st.text_area('Biên bản họp (F02)', key=MEETING_KEY, height=180,
-                        placeholder='Dán biên bản họp. Chỉ mục đã CHỐT (ACTION/DECISION) mới thành đề xuất.')
-    # Không disable theo nội dung: text_area chỉ commit khi blur → nút disable sẽ nuốt lần bấm đầu. Trống → backend
-    # trả VALIDATION_FAILED và UI hiển thị lỗi.
-    if st.button('Gửi biên bản cho Agent', key='tm_ws_meeting_send', type='primary', icon=':material/upload:'):
-        try:
-            with st.spinner('Agent đang xử lý biên bản…'):
-                backend.submit_meeting(common.token(), text)
-        except BackendError as e:
-            common.handle_error(e)
-            return
-        st.session_state.pop(MEETING_KEY, None)
-        st.rerun()
-
-
-def _chat_panel(backend, mode: str, actor) -> None:
+def _chat_panel(backend, actor) -> None:
     try:
         messages = backend.get_chat(common.token())
     except BackendError as e:
@@ -186,15 +170,14 @@ def _chat_panel(backend, mode: str, actor) -> None:
                 ui.html(ui.empty('Chưa có tin nhắn', 'Thử một câu mẫu bên dưới, ví dụ “Tạo task …, ưu tiên cao”.'))
             for m in messages:
                 _render_message(m)
-        _render_clarification(backend)
+        pending = _render_clarification(backend)
         _chat_proposals(backend, actor)
         with st.expander('Câu mẫu để demo', icon=':material/lightbulb:'):
-            for ex in EXAMPLES:
+            for ex in [*EXAMPLES, *(AGENT_EXAMPLES if common.backend_mode() == 'agent' else [])]:
                 st.code(ex, language=None)
-        if mode == 'F02' and callable(getattr(backend, 'submit_meeting', None)):
-            _meeting_form(backend)
-        prompt = st.chat_input('Nhập yêu cầu (ví dụ: "Tạo task …, giao cho …, ưu tiên …, hạn dd/mm")',
-                               disabled=(mode != 'F05'))
+        # MỘT ô nhập duy nhất; không có mode/tab quyết định nghiệp vụ — Agent tự nhận diện. Mọi tin nhắn đi qua
+        # backend.send_chat (đang có câu hỏi chờ → tiếp tục đúng thread đó; không → yêu cầu mới, thread mới).
+        prompt = st.chat_input(PROMPT_REPLY if pending is not None else PROMPT_NEW, key='tm_ws_chat_input')
     if prompt:
         # The transcript was read at the start of this Streamlit run. Show the
         # accepted prompt before the synchronous Agent/LLM call; the following
@@ -214,8 +197,6 @@ def render() -> None:
     backend = common.get_backend()
     layout.page_header(actor, 'AI Workspace',
                        'Trò chuyện với Agent để lập đề xuất Work Item. Mọi thay đổi chỉ được thực hiện sau khi phê duyệt.')
-    mode = st.segmented_control('Chế độ Agent', list(MODES), format_func=lambda k: MODES[k], default='F05',
-                                key=MODE_KEY, label_visibility='collapsed') or 'F05'
-    _mode_note(mode)
+    _capability_note()
     with st.container(key='tm_ws_main'):
-        _chat_panel(backend, mode, actor)
+        _chat_panel(backend, actor)

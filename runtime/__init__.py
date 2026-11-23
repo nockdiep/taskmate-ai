@@ -11,6 +11,7 @@ from runtime.wiring import (
     FreshPlaneRead,
     ObservabilityTraceSink,
     PlaneReadSnapshotBridge,
+    RecommenderFactory,
     RequesterTrackingReviewService,
     Runtime,
     SessionDirectory,
@@ -21,5 +22,6 @@ from runtime.wiring import (
 )
 
 __all__ = ['ExecutorFactory', 'F07ApprovalRevalidator', 'F07ProposalValidator', 'FreshPlaneRead',
-           'ObservabilityTraceSink', 'PlaneReadSnapshotBridge', 'RequesterTrackingReviewService', 'Runtime',
+           'ObservabilityTraceSink', 'PlaneReadSnapshotBridge', 'RecommenderFactory', 'RequesterTrackingReviewService',
+           'Runtime',
            'SessionDirectory', 'StaticSessionDirectory', 'SystemClock', 'as_port_result', 'build_runtime']

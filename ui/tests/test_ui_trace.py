@@ -97,10 +97,15 @@ def test_chat_to_execution_is_one_trace_with_all_sections(backend):
 
     v = backend.get_trace_view(hung, tid)
     assert [c['tool'] for c in v.tool_calls] == ['list_members', 'search_work_items', 'recommend_assignees']
-    assert all(c['reason'] and c['complete'] for c in v.tool_calls)                  # có lý do chọn tool
+    assert all(c['reason'] for c in v.tool_calls)                                     # có lý do chọn tool
+    assert all(c['complete'] for c in v.tool_calls if c['tool'] != 'recommend_assignees')
+    [f03_call] = v.f03_calls                                          # mock F03: data_complete=false → INCOMPLETE trung thực
+    assert f03_call['status'] == 'INCOMPLETE' and f03_call['has_event'] and f03_call['recommendation_id']
     rec = v.f03[0]
     assert rec['verified'] is True and 1 <= len(rec['candidates']) <= 3
-    assert all(title for c in rec['candidates'] for _, title in c['evidence'])        # evidence tra được tiêu đề
+    assert rec['recommendation_id'] == f03_call['recommendation_id'] and rec['tool_status'] == 'INCOMPLETE'
+    assert rec['evidence'] and all(title for _, title in rec['evidence'])            # evidence tra được tiêu đề
+    assert v.f03_state == 'INSUFFICIENT_DATA'                                         # data_complete=false
     assert [x['phase'] for x in v.f07] == ['pre_review', 'verify_recommendation', 'edit', 'revalidate']
     assert [(h['kind'], h['decision']) for h in v.hitl] == [('ISSUED', None), ('DECISION', 'EDIT'),
                                                             ('DECISION', 'APPROVE')]

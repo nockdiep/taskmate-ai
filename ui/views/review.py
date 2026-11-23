@@ -33,6 +33,8 @@ NO_VALUE = '__none__'
 _PRIORITY_OPTIONS = [NO_VALUE, *[p.value for p in Priority]]
 SUBMIT_LABEL = 'Gửi quyết định'
 EDIT_SAVE_LABEL = 'Lưu bản sửa (EDIT)'
+PICK_LABEL = 'Người phụ trách'
+PICK_BUTTON = 'Chọn người phụ trách'
 SPOOF_LABEL = 'Gửi request giả mạo'
 BATCH_CONFIRM_LABEL = 'Tôi đã xem nội dung từng action'
 
@@ -136,8 +138,10 @@ def _render_decision_form(rr_id: str, av: ActionView) -> None:
         decision = st.radio('Quyết định', [ReviewDecision.APPROVE, ReviewDecision.REJECT], horizontal=True,
                             format_func=lambda d: common.DECISION_LABEL[d.value], label_visibility='collapsed',
                             key=f'tm_decision_{a.action_id}_{a.revision}')
+        execution_note = ('F08 isolated executor chạy ở process riêng sau approval' if common.is_live_plane()
+                          else 'Executor MOCK ghi và read-back')
         st.caption(f'Sẽ gửi kèm revision **{a.revision}** và hash `{a.payload_hash[:16]}…` bạn đang xem. '
-                   'Duyệt → backend F07 revalidate → Executor (MOCK) ghi và read-back. Từ chối → không ghi.')
+                   f'Duyệt → backend F07 revalidate → {execution_note}. Từ chối → không ghi.')
         submitted = st.form_submit_button(SUBMIT_LABEL, type='primary', disabled=not av.can_decide)
     if not av.can_decide:
         st.caption('Nút bị khóa vì vai trò hiện tại không đủ cho action này. Hãy “Đổi actor” sang người có quyền.')
@@ -162,6 +166,41 @@ def _member_options(av: ActionView, opts: EditOptions) -> tuple[list[str], dict[
             labels[mid] = f'{", ".join(av.assignee_names) or mid} (hiện tại)'
             order.append(mid)
     return order, labels
+
+
+def _render_assignee_picker(rr_id: str, av: ActionView, opts: EditOptions) -> None:
+    """Chọn người phụ trách ngay cạnh gợi ý F03 (SPEC §5.4 bước 7, §6): đúng MỘT người hoặc chưa giao.
+
+    Mặc định = người đang giao (chưa có → "(chưa giao)"), không tự chọn top-1. Giá trị gửi đi là Plane member ID (khóa
+    của _member_options), không phải tên. Chỉ đổi assignee_ids của payload hiện tại rồi gửi EDIT — cùng đường với
+    "Sửa đề xuất": revision mới, hash mới, F07 kiểm tra lại, approval cũ mất hiệu lực, phải duyệt lại."""
+    a = av.action
+    if a.operation != Operation.CREATE_WORK_ITEM or av.recommendation is None or not av.recommendation.verified:
+        return
+    if not av.can_decide:
+        st.caption('Bạn không đủ quyền chọn người phụ trách cho action này.')
+        return
+    order, labels = _member_options(av, opts)
+    current = (a.payload.assignee_ids or [NO_VALUE])[0]
+    with st.form(key=f'tm_pick_{a.action_id}_{a.revision}', border=True):
+        st.markdown(f'**{PICK_LABEL}**')
+        choice = st.radio(PICK_LABEL, order, index=order.index(current), format_func=lambda x: labels[x],
+                          label_visibility='collapsed', key=f'tm_pick_value_{a.action_id}_{a.revision}')
+        st.caption('Chọn một ứng viên F03 hoặc thành viên hợp lệ khác → tạo revision mới (F07 kiểm tra lại) và phải '
+                   'duyệt lại ở form bên dưới. Muốn để chưa giao: giữ "(chưa giao)" và duyệt như bình thường.')
+        save = st.form_submit_button(PICK_BUTTON)
+    if not save:
+        return
+    if choice == current:
+        st.info('Người phụ trách không thay đổi — không tạo revision mới.')
+        return
+    try:
+        edited = CreateWorkItemPayload.model_validate(
+            {**a.payload.model_dump(), 'assignee_ids': None if choice == NO_VALUE else [choice]})
+    except ValidationError:
+        st.error('Lựa chọn người phụ trách không hợp lệ.')
+        return
+    _submit(rr_id, [_item(av, ReviewDecision.EDIT, edited)], f'pick_{a.action_id}_{a.revision}')
 
 
 def _render_edit_form(rr_id: str, av: ActionView, opts: EditOptions) -> None:
@@ -268,8 +307,7 @@ def _render_last_response() -> None:
     if last['resume_status'] == 'WAITING' and ok:
         st.caption('resume_status=WAITING: review vẫn còn action chờ quyết định.')
     elif last['resume_status'] == 'RESUMED':
-        st.caption('resume_status=RESUMED: mọi action đã có quyết định; luồng đã chạy tiếp (F07 revalidate → '
-                   'Executor MOCK). Chưa nối LangGraph Command(resume) thật.')
+        st.caption('Mọi action đã có quyết định. Xem trạng thái từng action và read-back trong tab Kết quả thực thi.')
 
 
 def _render_group(group: ReviewGroup, opts: EditOptions, ctx: str) -> None:
@@ -283,6 +321,7 @@ def _render_group(group: ReviewGroup, opts: EditOptions, ctx: str) -> None:
             ui.html(ui.steps(common.pipeline_steps(av)))
             common.render_recommendation(av.recommendation)
             if group.review.status == 'PENDING' and av.action.status == ActionStatus.PENDING_REVIEW:
+                _render_assignee_picker(rr_id, av, opts)
                 _render_decision_form(rr_id, av)
                 _render_edit_form(rr_id, av, opts)
                 _render_spoof_demo(rr_id, av)

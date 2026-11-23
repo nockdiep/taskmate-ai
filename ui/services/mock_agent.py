@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Literal
 
+from observability.f03_payload import f03_recommendation_payload
 from shared.hashing import compute_payload_hash
 from shared.models import (
     ActionStatus,
@@ -235,11 +236,14 @@ class MockF05Agent:
         result = fn()
         complete = getattr(result, 'complete', None)
         if isinstance(result, Recommendation):
-            complete = result.retrieval_coverage.read_complete
+            # Như F03RecommenderAdapter: đủ chỉ khi data_complete VÀ retrieval đủ.
+            complete = bool(result.data_complete and result.retrieval_coverage.read_complete)
         ids: list[str] = []
         if isinstance(result, PaginatedResult):
             ids = [getattr(x, 'work_item_id', None) or getattr(x, 'member_id', None) or getattr(x, 'id', '')
                    for x in result.items][:20]
+        elif isinstance(result, Recommendation):
+            ids = [result.recommendation_id]  # như agent.tools.extract_records (live): nguồn = recommendation_id
         obs = ToolObservation(tool_contract=name, call_id=call_id,
                               status='SUCCESS' if complete is not False else 'INCOMPLETE', observed_at=now,
                               source_ids=ids, complete=complete,
@@ -376,18 +380,8 @@ class MockF05Agent:
                 why=('Người dùng muốn so sánh với người đã chỉ định' if assignee_id
                      else 'Chưa có người được giao → gọi F03 lấy tối đa 3 gợi ý (§4.4)'))
             run.recommendation = rec
-            run.events.append((EventType.F03_RECOMMENDATION, {
-                'recommendation_id': rec.recommendation_id, 'eligible_count': len(rec.eligible_member_ids),
-                'evaluated_count': len(rec.evaluated_member_ids),
-                'candidate_ids': [c.member_id for c in rec.candidates], 'data_complete': rec.data_complete,
-                'limitations': rec.limitations, 'model_version': rec.model_version,
-                'requirements': rec.requirements,
-                # Chỉ ID + nhãn + số đếm (không rationale/văn bản tự do) để Trace Viewer hiển thị evidence F03.
-                'candidates': [{'rank': c.rank, 'member_id': c.member_id, 'fit_level': c.fit_level.value,
-                                'evidence_work_item_ids': c.evidence_work_item_ids,
-                                'skill_evidence_refs': c.skill_evidence_refs,
-                                'open': c.workload_snapshot.open_count, 'overdue': c.workload_snapshot.overdue_count,
-                                'gaps': len(c.gaps)} for c in rec.candidates]}))
+            # Cùng payload chuẩn §10.2 với Agent LangGraph (observability.f03_payload) — Trace Viewer đọc một dạng.
+            run.events.append((EventType.F03_RECOMMENDATION, f03_recommendation_payload(rec)))
 
         payload = CreateWorkItemPayload(
             title=title, description=f'Yêu cầu gốc (chat): {text.strip()[:500]}', priority=f['priority'],

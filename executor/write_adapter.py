@@ -523,6 +523,21 @@ def _q(value: str) -> str:
     return quote(value, safe='')
 
 
+_ERROR_FIELD = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
+
+
+def _error_fields(raw: bytes | None) -> list[str]:
+    """Tên trường trong body lỗi 4xx của Plane (DRF: {"field": ["..."]} / {"error": "..."}). CHỈ trả tên khóa hợp lệ
+    (tối đa 10) — không đọc nội dung thông báo hay giá trị (có thể chứa dữ liệu người dùng)."""
+    try:
+        data = json.loads(raw.decode('utf-8')) if raw else None
+    except (UnicodeDecodeError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    return [k for k in data if isinstance(k, str) and _ERROR_FIELD.fullmatch(k)][:10]
+
+
 class PlaneWriteAdapter(_WriteFlow):
     """Ghi Plane qua REST API v1. Mỗi request đúng 1 lần; mọi kết quả mơ hồ → UNKNOWN_WRITE_RESULT."""
 
@@ -574,7 +589,11 @@ class PlaneWriteAdapter(_WriteFlow):
         if outcome == 'UNKNOWN':
             return _unknown(step), None, _UNKNOWN_MSG
         if outcome == 'FAILED':
-            return _failed(step, code), None, f'Plane từ chối {step} (HTTP {status})'
+            fields = _error_fields(raw) if 400 <= status < 500 else []
+            if fields:   # chẩn đoán an toàn: CHỈ tên trường Plane báo lỗi, không nội dung/giá trị
+                logger.warning('F08 %s: HTTP %s, Plane báo lỗi ở trường: %s', step, status, ', '.join(fields))
+            detail = f'; trường: {", ".join(fields)}' if fields else ''
+            return _failed(step, code), None, f'Plane từ chối {step} (HTTP {status}{detail})'
         try:
             parsed = json.loads(raw.decode('utf-8')) if raw else None
         except (UnicodeDecodeError, ValueError):

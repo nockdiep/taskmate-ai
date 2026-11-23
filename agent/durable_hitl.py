@@ -75,9 +75,14 @@ class SQLiteReviewService(InMemoryReviewService):
         with self._lock:
             self._conn.close()
 
-    def _load(self) -> None:
+    def _load(self, review_request_id: str | None = None) -> None:
         with self._lock:
-            for row in self._conn.execute("SELECT document FROM hitl_review_documents"):
+            if review_request_id is None:
+                rows = self._conn.execute("SELECT document FROM hitl_review_documents")
+            else:
+                rows = self._conn.execute("SELECT document FROM hitl_review_documents WHERE review_request_id=?",
+                                          (review_request_id,))
+            for row in rows.fetchall():
                 raw = json.loads(row[0])
                 request = ReviewRequest.model_validate(raw["request"])
                 review = _Review(
@@ -92,6 +97,11 @@ class SQLiteReviewService(InMemoryReviewService):
                 )
                 self._reviews[request.review_request_id] = review
                 self._open_index[(request.thread_id, raw["batch_key"])] = request.review_request_id
+
+    def reload(self) -> None:
+        """Đọc lại mọi review từ DB. Process F08 riêng (executor/run_approved.py) cập nhật CÙNG file (consume_approval):
+        DB là nguồn đúng, bản trong bộ nhớ của process UI có thể cũ."""
+        self._load()
 
     @staticmethod
     def _batch_key(review: _Review) -> str:
@@ -143,6 +153,9 @@ class SQLiteReviewService(InMemoryReviewService):
 
     def submit_decisions(self, decision: ReviewDecisionInput, *, reviewer: ReviewerContext, now):
         with self._lock:
+            # Nạp lại review đích từ DB trước khi xử lý và lưu: document cũ trong bộ nhớ không được ghi đè approval
+            # mà process F08 riêng đã consume (đa process trên cùng SQLite).
+            self._load(decision.review_request_id)
             response = super().submit_decisions(decision, reviewer=reviewer, now=now)
             review = self._reviews.get(decision.review_request_id)
             if review is not None:
@@ -151,6 +164,7 @@ class SQLiteReviewService(InMemoryReviewService):
 
     def expire_if_due(self, review_request_id: str, now) -> bool:
         with self._lock:
+            self._load(review_request_id)  # không lưu đè document mới hơn do process F08 ghi
             result = super().expire_if_due(review_request_id, now)
             review = self._reviews.get(review_request_id)
             if review is not None:

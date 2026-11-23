@@ -42,6 +42,7 @@ from shared.models import (
     ActionStatus,
     ApproverRole,
     ErrorCode,
+    SourceFeature,
     StopReason,
     EventEnvelope,
     ProjectSummary,
@@ -56,6 +57,7 @@ from ui.demo_backend.service import (
     ClarificationView,
     EditOptions,
     LoginOption,
+    RecommendationView,
     ResetScope,
     ResultView,
     ReviewGroup,
@@ -66,17 +68,21 @@ from ui.demo_backend.session import ActorContext, SandboxSessionStore
 from ui.demo_backend.trace_view import TraceView, build_trace_view
 from ui.services.trace_store import TraceSummary, summarize
 
-MAX_CHAT_CHARS = 2000
 MAX_MEETING_CHARS = 20000   # giới hạn kỹ thuật của UI (không có trong SPEC); vượt → từ chối, không cắt bằng chứng
+MAX_CHAT_CHARS = MAX_MEETING_CHARS
+"""Ô chat chung nhận cả biên bản họp (Agent có thể chọn F02) → cùng giới hạn với biên bản; vượt → từ chối rõ ràng,
+KHÔNG cắt im lặng (cắt sẽ làm mất nội dung và sai span/hash bằng chứng F02)."""
 MAPPING_NOTES = {
     'chat_history': 'Chưa có contract lưu lịch sử chat: facade giữ transcript theo phiên (in-memory).',
     'clarification': 'Agent hỏi lại bằng văn bản tự do (Clarification.question), không có lựa chọn → UI nhập câu trả lời.',
     'done_states': 'PlaneRef không có nhóm trạng thái → không xác định được trạng thái "đã đóng".',
     'reset': 'Không có contract reset runtime thật → reset sandbox bị tắt ở chế độ Agent.',
     'thread_index': 'Danh sách thread theo project giữ in-memory (checkpoint LangGraph vẫn bền trên SQLite).',
-    'f08': 'Kênh backend ↔ process F08 chưa có hợp đồng (G07) → approval dừng ở APPROVED.',
+    'f08': ('Process UI không giữ WRITE (G07). F08 live chạy ở process riêng: python -m executor.run_approved '
+            '(cùng data dir F06); offline: python -m executor.mock_ui (Plane MOCK).'),
     'f02_sources': 'Văn bản biên bản F02 giữ server-side in-memory cho F07 MEETING_SPAN; restart → gửi lại biên bản.',
-    'f01': 'F01 Goal-to-Work chưa có trong Agent (không có route/logic KEEP/PARTIAL/CREATE) → BLOCKED.',
+    'f01': ('F01 Goal-to-Work (P1 basic) qua chat; Agent có thể tự gọi F03 cho từng hạng mục CREATE (§4.5) → '
+            'RECOMMENDED, người dùng chọn ở F06; không gọi/F03 lỗi → để trống assignee.'),
 }
 
 
@@ -118,9 +124,31 @@ class _Session:
     processing_chat: bool = False
 
 
+def f03_factory_from_env():
+    """F03 (RecommenderPort) cho runtime: F03RecommenderAdapter đọc members/Work Item qua CÙNG PlaneReadPort của runtime
+    (f03.plane_source), hồ sơ kỹ năng từ SQLite TASKMATE_F03_SKILL_DB nếu có. Thiếu LLM_API_KEY → LLM_UNAVAILABLE.
+    TASKMATE_F03=off → None (F03_UNAVAILABLE)."""
+    if (os.getenv('TASKMATE_F03') or 'on').strip().lower() in ('off', '0', 'false', 'no'):
+        return None
+    skill_db = os.getenv('TASKMATE_F03_SKILL_DB') or None
+
+    def factory(plane):
+        from f03.agent_adapter import F03RecommenderAdapter
+        return F03RecommenderAdapter(plane=plane, skill_db_path=Path(skill_db) if skill_db else None)
+    return factory
+
+
 class AgentBackend:
     """Facade UI → Agent runtime thật. Một instance cho cả process Streamlit (st.cache_resource)."""
     mode = 'agent'
+    _runtime_hook: Any = None
+    """Hook do entry point BÊN NGOÀI ui/ đặt (vd. entry demo offline trong executor/, G07): callable() trả dict
+    {'plane': PlaneReadPort, 'executor_factory': ExecutorFactory, 'close': callable, 'write_label': str}. ui/ không
+    import F08; chỉ chuyển các giá trị này vào build_runtime. Không có hook → hành vi cũ (F08 NOT WIRED)."""
+
+    @classmethod
+    def set_runtime_hook(cls, hook) -> None:
+        cls._runtime_hook = hook
 
     def __init__(self, runtime: Runtime, actors: list[AgentActor], *, project_names: dict[str, str] | None = None,
                  llm_configured: bool = True, plane_live: bool = False, exit_stack: ExitStack | None = None):
@@ -136,6 +164,8 @@ class AgentBackend:
         self._exit = exit_stack
         self.llm_configured = llm_configured
         self.plane_live = plane_live
+        self.write_label: str | None = None
+        self._execution_audits = None
 
     # ------------------------------------------------------------------ dựng từ môi trường
 
@@ -143,7 +173,8 @@ class AgentBackend:
     def from_env(cls) -> 'AgentBackend':
         """TASKMATE_UI_DATA_DIR (mặc định ./data/ui_agent), LLM_API_KEY (thiếu → LLM_UNAVAILABLE thật),
         TASKMATE_PLANE_MODE=mock|live (live cần PLANE_* + TASKMATE_PLANE_PROJECT_IDS — NOT VERIFIED),
-        TASKMATE_UI_ACTORS_FILE (JSON danh bạ phiên; thiếu → danh bạ sandbox của Plane mock)."""
+        TASKMATE_UI_ACTORS_FILE (JSON danh bạ phiên; thiếu → danh bạ sandbox của Plane mock),
+        TASKMATE_F03=off (tắt F03; mặc định bật), TASKMATE_F03_SKILL_DB (SQLite có bảng skill_profiles, tùy chọn)."""
         data_dir = Path(os.getenv('TASKMATE_UI_DATA_DIR') or 'data/ui_agent')
         llm_configured = bool(os.getenv('LLM_API_KEY'))
         if llm_configured:
@@ -151,20 +182,31 @@ class AgentBackend:
             llm: Any = AnthropicLLM.from_settings()
         else:
             llm = UnavailableLLM()
-        stack = ExitStack()
         plane = None
-        plane_live = (os.getenv('TASKMATE_PLANE_MODE') or 'mock').lower() == 'live'
-        if plane_live:
-            from plane.mcp_read_adapter import PlaneMCPReadAdapter
-            ids = [p for p in (os.getenv('TASKMATE_PLANE_PROJECT_IDS') or '').split(',') if p.strip()]
-            if not ids:
-                raise ValueError('TASKMATE_PLANE_MODE=live cần TASKMATE_PLANE_PROJECT_IDS')
-            plane = stack.enter_context(PlaneMCPReadAdapter.connect(allowed_project_ids=ids))
+        plane_live = (os.getenv('TASKMATE_PLANE_MODE') or 'mock').strip().lower() == 'live'
+        if cls._runtime_hook is not None and plane_live:
+            raise ValueError('runtime hook (F08 MOCK offline) chỉ dùng với Plane MOCK — không kết hợp Plane live')
         actors, names = _load_actors(os.getenv('TASKMATE_UI_ACTORS_FILE'))
         sessions = StaticSessionDirectory({(a.actor_id, a.project_id): a.taskmate_role for a in actors})
-        rt = build_runtime(data_dir=data_dir, llm=llm, sessions=sessions, plane=plane)
-        return cls(rt, actors, project_names=names, llm_configured=llm_configured, plane_live=plane_live,
-                   exit_stack=stack)
+        with ExitStack() as stack:
+            hook = cls._runtime_hook() if cls._runtime_hook is not None else {}
+            if hook.get('close') is not None:
+                stack.callback(hook['close'])
+            if plane_live:
+                from plane.mcp_read_adapter import PlaneMCPReadAdapter
+                ids = [p for p in (os.getenv('TASKMATE_PLANE_PROJECT_IDS') or '').split(',') if p.strip()]
+                if not ids:
+                    raise ValueError('TASKMATE_PLANE_MODE=live cần TASKMATE_PLANE_PROJECT_IDS')
+                plane = stack.enter_context(PlaneMCPReadAdapter.connect(allowed_project_ids=ids))
+            else:
+                plane = hook.get('plane')
+            rt = build_runtime(data_dir=data_dir, llm=llm, sessions=sessions, plane=plane,
+                               recommender_factory=f03_factory_from_env(), executor_factory=hook.get('executor_factory'))
+            backend = cls(rt, actors, project_names=names, llm_configured=llm_configured, plane_live=plane_live)
+            backend._exit = stack.pop_all()
+        backend.write_label = hook.get('write_label')
+        backend._execution_audits = hook.get('audit_events')
+        return backend
 
     def close(self) -> None:
         self.runtime.close()
@@ -177,9 +219,11 @@ class AgentBackend:
         info['llm'] = info.get('llm', '?') if self.llm_configured else 'NOT CONFIGURED (LLM_API_KEY) → LLM_UNAVAILABLE'
         info['plane_read'] = ('LIVE (PlaneMCPReadAdapter, NOT VERIFIED)' if self.plane_live
                               else info.get('plane_read', 'MOCK'))
-        info['plane_write'] = 'NOT WIRED trong process UI (G07)'
-        info['f02'] = 'REAL qua runtime.start_meeting (F07 meeting_sources); UI: chế độ F02 · Meeting-to-Work'
-        info['f01'] = 'NOT IMPLEMENTED trong Agent → BLOCKED'
+        info['plane_write'] = (getattr(self, 'write_label', None) or info.get('f08', 'F08')) \
+            if self.runtime.executor is not None else 'NOT WIRED trong process UI (G07)'
+        info['f02'] = ('REAL qua ô chat chung: Agent chọn REGISTER_MEETING_SOURCE → RUN_F02_EXTRACTION (nguồn lưu '
+                       'server-side cho F07 MEETING_SPAN); API submit_meeting vẫn giữ')
+        info['f01'] = 'REAL (P1 basic) qua ô chat chung → BUILD_PROPOSAL GOAL_TO_WORK; F03 cho lô chưa nối'
         return info
 
     # ------------------------------------------------------------------ phiên
@@ -195,8 +239,19 @@ class AgentBackend:
     def list_login_options(self) -> list[LoginOption]:
         now = datetime.now(timezone.utc)
         by_project: dict[str, list[tuple[str, str, ApproverRole]]] = {}
-        for a in self._actors.values():
-            by_project.setdefault(a.project_id, []).append((a.actor_id, a.display_name, a.taskmate_role))
+        if self.plane_live:
+            # Login remains an allowlist, not authentication. Plane only refreshes profile names and
+            # proves that an already-authorized actor is still a member of this project.
+            for project_id in sorted({a.project_id for a in self._actors.values()}):
+                roster = self._complete_member_roster(project_id)
+                actors = [a for a in self._actors.values() if a.project_id == project_id]
+                by_project[project_id] = [
+                    (a.actor_id, roster[a.plane_member_id].preferred_name, a.taskmate_role)
+                    for a in actors if a.plane_member_id in roster
+                ]
+        else:
+            for a in self._actors.values():
+                by_project.setdefault(a.project_id, []).append((a.actor_id, a.display_name, a.taskmate_role))
         return [LoginOption(project=ProjectSummary(project_id=pid, name=self._project_name(pid),
                                                    provenance='ui-agent-directory', fetched_at=now), actors=actors)
                 for pid, actors in by_project.items()]
@@ -209,12 +264,29 @@ class AgentBackend:
         a = self._actors.get(actor_id)
         if a is None or a.project_id != project_id:
             raise BackendError(ErrorCode.NOT_FOUND, 'Không tìm thấy actor trong project của danh bạ.')
-        role = PlaneReadSnapshotBridge(self.runtime.plane, project_id).plane_role_of(a.plane_member_id)
-        ctx = ActorContext(actor_id=a.actor_id, display_name=a.display_name, project_id=project_id,
+        if self.plane_live:
+            # Re-read at login so a stale rendered option cannot create a session after membership removal.
+            member = self._complete_member_roster(project_id).get(a.plane_member_id)
+            if member is None:
+                raise BackendError(ErrorCode.FORBIDDEN,
+                                   'Actor được cấu hình không còn là thành viên của project trên Plane.')
+            display_name, role = member.preferred_name, member.role
+        else:
+            display_name = a.display_name
+            role = PlaneReadSnapshotBridge(self.runtime.plane, project_id).plane_role_of(a.plane_member_id)
+        ctx = ActorContext(actor_id=a.actor_id, display_name=display_name, project_id=project_id,
                            project_name=self._project_name(project_id), plane_member_id=a.plane_member_id,
                            taskmate_role=a.taskmate_role, plane_role=role or 'unknown')
         token, _ = self._sessions.create(ctx)
         return token
+
+    def _complete_member_roster(self, project_id: str):
+        """Fresh, authoritative project roster for live login; never falls back to configured/mock names."""
+        page = PlaneReadSnapshotBridge(self.runtime.plane, project_id).list_members()
+        if not page.complete:
+            raise BackendError(ErrorCode.PAGINATION_INCOMPLETE,
+                               'Không thể xác minh đầy đủ danh sách thành viên Plane; đăng nhập tạm thời bị khóa.')
+        return {m.member_id: m for m in page.items if m.project_id == project_id}
 
     def whoami(self, token: str | None) -> ActorContext:
         return self._ctx(token)[0]
@@ -224,7 +296,7 @@ class AgentBackend:
 
     def member_name(self, project_id: str, member_id: str) -> str:
         page = PlaneReadSnapshotBridge(self.runtime.plane, project_id).list_members()
-        return next((m.display_name for m in page.items if m.member_id == member_id), f'(không rõ: {member_id})')
+        return next((m.preferred_name for m in page.items if m.member_id == member_id), f'(không rõ: {member_id})')
 
     # ------------------------------------------------------------------ thread / state
 
@@ -258,9 +330,13 @@ class AgentBackend:
 
     def send_chat(self, token: str | None, text: str) -> str:
         actor, rec, ui = self._ctx(token)
-        text = (text or '').strip()[:MAX_CHAT_CHARS]
+        text = (text or '').strip()
         if not text:
             raise BackendError(ErrorCode.VALIDATION_FAILED, 'Tin nhắn trống.')
+        if len(text) > MAX_CHAT_CHARS:
+            raise BackendError(ErrorCode.VALIDATION_FAILED,
+                               f'Tin nhắn dài {len(text)} ký tự, vượt giới hạn {MAX_CHAT_CHARS}; hãy tách nhỏ '
+                               '(không cắt bớt để tránh mất nội dung).')
         self._begin_turn(ui, text)
         try:
             current = self._state(ui.current_thread) if ui.current_thread else None
@@ -359,6 +435,13 @@ class AgentBackend:
         execs = {(e.action_id, e.revision): e for e in st.executions}
         views = []
         for a in st.draft_actions:
+            if a.status == ActionStatus.APPROVED and (a.action_id, a.revision) not in execs:
+                # F08 live chạy ở process riêng (executor.run_approved) trên CÙNG store F06: Execution bền gắn đúng
+                # (action_id, revision, approval) là nguồn đúng; graph state của UI vẫn ghi APPROVED.
+                ex = self._durable_execution(a, approvals)
+                if ex is not None:
+                    execs[(a.action_id, a.revision)] = ex
+                    a = a.model_copy(update={'status': ActionStatus(ex.status.value)})
             required = (req.required_roles_by_action.get(a.action_id) if req else None) or ApproverRole.OWNER
             pending = a.status == ActionStatus.PENDING_REVIEW and req is not None and req.status == 'PENDING'
             ok, why = reviewer_allowed(a, reviewer, now) if reviewer is not None else (False, 'NO_REVIEWER')
@@ -373,27 +456,80 @@ class AgentBackend:
                 assignee_names=[members.get(m, m) for m in (getattr(p, 'assignee_ids', None) or [])],
                 due_date_in_past=bool(due and is_due_date_in_past(due, now=now)),
                 approvals=[x for x in approvals if x.action_id == a.action_id],
-                recommendation=None, validation=validation, execution=execs.get((a.action_id, a.revision)),
+                recommendation=_recommendation_view(st, a), validation=validation,
+                execution=execs.get((a.action_id, a.revision)),
                 requester_name=members.get(st.session_member_id or '', None),
                 cycle_name=cycles.get(cycle, cycle) if cycle else None, trace_id=st.trace_id,
                 note=_status_note(a.status)))
         return views
 
-    def _context(self, actor: ActorContext):
-        snap = PlaneReadSnapshotBridge(self.runtime.plane, actor.project_id)
-        members = {m.member_id: m.display_name for m in snap.list_members().items}
+    def _durable_execution(self, a: Any, approvals: list[Any]) -> Any:
+        get = getattr(self.runtime.review, 'get_execution', None)
+        if get is None:
+            return None
+        try:
+            ex = get(a.action_id, a.revision)
+        except Exception:  # noqa: BLE001 — bản ghi không khớp claim: không hiển thị như kết quả
+            return None
+        ok = ex is not None and any(
+            p.approval_id == ex.approval_id and p.action_id == a.action_id and p.revision == a.revision
+            and p.reviewed_payload_hash == a.payload_hash for p in approvals)
+        return ex if ok else None
+
+    def _refresh_review_store(self) -> None:
+        reload = getattr(self.runtime.review, 'reload', None)
+        if callable(reload):
+            reload()   # thấy approval/Execution do process F08 riêng ghi vào cùng SQLite
+
+    def _snapshot(self, actor: ActorContext) -> PlaneReadSnapshotBridge:
+        """Bản đọc Plane cho MỘT lần dựng trang (bridge tự cache theo instance, không sống qua lần dựng sau)."""
+        return PlaneReadSnapshotBridge(self.runtime.plane, actor.project_id)
+
+    def _context(self, actor: ActorContext, snap: PlaneReadSnapshotBridge | None = None):
+        """Dữ liệu HIỂN THỊ của một lần dựng trang. Reviewer ở đây chỉ để vẽ nút duyệt: tái dùng `snap` thay vì đọc lại
+        roster; quyết định thật (submit_review_decisions) vẫn dựng reviewer bằng bản đọc Plane mới."""
+        snap = snap or self._snapshot(actor)
+        members = {m.member_id: m.preferred_name for m in snap.list_members().items}
         cycles = {c.id: c.name for c in snap.list_cycles().items}
         try:
             reviewer = self.runtime.reviewer(session_user_id=actor.actor_id, project_id=actor.project_id,
-                                             plane_member_id=actor.plane_member_id)
+                                             plane_member_id=actor.plane_member_id, snapshot=snap)
         except PermissionError:
             reviewer = None
         return snap, members, cycles, reviewer
 
+    def dashboard_views(self, token: str | None) -> tuple[WorkItemsView, ResultView, ReviewView]:
+        """Dashboard: ba view model dựng trên CÙNG một bản đọc Plane của lần dựng trang này (trước đây mỗi view tự đọc
+        lại members/cycles). Không cache qua lần dựng sau; đường quyết định không dùng bản đọc này."""
+        actor, _, _ = self._ctx(token)
+        snap = self._snapshot(actor)
+        self._refresh_review_store()
+        return (self._work_items_view(actor, snap), self._result_view(actor, snap, refresh=False),
+                self._review_view(actor, snap, refresh=False))
+
+    def session_proposal_views(self, token: str | None) -> list[ActionView]:
+        """Thẻ tóm tắt đề xuất của hội thoại trong PHIÊN này (mới nhất trước), KHÔNG đọc Plane: thẻ chỉ dùng action
+        (tiêu đề, thao tác, trạng thái). Trạng thái vẫn đọc lại F06/Execution bền như get_result_view. View trả về chỉ
+        để hiển thị: không có reviewer → can_decide=False; quyền duyệt kiểm tra ở trang Phê duyệt / submit."""
+        actor, rec, _ = self._ctx(token)
+        self._refresh_review_store()
+        now = datetime.now(timezone.utc)
+        views: dict[str, ActionView] = {}       # thứ tự = session_proposal_ids (thread mới nhất trước)
+        for t, st in reversed(self._project_threads(actor.project_id)):
+            if t.session_id == rec.session_id:
+                for av in self._action_views(actor, st, now, None, {}, {}):
+                    views.setdefault(av.action.action_id, av)
+        return list(views.values())
+
     def get_review_view(self, token: str | None) -> ReviewView:
         actor, _, _ = self._ctx(token)
+        return self._review_view(actor, self._snapshot(actor))
+
+    def _review_view(self, actor: ActorContext, snap: PlaneReadSnapshotBridge, *, refresh: bool = True) -> ReviewView:
+        if refresh:
+            self._refresh_review_store()
         now = datetime.now(timezone.utc)
-        snap, members, cycles, reviewer = self._context(actor)
+        snap, members, cycles, reviewer = self._context(actor, snap)
         groups = []
         for _, st in self._project_threads(actor.project_id):
             if not st.review_request_id:
@@ -406,7 +542,7 @@ class AgentBackend:
             groups.append(ReviewGroup(review=req, batch=st.proposal_batch, actions=avs,
                                       decidable_ids=[av.action.action_id for av in avs if av.can_decide]))
         groups.sort(key=lambda g: (g.review.status != 'PENDING', -g.review.issued_at.timestamp()))
-        eligible = [(m.member_id, m.display_name) for m in snap.list_members().items if m.eligible]
+        eligible = [(m.member_id, m.preferred_name) for m in snap.list_members().items if m.eligible]
         return ReviewView(actor=actor, groups=groups, edit_options=EditOptions(members=eligible, cycles=list(cycles.items())))
 
     def submit_review_decisions(self, token: str | None, body: ReviewDecisionInput | dict) -> ReviewDecisionResponse:
@@ -446,8 +582,13 @@ class AgentBackend:
 
     def get_result_view(self, token: str | None) -> ResultView:
         actor, _, _ = self._ctx(token)
+        return self._result_view(actor, self._snapshot(actor))
+
+    def _result_view(self, actor: ActorContext, snap: PlaneReadSnapshotBridge, *, refresh: bool = True) -> ResultView:
+        if refresh:
+            self._refresh_review_store()
         now = datetime.now(timezone.utc)
-        _, members, cycles, reviewer = self._context(actor)
+        snap, members, cycles, reviewer = self._context(actor, snap)
         views, events, batches = [], [], []
         for t, st in self._project_threads(actor.project_id):
             avs = self._action_views(actor, st, now, reviewer, members, cycles)
@@ -458,21 +599,34 @@ class AgentBackend:
                 batches.append((st.review_request_id, dict(Counter(av.action.status.value for av in avs))))
         ids = {av.action.action_id for av in views}
         audits = [e for aid in ids for e in self.runtime.trace_store.audits(action_id=aid)]
+        if self._execution_audits is not None:
+            audits.extend(e for aid in ids for e in self._execution_audits(aid))
+        writes = []
+        for av in views:
+            ex = av.execution
+            if (ex is None or not ex.plane_work_item_id or ex.readback is None or ex.readback.confirmed is not True
+                    or ex.readback.plane_work_item_id != ex.plane_work_item_id):
+                continue
+            item = snap.get_work_item(ex.plane_work_item_id).item
+            if item and item.work_item_id == ex.plane_work_item_id and item.project_id == actor.project_id:
+                writes.append((av.action.action_id, item))
         events.sort(key=lambda e: e.occurred_at)
         return ResultView(actor=actor, actions=views, status_counts=dict(Counter(v.action.status.value for v in views)),
                           audit_events=sorted(audits, key=lambda e: e.occurred_at), trace_events=_dedupe(events),
-                          batch_summaries=batches, plane_writes=[])
+                          batch_summaries=batches, plane_writes=writes)
 
     def get_work_items_view(self, token: str | None) -> WorkItemsView:
         actor, _, _ = self._ctx(token)
-        snap = PlaneReadSnapshotBridge(self.runtime.plane, actor.project_id)
-        items, members, cycles = snap.search_work_items(None), snap.list_members(), snap.list_cycles()
+        return self._work_items_view(actor, self._snapshot(actor))
+
+    def _work_items_view(self, actor: ActorContext, snap: PlaneReadSnapshotBridge) -> WorkItemsView:
+        items, members, cycles =snap.search_work_items(None), snap.list_members(), snap.list_cycles()
         labels, states = snap.list_labels(), snap.list_states()
         return WorkItemsView(
             actor=actor, items=list(items.items), states=[(s.id, s.name) for s in states.items],
             done_state_ids=frozenset(), done_states_known=False,   # MAPPING_NOTES['done_states']
-            members={m.member_id: m.display_name for m in members.items},
-            assignable_members=[(m.member_id, m.display_name) for m in members.items
+            members={m.member_id: m.preferred_name for m in members.items},
+            assignable_members=[(m.member_id, m.preferred_name) for m in members.items
                                 if m.status == 'active' and m.eligible],
             cycles=[(c.id, c.name) for c in cycles.items], labels={x.id: x.name for x in labels.items},
             read_complete=all(p.complete for p in (items, members, cycles, labels, states)),
@@ -526,12 +680,38 @@ class AgentBackend:
 
 
 _NOTES = {
-    ActionStatus.APPROVED: 'Đã duyệt. F08 chưa được nối trong process UI (G07) — chưa thực thi, chưa ghi Plane.',
+    ActionStatus.APPROVED: ('Đã duyệt. F08 chưa được nối trong process UI (G07) — chưa thực thi, chưa ghi Plane; '
+                            'F08 live: python -m executor.run_approved (process riêng).'),
 }
 
 
 def _status_note(status: ActionStatus) -> str | None:
     return _NOTES.get(status)
+
+
+def _recommendation_view(st: AgentGraphState, action: Any) -> RecommendationView | None:
+    """Gợi ý F03 mà CHÍNH action này tham chiếu (assignment_resolution=RECOMMENDED: người dùng chọn ở F06).
+
+    Chỉ gắn khi khớp đủ: action.recommendation_id == state.recommendation.recommendation_id, cùng project, và
+    f03_outcome=RECOMMENDED trỏ đúng recommendation đó. Không khớp → None (không gắn gợi ý của action/draft khác).
+
+    verified=True: F03 production (f03.recommend.recommend_assignees) chạy F07 validator.recommendation.
+    verify_recommendation TRƯỚC khi trả; F07 từ chối → tool ERROR VALIDATION_FAILED → graph BLOCKED, Recommendation
+    không bao giờ vào state/f03_outcome RECOMMENDED. Không tự chọn assignee: payload giữ nguyên (assignee_ids trống);
+    lựa chọn đi qua EDIT → F07 validate + F06 approval + F07 revalidate như mọi thay đổi khác."""
+    rec, outcome = st.recommendation, st.f03_outcome
+    rec_id = getattr(action, 'recommendation_id', None)
+    if rec_id is not None and action.source_feature == SourceFeature.F01:
+        # §4.5: F03 cho TỪNG hạng mục F01 (state.item_recommendations; guard F01 đã đối chiếu id + title + project).
+        item_rec = st.item_recommendations.get(rec_id)
+        if item_rec is None or item_rec.recommendation_id != rec_id or item_rec.project_id != action.project_id:
+            return None
+        return RecommendationView(recommendation=item_rec, verified=True, verify_errors=[])
+    if (rec is None or outcome is None or rec_id is None or rec_id != rec.recommendation_id
+            or outcome.status != 'RECOMMENDED' or outcome.recommendation_id != rec.recommendation_id
+            or rec.project_id != action.project_id):
+        return None
+    return RecommendationView(recommendation=rec, verified=True, verify_errors=[])
 
 
 # limit_kind do graph ghi (agent/graph.py _stop); chỉ diễn đạt lại, không suy đoán nguyên nhân sâu hơn.

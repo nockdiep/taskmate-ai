@@ -56,7 +56,9 @@ def render_body() -> None:
             elif a.status == ActionStatus.EXPIRED:
                 st.error('Hết hạn chờ duyệt — cần review mới.')
             elif a.status in _STATUS_NOTE:
-                (st.success if a.status == ActionStatus.SUCCESS else st.info)(_STATUS_NOTE[a.status])
+                note = (_STATUS_NOTE[a.status] if a.status != ActionStatus.SUCCESS or not common.is_live_plane()
+                        else 'F08 đã ghi vào Plane và read-back xác nhận.')
+                (st.success if a.status == ActionStatus.SUCCESS else st.info)(note)
             if av.note:
                 st.caption(common.md_inline(av.note))
             common.render_execution(av.execution)
@@ -73,16 +75,19 @@ def render_body() -> None:
                 st.caption('Chưa có approval.')
 
     with ui.card('res_plane_writes'):
-        ui.html(ui.card_head('Work Item đã ghi lên Plane MOCK', 'layers',
-                             sub='Đọc lại qua adapter READ sau khi Executor MOCK ghi (không phải Plane thật).'))
+        title = 'Work Item đã ghi lên Plane' if common.is_live_plane() else 'Work Item đã ghi lên Plane MOCK'
+        subtitle = ('Đọc lại qua Plane READ sau khi F08 isolated executor ghi.' if common.is_live_plane()
+                    else 'Đọc lại qua adapter READ sau khi Executor MOCK ghi (không phải Plane thật).')
+        ui.html(ui.card_head(title, 'layers', sub=subtitle))
         rows = [[ui.esc(w.work_item_id), f'<span class="tm-cell-title">{ui.esc(w.title)}</span>', ui.esc(aid),
                  ui.priority_badge(w.priority), ui.esc(common.fmt_date(w.due_date))] for aid, w in view.plane_writes]
         ui.html(ui.table(['Plane ID', 'Tiêu đề', 'action_id', 'Priority', 'Hạn chót'], rows,
-                         empty_text='Chưa có Work Item nào được Executor MOCK ghi.'))
+                         empty_text='Chưa có Work Item đã xác nhận và đọc lại được để hiển thị.'))
 
 
 def render() -> None:
     """Trang độc lập (giữ cho tương thích/test): header chung + thân “Kết quả thực thi”."""
     actor = common.require_actor()
-    layout.page_header(actor, 'Kết quả thực thi', 'Trạng thái từng action, Execution và read-back (Executor MOCK).')
+    executor = 'F08 isolated executor' if common.is_live_plane() else 'Executor MOCK'
+    layout.page_header(actor, 'Kết quả thực thi', f'Trạng thái từng action, Execution và read-back ({executor}).')
     render_body()

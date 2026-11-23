@@ -155,6 +155,31 @@ def test_inactive_member_status():
     assert (m.status, m.eligible, m.role) == ('inactive', False, 'workspace:member')
 
 
+def test_member_keeps_username_and_maps_full_name_from_profile_fields():
+    raw = [{'id': 'u1', 'display_name': 'ngoc.diep', 'first_name': 'Ngọc', 'last_name': 'Diệp',
+            'is_active': True, 'is_bot': False, 'role': 15}]
+
+    async def source(_pid):
+        return ['u1'], True
+
+    res = call(make(FakeSession({'get_workspace_members': raw}), project_member_source=source), 'list_members')
+    member = res.data.items[0]
+    assert member.display_name == 'ngoc.diep'
+    assert member.full_name == 'Ngọc Diệp'
+    assert member.preferred_name == 'Ngọc Diệp'
+
+
+def test_member_does_not_infer_full_name_from_username():
+    raw = [{'id': 'u1', 'display_name': 'ngoc.diep', 'is_active': True, 'is_bot': False, 'role': 15}]
+
+    async def source(_pid):
+        return ['u1'], True
+
+    member = call(make(FakeSession({'get_workspace_members': raw}), project_member_source=source),
+                  'list_members').data.items[0]
+    assert member.full_name is None and member.preferred_name == 'ngoc.diep'
+
+
 # ============================================================================ G04 enrich
 
 def test_search_enriches_every_row_from_detail():
@@ -216,6 +241,67 @@ def test_get_work_item_not_found_only_after_complete_read():
                work_item_id='fa881169-d99e-4337-bb76-b7a942a3912d')
     assert res.status == 'INCOMPLETE' and res.error_code == ErrorCode.PAGINATION_INCOMPLETE and res.data is None
     assert_coherent(res)
+
+
+# ------------------------------------------------------------------ state_group (bổ sung contract đã duyệt)
+
+
+def _detail_with(group):
+    raw = dict(SNAP['issue_details'][ITEM_A])
+    if group == '<missing>':
+        raw.pop('state_group', None)
+    else:
+        raw['state_group'] = group
+    return raw
+
+
+def _get_a(raw):
+    session = FakeSession({'get_projects': SNAP['projects'], 'get_issue_using_readable_identifier': raw})
+    return call(make(session), 'get_work_item', work_item_id='SBX-7')
+
+
+def test_state_group_mapped_from_real_g04_sample():
+    """G04 live: detail thật của SBX-7 có state_group="backlog" → giữ nguyên trong DTO (trước đây bị bỏ)."""
+    assert EVIDENCE['G04_issue_detail_sample']['state_group'] == 'backlog'
+    res = call(PlaneMockAdapter('success'), 'get_work_item', work_item_id='SBX-7')
+    assert res.status == 'SUCCESS' and res.data.state_group == 'backlog'
+    items = {i.work_item_id: i for i in call(PlaneMockAdapter('success'), 'search_work_items').data.items}
+    assert items[ITEM_A].state_group == 'backlog'
+    assert items[ITEM_2].state_group is None                                    # detail tổng hợp: null → None
+
+
+@pytest.mark.parametrize('group', ['backlog', 'unstarted', 'started', 'completed', 'cancelled'])
+def test_state_group_accepts_the_five_verified_groups(group):
+    assert group in {s['group'] for s in EVIDENCE['G04_list_states']['results']}   # bằng chứng live list_states
+    res = _get_a(_detail_with(group))
+    assert res.status == 'SUCCESS' and res.data.state_group == group
+
+
+@pytest.mark.parametrize('group, expected', [(None, None), ('<missing>', None), ({'group': 'started'}, 'started'),
+                                             ({'id': 'x', 'group': None}, None)])
+def test_state_group_absent_or_object_form(group, expected):
+    res = _get_a(_detail_with(group))
+    assert res.status == 'SUCCESS' and res.data.state_group == expected
+
+
+@pytest.mark.parametrize('group', ['triage', 'Done', 7, ['started']])
+def test_unknown_state_group_is_upstream_error_not_silently_dropped(group):
+    res = _get_a(_detail_with(group))
+    assert (res.status, res.error_code, res.data) == ('ERROR', ErrorCode.UPSTREAM_ERROR, None)
+    assert_coherent(res)
+
+
+def test_state_group_is_backward_compatible_and_outside_fingerprints():
+    """Dữ liệu cũ (không có state_group) vẫn hợp lệ; before_state_fingerprint F07 == F08 và KHÔNG đổi theo state_group."""
+    from executor.service import compute_work_item_fingerprint as f08_fp
+    from validator.fingerprint import compute_work_item_fingerprint as f07_fp
+    base = call(PlaneMockAdapter('success'), 'get_work_item', work_item_id='SBX-7').data
+    old = WorkItemDetail.model_validate(base.model_dump(mode='json', exclude={'state_group'}))
+    assert old.state_group is None
+    moved = base.model_copy(update={'state_group': 'completed'})
+    assert f07_fp(base) == f07_fp(old) == f07_fp(moved) == f08_fp(base) == f08_fp(moved)
+    with pytest.raises(ValueError):
+        WorkItemDetail.model_validate({**base.model_dump(mode='json'), 'state_group': 'triage'})
 
 
 def test_search_query_matches_title_and_description():

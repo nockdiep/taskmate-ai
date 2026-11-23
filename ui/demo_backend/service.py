@@ -257,6 +257,7 @@ class WorkItemsView:
     provenance: str
     fetched_at: datetime
     created_by_action: dict[str, str] = field(default_factory=dict)   # work_item_id -> action_id (Executor MOCK)
+    done_states_known: bool = True       # False khi READ contract không mang state group; UI không được suy đoán open/closed
 
 
 # ----------------------------------------------------------------------------- trạng thái sandbox
@@ -532,7 +533,7 @@ class DemoBackend:
 
     def member_name(self, project_id: str, member_id: str) -> str:
         m = self._members.get((project_id, member_id))
-        return m.display_name if m else f'(không rõ: {member_id})'
+        return m.preferred_name if m else f'(không rõ: {member_id})'
 
     # ------------------------------------------------------------------ Chat → Agent → Proposal
 
@@ -554,7 +555,9 @@ class DemoBackend:
         text = (text or '').strip()
         if not text:
             raise BackendError(ErrorCode.VALIDATION_FAILED, 'Tin nhắn trống.')
-        text = text[:MAX_CHAT_CHARS]
+        if len(text) > MAX_CHAT_CHARS:  # không cắt im lặng (mất nội dung người dùng gửi)
+            raise BackendError(ErrorCode.VALIDATION_FAILED,
+                               f'Tin nhắn dài {len(text)} ký tự, vượt giới hạn {MAX_CHAT_CHARS} của bản demo; hãy rút gọn.')
         rec.chat.append({'role': 'USER', 'content': text})
         with self._lock:
             if rec.pending_clarification is not None:
@@ -733,7 +736,7 @@ class DemoBackend:
                 groups.append(ReviewGroup(review=rr.model_copy(deep=True),
                                           batch=batch.model_copy(deep=True) if batch else None, actions=avs,
                                           decidable_ids=[av.action.action_id for av in avs if av.can_decide]))
-            members = [(m.member_id, m.display_name) for m in st.svc.store.members if m.status == 'active' and m.eligible]
+            members = [(m.member_id, m.preferred_name) for m in st.svc.store.members if m.status == 'active' and m.eligible]
             cycles = [(c.id, c.name) for c in st.svc.store.cycles]
             return ReviewView(actor=actor, groups=groups, edit_options=EditOptions(members=members, cycles=cycles))
 
@@ -1026,8 +1029,8 @@ class DemoBackend:
         pages = (items, members, cycles, labels)
         return WorkItemsView(
             actor=actor, items=list(items.items), states=states, done_state_ids=done,
-            members={m.member_id: m.display_name for m in members.items},
-            assignable_members=[(m.member_id, m.display_name) for m in members.items
+            members={m.member_id: m.preferred_name for m in members.items},
+            assignable_members=[(m.member_id, m.preferred_name) for m in members.items
                                 if m.status == 'active' and m.eligible],
             cycles=[(c.id, c.name) for c in cycles.items], labels={x.id: x.name for x in labels.items},
             read_complete=all(p.complete for p in pages), provenance=items.provenance or '—',

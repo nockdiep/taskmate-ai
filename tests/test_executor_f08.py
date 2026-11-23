@@ -2057,7 +2057,8 @@ def test_external_identity_preserves_preexisting_approval_fingerprints():
 
     with MockPlaneWriteAdapter().read_adapter() as reader:
         item = reader.get_work_item(project_id=P, work_item_id=ITEM, timeout_s=5).data
-    previous = item.model_dump(mode='json', exclude={'external_source', 'external_id', 'provenance'})
+    # Trường bổ sung sau D19 (external_*, state_group) không thuộc fingerprint → approval cũ vẫn hợp lệ.
+    previous = item.model_dump(mode='json', exclude={'external_source', 'external_id', 'provenance', 'state_group'})
     for field in ('assignee_ids', 'label_ids'):
         previous[field] = sorted(previous[field])
     identified = item.model_copy(update={'external_source': 'taskmate', 'external_id': 'act:1'})

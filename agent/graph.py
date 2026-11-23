@@ -4,6 +4,8 @@ START → load_minimal_context → reason_and_route
 reason_and_route ─┬ CALL_READ_TOOL     → execute_read_tool → observe → reason_and_route
                   ├ RUN_F05_EXTRACTION → run_f05 → reason_and_route
                   ├ ASK_CLARIFY        → ask_clarify → wait_user[interrupt] → start_continuation → reason_and_route
+                  ├ REGISTER_MEETING_SOURCE → register_meeting_source → reason_and_route
+                  │                      (ô chat chung: LLM coi tin nhắn là biên bản → nguồn F02 phía server)
                   ├ RUN_F02_EXTRACTION → run_f02 → reason_and_route                (ngày 3, chỉ khi có biên bản họp)
                   ├ ANSWER_READ_ONLY   → answer_read_only → finish
                   ├ BUILD_PROPOSAL     → build_proposal ─┬ F07/F06 chưa nối → finish (BLOCKED, fail closed)
@@ -31,10 +33,12 @@ from agent import trace
 from agent.f02 import (
     F02_PROMPT_VERSION,
     F02Extraction,
+    MeetingInput,
     build_f02_result,
     extract_meeting,
     meeting_span,
 )
+from agent.f01 import build_f01_result, f01_answer, goal_evidence, goal_ref
 from agent.f05 import F05_PROMPT_VERSION, F05Extraction, build_f05_result, extract_chat_request, to_work_item_draft
 from agent.hitl import (
     ApprovedActionValidatorPort,
@@ -55,6 +59,7 @@ from agent.ports import (
     LLMInvalidOutputError,
     LLMPort,
     LLMUnavailableError,
+    MeetingSourceRegistrarPort,
     PlaneReadPort,
     RecommenderPort,
     UserReply,
@@ -67,10 +72,13 @@ from agent.routing import (
     current_draft_fp,
     due_answer_issues,
     effective_project_id,
-    f02_assignment,
+    full_project_search_complete,
+    f02_member,
     f02_duplicate_check_complete,
     fresh_recommendation,
+    is_read_failure,
     latest_f03_call,
+    norm_name,
     read_complete_for,
     resolve_member,
     unresolved_reads,
@@ -131,6 +139,7 @@ from shared.models import (
     ToolBudget,
     ValidationResult,
     WaitState,
+    WorkItemDraft,
 )
 
 _EXECUTION_TO_ACTION_STATUS = {
@@ -166,6 +175,9 @@ class AgentDeps:
     execution_store: ExecutionStorePort | None = None
     """Durable execution claim. None → dùng `review` nếu nó hiện thực ExecutionStorePort (SQLiteReviewService);
     có F08 mà không có store → fail closed, không gọi F08."""
+    meeting_sources: MeetingSourceRegistrarPort | None = None
+    """Kho nguồn biên bản phía server (CÙNG kho F07 đọc để kiểm MEETING_SPAN). None → REGISTER_MEETING_SOURCE bị guard
+    từ chối (F02 chỉ qua runner.start_meeting như trước)."""
 
 
 class _Nodes:
@@ -235,7 +247,8 @@ class _Nodes:
             business_date=business_date.isoformat(),
             work_item_due_status=due_rows,
             due_status_truncated=due_truncated,
-            user_request=state.user_request,
+            user_request=(f'Chuyển biên bản đã đăng ký {state.meeting_input.source_ref} thành đề xuất công việc'
+                          if state.meeting_input is not None else state.user_request),
             user_replies=[t.text for t in state.user_turns],
             intent=state.intent.value if state.intent else None,
             project_id=state.project_id,
@@ -252,6 +265,7 @@ class _Nodes:
             f03_available=state.f03_available,
             unresolved_reads=unresolved_reads(state),
             input_kind='MEETING' if state.meeting_input is not None else 'CHAT',
+            meeting_source_registrable=state.meeting_source_registrable and state.meeting_input is None,
             project_scope_locked=state.project_scope_locked,
             f02_extraction=_f02_view(state.f02_extraction),
         )
@@ -270,7 +284,8 @@ class _Nodes:
         """Không gọi tool, không đoán project (§3.1). Chỉ mở run và ghi agent.run.started."""
         ev = trace.run_started(state, self._now(), model_version=self.d.llm.model_version, prompt_version=self.d.prompt_version)
         return apply_update(state, {'trace_outbox': [*state.trace_outbox, ev],
-                                    'f03_available': self.d.recommender is not None})
+                                    'f03_available': self.d.recommender is not None,
+                                    'meeting_source_registrable': self.d.meeting_sources is not None})
 
     def reason_and_route(self, state: AgentGraphState) -> dict[str, Any]:
         timer = NodeTimer(self.d.clock)
@@ -362,6 +377,10 @@ class _Nodes:
         planned: dict[str, str] = {}
 
         def build_f03_input(args: RecommendAssigneesArgs) -> RecommendAssigneesInput:
+            if args.title:   # §4.5: bản nháp của MỘT hạng mục F01 CREATE (guard: chỉ khi không có F05/F02)
+                return RecommendAssigneesInput(
+                    action_id=new_id(), project_id=args.project_id, request_id=new_id(), explicit_assignee=None,
+                    work_item_draft=WorkItemDraft(title=args.title.strip(), description=args.description or None))
             ex = state.f05_extraction
             assert ex is not None
             action_id = state.planned_action_id or new_id()
@@ -405,34 +424,52 @@ class _Nodes:
         draft_fp = current_draft_fp(state, outcome.tool_name)  # bằng chứng gắn với draft lúc gọi (C3/C4)
         events.append(trace.tool_called(state, self._now(), outcome, draft_fp=draft_fp))
         events.append(trace.tool_result(state, self._now(), outcome, source_ids=[r.source_id for r in records]))
+        has_rec = result.status in ('SUCCESS', 'INCOMPLETE') and isinstance(result.data, Recommendation)
+        if has_rec:
+            # INCOMPLETE = F03 trả Recommendation nhưng dữ liệu chưa đủ (data_complete/retrieval) — vẫn là gợi ý hợp lệ
+            # cho draft này, không phải lỗi tool; bằng chứng F03 phải có trong trace (§10.2).
+            events.append(trace.f03_recommendation(state, self._now(), result.data, call_id=outcome.call_id))
         upd.update({
             'tool_budget': budget,
             'physical_attempts': state.physical_attempts + len(outcome.attempts),
-            'pending_observation': self._normalize(result, outcome.args, records, draft_fp),
+            'pending_observation': self._normalize(result, outcome.args, records, draft_fp, run_id=state.run_id,
+                                                   attempt_count=max(1, len(outcome.attempts))),
             'trace_outbox': events,
         })
         if planned.get('action_id'):
             upd['planned_action_id'] = planned['action_id']
-        if result.status == 'SUCCESS' and isinstance(result.data, Recommendation):
+        if has_rec and not (outcome.args or {}).get('title'):
             upd['recommendation_draft_fp'] = draft_fp  # gợi ý này tính cho đúng draft (fingerprint 'f03') lúc gọi
         if time_exhausted(state, timer):
             # Hết hạn sau lời gọi tool (thành công HAY lỗi) → dừng ngay, không thêm lượt LLM (§3.2).
             self._stop(upd, StopReason.LIMIT_REACHED, 'agent_time')
+        elif outcome.tool_name == 'recommend_assignees' and result.status == 'ERROR':
+            if result.error_code == ErrorCode.LLM_UNAVAILABLE or (
+                result.error_code == ErrorCode.TIMEOUT and result.provenance == 'f03.ranker'
+            ):
+                self._llm_unavailable(state, upd, 'F03 không thể xếp hạng bằng LLM trong ngân sách hiện tại.')
+            elif result.error_code == ErrorCode.VALIDATION_FAILED:
+                self._stop(upd, StopReason.BLOCKED, error=ContractError(
+                    code=result.error_code, safe_message='F03 trả gợi ý không hợp lệ. Đã dừng trước Review.',
+                    retryable=False), state=state)
         return self._finish_time(state, upd, timer)
 
-    def _normalize(self, result, args: dict[str, Any], records, draft_fp: str | None = None) -> PendingObservation:
+    def _normalize(self, result, args: dict[str, Any], records, draft_fp: str | None = None, *,
+                   run_id: str | None = None, attempt_count: int = 1) -> PendingObservation:
         """ToolResult (port) → các model không-generic lưu được qua checkpoint (D02: observation = ToolObservation)."""
         obs, visible_complete = build_observation(result, max_chars=self.lim.observation_summary_max_chars)
         call_record = ToolCallRecord(
             call_id=result.call_id, tool_contract=result.tool_name, args_key=args_key(result.tool_name, args),
             status=result.status, complete=result.read_complete, visible_complete=visible_complete,
             chain_key=chain_key(result.tool_name, args, draft_fp), page_cursor=args.get('page_cursor'), draft_fp=draft_fp,
-            next_cursor=next_cursor_of(result))
+            next_cursor=next_cursor_of(result), run_id=run_id, attempt_count=attempt_count)
         observed = [ObservedRecord(kind=r.kind, source_id=r.source_id, project_id=r.project_id, name=r.name,
                                    call_id=result.call_id, tool_contract=result.tool_name, observed_at=result.observed_at,
                                    attrs=r.attrs) for r in records]
         rec = result.data if isinstance(result.data, Recommendation) else None
-        return PendingObservation(observation=obs, records=observed, call_record=call_record, recommendation=rec)
+        title = args.get('title') if rec is not None and result.tool_name == 'recommend_assignees' else None
+        return PendingObservation(observation=obs, records=observed, call_record=call_record, recommendation=rec,
+                                  recommendation_title=title or None)
 
     def observe(self, state: AgentGraphState) -> dict[str, Any]:
         """Đưa observation vào ngữ cảnh của vòng reasoning kế tiếp."""
@@ -449,8 +486,13 @@ class _Nodes:
             'tool_calls': [*state.tool_calls, pending.call_record],
             'pending_observation': None,
         }
-        if pending.recommendation is not None:
-            upd['recommendation'] = pending.recommendation
+        rec = pending.recommendation
+        if rec is not None and pending.recommendation_title:   # F03 cho một hạng mục F01: lưu riêng, không thay F05
+            upd['item_recommendations'] = {**state.item_recommendations, rec.recommendation_id: rec}
+            upd['item_recommendation_titles'] = {**state.item_recommendation_titles,
+                                                 rec.recommendation_id: norm_name(pending.recommendation_title)}
+        elif rec is not None:
+            upd['recommendation'] = rec
         return self._finish_time(state, upd, timer)
 
     def run_f05(self, state: AgentGraphState) -> dict[str, Any]:
@@ -543,6 +585,41 @@ class _Nodes:
             upd['intent'] = Intent.MEETING_TO_WORK
         return self._finish_time(state, upd, timer)
 
+    def register_meeting_source(self, state: AgentGraphState) -> dict[str, Any]:
+        """Ô chat chung → F02 (Contracts §4: meeting_text, project_id, source_ref). LLM đã chọn coi tin nhắn là biên bản;
+        node này (deterministic, không gọi LLM/tool) lấy NGUYÊN VĂN user_request — không cắt, không diễn giải — làm
+        meeting_text, server cấp source_ref + source_hash (D11) và đăng ký vào kho nguồn phía server (cùng kho F07 dùng
+        kiểm MEETING_SPAN) TRƯỚC khi có meeting_input. Sau đó các guard F02 hiện có áp dụng nguyên vẹn
+        (F05_NOT_FOR_MEETING, INTENT_MISMATCH, F02_ALREADY_EXTRACTED...). Trace chỉ ghi source_ref/độ dài/hash."""
+        timer = NodeTimer(self.d.clock)
+        d = state.pending_decision
+        assert d is not None and d.kind == 'REGISTER_MEETING_SOURCE'
+        upd: dict[str, Any] = {'pending_decision': None}
+        events = list(state.trace_outbox)
+        registrar = self.d.meeting_sources
+        assert registrar is not None and state.project_id  # guard bảo đảm (F02_SOURCE_UNAVAILABLE / F02_NO_PROJECT)
+        meeting = MeetingInput.build(source_ref=f'meeting-{new_id()}', meeting_text=state.user_request)
+        try:
+            registrar.register(project_id=state.project_id, source_ref=meeting.source_ref,
+                               meeting_text=meeting.meeting_text)
+        except Exception as exc:  # noqa: BLE001 — không lưu được nguồn → F07 không kiểm được span → fail closed
+            events.append(trace.step(state, self._now(), step_index=state.reasoning_steps,
+                                     selected='register_meeting_source', decision_kind='REGISTER_MEETING_SOURCE',
+                                     decision_summary='F02: không đăng ký được nguồn biên bản', accepted=False,
+                                     guard_reason='F02_SOURCE_REGISTER_FAILED', duration_ms=timer.elapsed_ms()))
+            upd['trace_outbox'] = events
+            self._stop(upd, StopReason.BLOCKED, error=ContractError(
+                code=ErrorCode.UPSTREAM_ERROR, safe_message=f'Không lưu được biên bản phía server ({type(exc).__name__})',
+                retryable=False), state=state)
+            return self._finish_time(state, upd, timer)
+        events.append(trace.step(state, self._now(), step_index=state.reasoning_steps, selected='register_meeting_source',
+                                 decision_kind='REGISTER_MEETING_SOURCE',
+                                 decision_summary=f'F02: đăng ký biên bản {meeting.source_ref} '
+                                                  f'({len(meeting.meeting_text)} ký tự, sha256 {meeting.source_hash[:12]})',
+                                 accepted=True, guard_reason=None, duration_ms=timer.elapsed_ms()))
+        upd.update({'meeting_input': meeting, 'intent': Intent.MEETING_TO_WORK, 'trace_outbox': events})
+        return self._finish_time(state, upd, timer)
+
     def ask_clarify(self, state: AgentGraphState) -> dict[str, Any]:
         """ASK_CLARIFY → WAIT_USER (§3). Run hiện tại kết thúc ở trạng thái chờ (D16: run.finished mang wait_state);
         graph dừng ở node wait_user (interrupt) và tiếp tục cùng thread khi có câu trả lời."""
@@ -554,10 +631,31 @@ class _Nodes:
             self._stop(upd, StopReason.LIMIT_REACHED, 'clarification_rounds')
             return self._finish_time(state, upd, timer)
         missing = list(d.missing_fields) or (list(state.f05_extraction.missing_fields) if state.f05_extraction else [])
-        clar = Clarification(question=d.clarification_question, missing_fields=missing,
+        question = d.clarification_question
+        extract_id = None
+        if state.f02_extraction and state.project_id and (not missing or 'assignee' in missing or 'assignee_text' in missing):
+            items = state.f02_extraction.candidates()
+            named_items = [item for item in items if item.extract_id in missing]
+            for item in named_items or items:
+                if not item.assignee_text:
+                    continue
+                member = f02_member(state, state.project_id, item)
+                if member.status == 'UNKNOWN' or (member.status == 'RESOLVED' and member.eligible):
+                    continue
+                extract_id = item.extract_id
+                question = (f'Với đầu việc “{item.title}”, “{item.assignee_text}” chưa xác định được một người '
+                            'đủ điều kiện. Hãy trả lời bằng họ tên đầy đủ hoặc member ID trong project.')
+                if member.status == 'AMBIGUOUS':
+                    options = [f'{r.name} ({r.source_id})' for r in state.observed_records.values()
+                               if r.kind == 'MEMBER' and r.project_id == state.project_id and r.source_id in member.candidates]
+                    question += ' Các tên khớp: ' + ', '.join(options) + '.'
+                missing = ['assignee']
+                break
+        clar = Clarification(question=question, missing_fields=missing,
                              context_action_ids=[a.action_id for a in state.draft_actions], created_at=self._now())
         upd = {'clarification': clar, 'wait_state': WaitState.WAIT_USER, 'pending_decision': None, 'pending_stop': None,
-               'pending_clarification_id': new_id(), 'clarification_rounds': state.clarification_rounds + 1,
+               'pending_clarification_id': new_id(), 'pending_f02_assignee_extract_id': extract_id,
+               'clarification_rounds': state.clarification_rounds + 1,
                'active_elapsed_ms': state.active_elapsed_ms + timer.elapsed_ms()}
         tmp = state.model_copy(update=upd)
         ev = trace.run_finished(tmp, self._now(), stop_reason=None, wait_state=WaitState.WAIT_USER, limit_kind=None,
@@ -585,7 +683,7 @@ class _Nodes:
         if reply.clarification_id != state.pending_clarification_id:  # runner đã kiểm; đây là phòng thủ lớp 2
             raise ValueError('reply không thuộc câu hỏi đang chờ')
         turn = UserTurn(reply_id=reply.reply_id, clarification_id=reply.clarification_id, text=reply.text,
-                        received_at=reply.received_at)
+                        received_at=reply.received_at, f02_assignee_extract_id=state.pending_f02_assignee_extract_id)
         upd = {
             'user_turns': [*state.user_turns, turn],
             'processed_reply_ids': [*state.processed_reply_ids, reply.reply_id],
@@ -593,6 +691,7 @@ class _Nodes:
                                                      created_at=reply.received_at)],
             'clarification': None,
             'pending_clarification_id': None,
+            'pending_f02_assignee_extract_id': None,
             'wait_state': WaitState.NONE,
             'continuation_run_id': new_id(),
         }
@@ -664,6 +763,26 @@ class _Nodes:
         if (d.intent or state.intent) == Intent.MEETING_TO_WORK:
             actions, upd = self._f02_actions(state, d, project_id, now)
             source_feature, source_ref = SourceFeature.F02, state.meeting_input.source_ref
+        elif (d.intent or state.intent) == Intent.GOAL_TO_WORK:
+            actions, upd = self._f01_actions(state, d, project_id, now)
+            source_feature, source_ref = SourceFeature.F01, goal_ref(state.user_request)
+            if not actions:
+                # §4.1: không có hạng mục CREATE → kết quả đối chiếu là câu trả lời read-only, không HITL.
+                pending = unresolved_reads(state)
+                if pending:
+                    # B2 như answer_read_only: còn lần đọc chưa xác minh → câu trả lời an toàn của backend (rationale là
+                    # văn bản LLM, có thể chứa kết luận "không có"); F01Result vẫn lưu để hiển thị có cấu trúc.
+                    answer, basis = unverified_read_answer(pending), 'BACKEND_UNVERIFIED_READ'
+                else:
+                    titles = {r.source_id: r.name for r in state.observed_records.values()
+                              if r.kind == 'WORK_ITEM' and r.name}
+                    read_any = any(c.tool_contract != 'recommend_assignees' for c in state.tool_calls)
+                    answer = f01_answer(upd['f01_result'], titles)
+                    basis = 'LLM_VERIFIED_READ' if read_any else 'LLM_NO_READ'
+                upd.update({'project_id': project_id, 'pending_decision': None, 'intent': Intent.GOAL_TO_WORK,
+                            'answer_text': answer, 'answer_basis': basis, 'answer_limitations': pending,
+                            'pending_stop': StopReason.ANSWER_READ_ONLY})
+                return self._finish_time(state, upd, timer)
         else:
             actions, upd = self._f05_action(state, d, project_id, now)
             source_feature, source_ref = SourceFeature.F05, None
@@ -726,11 +845,14 @@ class _Nodes:
                 limitations.append(f'{item.extract_id}: đã có Work Item trùng → không đề xuất tạo mới')
                 continue
             read_complete = f02_duplicate_check_complete(state, project_id, item.title)
-            assignee, resolution = f02_assignment(state, project_id, item.assignee_text)
-            if resolution in (AssignmentResolution.EXPLICIT_AMBIGUOUS, AssignmentResolution.EXPLICIT_NOT_FOUND):
-                limitations.append(f'{item.extract_id}: người được nêu chưa xác định duy nhất/không thuộc project → '
-                                   'để trống, người duyệt chọn (không đoán danh tính)')
-            elif resolution == AssignmentResolution.UNASSIGNED:
+            assignee = None
+            resolution = AssignmentResolution.UNASSIGNED
+            if item.assignee_text:
+                member = f02_member(state, project_id, item)
+                if member.status != 'RESOLVED' or not member.eligible:
+                    raise ValueError('F02 assignee must be resolved before building a proposal')
+                assignee, resolution = member.member_id, AssignmentResolution.EXPLICIT_RESOLVED
+            else:
                 limitations.append(f'{item.extract_id}: chưa có assignee; F03 theo từng action F02 chưa nối (ngày 4)')
             duplicates = []
             for claim in (c for c in spec.f02_duplicates if c.extract_id == item.extract_id):
@@ -746,6 +868,35 @@ class _Nodes:
                 snapshot_at=snapshot_at, now=now))
         result = build_f02_result(ex, project_id=project_id, now=now, limitations=limitations)
         return actions, {'f02_result': result}
+
+    def _f01_actions(self, state: AgentGraphState, d, project_id: str, now) -> tuple[list[ProposedAction], dict[str, Any]]:
+        """§4.1/§4.5: mỗi hạng mục CREATE (guard đã kiểm: đọc đủ toàn project, ref đã thấy, không trùng tên) → một
+        CREATE riêng, evidence GOAL_REFERENCE + PLANE_WORK_ITEM liên quan; KEEP/PARTIAL/CLARIFY chỉ nằm trong F01Result."""
+        spec = d.proposal
+        read_complete = full_project_search_complete(state)
+        ref = goal_ref(state.user_request)
+        snapshot_at = latest_observation_time(state)
+        actions: list[ProposedAction] = []
+        action_ids: dict[int, str] = {}
+        for i, item in enumerate(spec.f01_items):
+            if item.coverage != 'CREATE':
+                continue
+            payload = CreateWorkItemPayload(title=item.title.strip(), description=item.description or None)
+            # §4.5: hạng mục có gợi ý F03 (guard đã đối chiếu id + title + project) → RECOMMENDED, người dùng chọn ở F06;
+            # không có → UNASSIGNED. Không bao giờ tự gán assignee.
+            rec_id = item.recommendation_id
+            action = _new_action(action_id=new_id(), project_id=project_id, source_feature=SourceFeature.F01,
+                                 payload=payload, evidence_refs=goal_evidence(item, ref=ref, project_id=project_id,
+                                                                              now=now),
+                                 read_complete=read_complete, duplicates=[],
+                                 assignment_resolution=(AssignmentResolution.RECOMMENDED if rec_id
+                                                        else AssignmentResolution.UNASSIGNED),
+                                 recommendation_id=rec_id, snapshot_at=snapshot_at, now=now)
+            actions.append(action)
+            action_ids[i] = action.action_id
+        result = build_f01_result(spec.f01_items, goal_text=state.user_request, project_id=project_id,
+                                  read_complete=read_complete, action_ids=action_ids, now=now)
+        return actions, {'f01_result': result}
 
     def _validate_and_batch(self, state: AgentGraphState, upd: dict[str, Any], actions: list[ProposedAction], *,
                             project_id: str, source_feature: SourceFeature, source_ref: str | None, now) -> None:
@@ -795,6 +946,8 @@ class _Nodes:
         upd['draft_actions'] = [*state.draft_actions, *passed]
         if source_feature == SourceFeature.F02 and upd.get('f02_result') is not None:
             upd['f02_result'] = upd['f02_result'].model_copy(update={'batch_id': batch.batch_id})
+        if source_feature == SourceFeature.F01 and upd.get('f01_result') is not None:
+            upd['f01_result'] = upd['f01_result'].model_copy(update={'batch_id': batch.batch_id})
 
     def request_review(self, state: AgentGraphState) -> dict[str, Any]:
         """VALIDATED → PENDING_REVIEW (§6, §6.1): mở ReviewRequest ở F06 service (idempotent theo thread+batch) rồi
@@ -879,6 +1032,7 @@ class _Nodes:
             if a.status != ActionStatus.PENDING_REVIEW:
                 actions.append(a)
                 continue
+            prior_execution_count = len(executions)
             it = by_id.get(a.action_id)
             if it is None or it.decision is None:
                 status = ActionStatus.EXPIRED if outcome.status == 'EXPIRED' else ActionStatus.INVALIDATED
@@ -908,6 +1062,8 @@ class _Nodes:
                                            action_id=a.action_id, decision=it.decision.value if it and it.decision else None,
                                            payload_hash=a.payload_hash, reviewer_ref=it.reviewer_ref if it else None,
                                            result_status=status.value))
+            for execution in executions[prior_execution_count:]:
+                events.append(trace.f08_execution(tmp, self._now(), a.operation, execution))
         req = state.review_request
         upd = {**base, 'draft_actions': actions, 'errors': errors, 'trace_outbox': events,
                'executions': executions, 'pending_stop': None if edited else StopReason.COMPLETED,
@@ -1109,6 +1265,7 @@ class _Nodes:
         return {
             'CALL_READ_TOOL': 'execute_read_tool',
             'RUN_F05_EXTRACTION': 'run_f05',
+            'REGISTER_MEETING_SOURCE': 'register_meeting_source',
             'RUN_F02_EXTRACTION': 'run_f02',
             'ASK_CLARIFY': 'ask_clarify',
             'ANSWER_READ_ONLY': 'answer_read_only',
@@ -1199,7 +1356,7 @@ def _f03_outcome(state: AgentGraphState, project_id: str, spec) -> F03Outcome:
 
 def _read_failed_error(state: AgentGraphState) -> ContractError:
     """READ_FAILED giữ mã lỗi gốc của lần đọc lỗi gần nhất và retryable theo shared.errors.default_retryable."""
-    failed = [o for o in state.observations if o.status in ('ERROR', 'INCOMPLETE')]
+    failed = [o for o in state.observations if is_read_failure(o)]
     last = failed[-1]
     code = last.safe_error_code or ErrorCode.PAGINATION_INCOMPLETE
     return ContractError(
@@ -1253,8 +1410,24 @@ def _f02_view(ex: F02Extraction | None) -> dict[str, Any] | None:
             'limitations': list(ex.limitations)}
 
 
-ROUTER_BRANCHES = ('execute_read_tool', 'run_f05', 'run_f02', 'ask_clarify', 'answer_read_only', 'build_proposal', 'finish',
-                   'reason_and_route')
+ROUTER_BRANCHES = ('execute_read_tool', 'run_f05', 'register_meeting_source', 'run_f02', 'ask_clarify', 'answer_read_only',
+                   'build_proposal', 'finish', 'reason_and_route')
+
+
+def execute_approved_from_review(deps: AgentDeps, action: ProposedAction, *, approval_id: str,
+                                 review_request_id: str, now: datetime
+                                 ) -> tuple[ActionStatus, Execution | None, list[ContractError]]:
+    """F08 ở PROCESS RIÊNG (executor/run_approved.py): chạy đúng trình tự `_apply_approve` của graph cho MỘT action đã
+    duyệt trong F06 bền — approval durable khớp revision/hash → (recovery nếu đã có Execution) → hết hạn/consumed →
+    F07 revalidate → claim (action_id, revision) → F08 → save_execution → consume_approval. Không nhân bản logic;
+    claim SQLite chặn WRITE trùng giữa các process. deps cần review (ExecutionStorePort), approval_validator, executor."""
+    from types import SimpleNamespace
+    errors: list[ContractError] = []
+    executions: list[Execution] = []
+    status = _Nodes(deps)._apply_approve(
+        action, SimpleNamespace(approval_id=approval_id), SimpleNamespace(review_request_id=review_request_id),
+        now=now, errors=errors, executions=executions)
+    return status, (executions[0] if executions else None), errors
 
 
 def build_graph(deps: AgentDeps, *, checkpointer: Any | None = None):
@@ -1266,6 +1439,7 @@ def build_graph(deps: AgentDeps, *, checkpointer: Any | None = None):
     g.add_node('observe', n.observe)
     g.add_node('run_f05', n.run_f05)
     g.add_node('run_f02', n.run_f02)
+    g.add_node('register_meeting_source', n.register_meeting_source)
     g.add_node('ask_clarify', n.ask_clarify)
     g.add_node('wait_user', n.wait_user)
     g.add_node('start_continuation', n.start_continuation)
@@ -1284,6 +1458,8 @@ def build_graph(deps: AgentDeps, *, checkpointer: Any | None = None):
     g.add_conditional_edges('observe', n.after_loop_node, {'reason_and_route': 'reason_and_route', 'finish': 'finish'})
     g.add_conditional_edges('run_f05', n.after_loop_node, {'reason_and_route': 'reason_and_route', 'finish': 'finish'})
     g.add_conditional_edges('run_f02', n.after_loop_node, {'reason_and_route': 'reason_and_route', 'finish': 'finish'})
+    g.add_conditional_edges('register_meeting_source', n.after_loop_node,
+                            {'reason_and_route': 'reason_and_route', 'finish': 'finish'})
     g.add_conditional_edges('ask_clarify', n.after_ask, {'wait_user': 'wait_user', 'finish': 'finish'})
     g.add_edge('wait_user', 'start_continuation')
     g.add_edge('start_continuation', 'reason_and_route')

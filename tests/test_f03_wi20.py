@@ -248,19 +248,12 @@ class _BogusRanker:
         )]
 
 
-def test_adapter_invalid_evidence_filtered(seeded):
-    """Ranker tra MS-999 / SK-KHONG-TON-TAI -> F03 loc bo, ghi
-    limitation; MS-17 that van giu lai (qua adapter)."""
+def test_adapter_rejects_entire_recommendation_with_invalid_evidence(seeded):
     adapter = _adapter(seeded, llm_client=_BogusRanker())
     res = adapter.recommend_assignees(_google_login_input(),
                                       timeout_s=45.0)
-    assert res.status == "SUCCESS"
-    top = res.data.candidates[0]
-    assert top.member_id == "MEM-05"
-    assert "MS-999" not in top.evidence_work_item_ids
-    assert "MS-17" in top.evidence_work_item_ids
-    assert "SK-KHONG-TON-TAI" not in top.skill_evidence_refs
-    assert any("MS-999" in l for l in res.data.limitations)
+    assert res.status == "ERROR" and res.error_code.value == "VALIDATION_FAILED"
+    assert res.data is None and not res.read_complete
 
 
 # ---------------------------------------------------------------------------
@@ -324,7 +317,7 @@ def test_adapter_chroma_only_failure_not_silent(seeded, monkeypatch):
         assert res.error_code is not None
         assert res.read_complete is False
     else:
-        assert res.status == "SUCCESS"
+        assert res.status == "INCOMPLETE" and not res.read_complete
         assert res.data.data_complete is False
         assert any("chroma" in l.lower()
                    for l in res.data.limitations)
@@ -340,7 +333,7 @@ def test_adapter_timeout_zero(seeded):
     adapter = _adapter(seeded)
     res = adapter.recommend_assignees(_google_login_input(),
                                       timeout_s=0.0)
-    assert res.status == "SUCCESS"
+    assert res.status == "INCOMPLETE" and not res.read_complete
     assert res.data.evaluated_member_ids == []
     assert res.data.candidates == []
     assert res.data.data_complete is False
@@ -392,10 +385,9 @@ def test_f07_verify_recommendation_no_f03_001(seeded):
     assert res.status == "SUCCESS"
     store = seeded["store"]
     result = verify(
-        res.data, action_id=inp.action_id, revision="WI-20-1",
-        snapshot=store.snapshot,
-        skill_profiles=store.skill_profiles,
+        res.data, action_id=inp.action_id, revision=1,
+        snapshot=store.evidence_snapshot(),
+        skill_profiles=[p for profiles in store.skill_profiles.values() for p in profiles],
         now=datetime.now(timezone.utc),
     )
-    violations = _violations_of(result)
-    assert not any("F03-001" in str(v) for v in violations), violations
+    assert result.passed, result.errors

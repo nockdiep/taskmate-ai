@@ -92,6 +92,10 @@ def is_agent_backend() -> bool:
     return getattr(get_backend(), 'mode', 'demo') == 'agent'
 
 
+def is_live_plane() -> bool:
+    return is_agent_backend() and bool(getattr(get_backend(), 'plane_live', False))
+
+
 def token() -> str | None:
     return st.session_state.get(TOKEN_KEY)
 
@@ -271,12 +275,13 @@ def render_action_card(av: ActionView) -> None:
 
     if av.validation is not None:
         v = av.validation
+        f07_label = 'F07 production' if is_agent_backend() else 'F07 mock'
         if v.passed:
-            ui.html(ui.note(f'<b>F07 (mock, rev {v.revision})</b>: đạt kiểm tra deterministic · '
+            ui.html(ui.note(f'<b>{f07_label} (rev {v.revision})</b>: đạt kiểm tra deterministic · '
                             f'{ui.esc(fmt_dt(v.checked_at))}', 'ok', 'shield'))
         else:
             errs = '; '.join(f'<b>{ui.esc(e.policy_rule_id)}</b> {ui.esc(e.safe_message)}' for e in v.errors)
-            ui.html(ui.note(f'<b>F07 (mock, rev {v.revision}) chặn</b>: {errs}', 'error', 'alert'))
+            ui.html(ui.note(f'<b>{f07_label} (rev {v.revision}) chặn</b>: {errs}', 'error', 'alert'))
     if av.note:
         st.warning(md_inline(av.note))
 
@@ -319,7 +324,7 @@ def render_recommendation(rv: RecommendationView | None, *, expanded: bool = Fal
                 f'đã xét {len(rec.evaluated_member_ids)}/{len(rec.eligible_member_ids)} thành viên đủ điều kiện · '
                 f'data_complete={ui.esc(rec.data_complete)} · {ui.esc(rec.model_version)}</div>')
         ui.html(f03_quality_note(rv) + f03_candidates_html(rv))
-        st.caption('F03 chỉ đề xuất, không tự giao việc — muốn giao người, chọn trong “Sửa đề xuất (EDIT)” rồi duyệt.')
+        st.caption('F03 chỉ đề xuất, không tự giao việc — muốn giao người, chọn ở mục “Người phụ trách” bên dưới rồi duyệt.')
 
 
 F03_MAX = 3   # §5.5
@@ -372,7 +377,9 @@ def render_execution(ex: Execution | None) -> None:
     if rb is not None:
         rb_txt = (f'<div class="tm-cell-muted" style="margin-top:.4rem">Read-back: confirmed={ui.esc(rb.confirmed)} · '
                   f'đối soát={ui.esc(rb.reconciliation_status or "—")} · {ui.esc(fmt_dt(rb.checked_at))}</div>')
+    executor_label = 'F08 isolated executor' if is_live_plane() else 'Executor MOCK'
+    plane_suffix = '' if is_live_plane() else ' (Plane MOCK)'
     ui.html(f'<div style="margin:.4rem 0 .2rem"><div class="tm-proposal__meta" style="margin-bottom:.45rem">'
-            f'<b style="color:#171936">Execution (Executor MOCK)</b>{ui.status_badge(ex.status.value)}'
-            f'<span>attempt {ui.esc(ex.attempt_id)} · Plane ID {ui.esc(ex.plane_work_item_id or "—")} (Plane MOCK)'
+            f'<b style="color:#171936">Execution ({executor_label})</b>{ui.status_badge(ex.status.value)}'
+            f'<span>attempt {ui.esc(ex.attempt_id)} · Plane ID {ui.esc(ex.plane_work_item_id or "—")}{plane_suffix}'
             f'</span></div>{ui.steps(steps)}{rb_txt}</div>')

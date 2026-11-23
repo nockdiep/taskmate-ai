@@ -54,7 +54,9 @@ def _header_card(av: ActionView) -> None:
         ui.html(f'<div class="tm-proposal__meta">{ui.badge(common.OP_LABEL.get(op, op), "blue", title=op)}'
                 f'{common.status_label_badge(a.status)}</div>'
                 f'<div class="tm-prop-title">{ui.esc(common.action_title(av))}</div>')
-        nxt = _NEXT_STEP.get(a.status)
+        nxt = (_NEXT_STEP.get(a.status) if a.status != ActionStatus.SUCCESS else
+               ('Work Item đã được tạo trên Plane và đã đọc lại để xác nhận.' if common.is_live_plane()
+                else _NEXT_STEP[ActionStatus.SUCCESS]))
         if nxt:
             tone = {ActionStatus.SUCCESS: 'ok', ActionStatus.REJECTED: 'error', ActionStatus.FAILED: 'error',
                     ActionStatus.INVALIDATED: 'error'}.get(a.status, 'info')
@@ -140,8 +142,8 @@ def _f03_card(av: ActionView) -> None:
         return
     with ui.card('prop_f03'):
         ui.html(ui.card_head('Gợi ý người thực hiện', 'user',
-                             sub='Chỉ là gợi ý để tham khảo — hệ thống không tự giao việc. Chọn người bằng “Sửa '
-                                 'đề xuất” ở trang Phê duyệt.'))
+                             sub='Chỉ là gợi ý để tham khảo — hệ thống không tự giao việc. Chọn người ở mục '
+                                 '“Người phụ trách” trên trang Phê duyệt, rồi duyệt.'))
         if not rv.verified:
             ui.html(ui.note('Gợi ý người thực hiện không qua được kiểm tra bằng chứng nên không được hiển thị.',
                             'error', 'alert'))

@@ -144,14 +144,12 @@ def _no_score_keys(obj) -> bool:
 # Chon client: mock mac dinh, dotenv khong phu thuoc kieu tra ve
 # ---------------------------------------------------------------------------
 
-def test_mock_is_default_without_key(monkeypatch):
-    """Khong co LLM_API_KEY -> MockRanker (duong chinh cua WI-12)."""
+def test_configured_ranker_requires_key(monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", "")
-    client = make_ranker()
-    assert isinstance(client, MockRanker)
-    assert client.model_version == "mock-deterministic-v1"
-    assert make_ranker(api_key="").model_version \
-        == "mock-deterministic-v1"
+    with pytest.raises(LLMKeyMissingError):
+        make_ranker()
+    with pytest.raises(LLMKeyMissingError):
+        make_ranker(api_key="")
 
 
 def test_dotenv_return_type_not_assumed(tmp_path, monkeypatch):
@@ -288,18 +286,11 @@ class _BogusRanker:
         )]
 
 
-def test_unknown_evidence_id_filtered_with_limitation(seeded):
-    """Ranker tra MS-999 / SK-KHONG-TON-TAI -> F07 loc bo, ghi
-    limitation; MS-17 that van giu lai."""
-    rec = recommend_assignees(
-        _google_login_input(), store=seeded["store"],
-        llm_client=_BogusRanker(), backend="fts")
-    top = rec.candidates[0]
-    assert top.member_id == "MEM-05"
-    assert "MS-999" not in top.evidence_work_item_ids
-    assert "MS-17" in top.evidence_work_item_ids
-    assert "SK-KHONG-TON-TAI" not in top.skill_evidence_refs
-    assert any("MS-999" in l for l in rec.limitations)
+def test_unknown_evidence_id_rejects_even_with_valid_ref(seeded):
+    from f03.recommend import F03OutputRejectedError
+    with pytest.raises(F03OutputRejectedError, match="F07-F03-001"):
+        recommend_assignees(_google_login_input(), store=seeded["store"],
+                            llm_client=_BogusRanker(), backend="fts")
 
 
 # ---------------------------------------------------------------------------
@@ -370,24 +361,24 @@ def _fake_claude_response(candidates):
         assert url == "https://api.anthropic.com/v1/messages"
         payload = json.loads(body.decode("utf-8"))
         assert payload["model"] == "claude-sonnet-5-5"
-        assert payload["temperature"] == 0.1
+        # claude-sonnet-5-5 tu choi sampling khac mac dinh (HTTP 400) → khong gui temperature.
+        assert "temperature" not in payload
+        assert payload["output_config"]["format"]["type"] == "json_schema"
         assert headers["x-api-key"] == "sk-test-fake"
         assert headers["anthropic-version"] == "2023-06-01"
         return {
             "content": [{
                 "type": "text",
-                "text": "```json\n"
-                        + json.dumps(candidates, ensure_ascii=False)
-                        + "\n```",
+                "text": json.dumps(candidates, ensure_ascii=False),
             }],
             "model": "claude-sonnet-5-5",
+            "stop_reason": "end_turn",
         }
     return transport
 
 
 def test_claude_client_mocked_http():
-    """ClaudeClient parse dung response Anthropic (ke ca ```json
-    fence), tra thu tu nhu LLM xep; khong goi mang that."""
+    """ClaudeClient parse native structured output, tra thu tu nhu LLM xep; khong goi mang that."""
     transport = _fake_claude_response([
         {"member_id": "MEM-05", "fit_level": "HIGH",
          "rationale": "Có kinh nghiệm Android, từng sửa MS-17.",

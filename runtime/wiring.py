@@ -376,6 +376,9 @@ class F07ApprovalRevalidator:
 # ============================================================================ composition root
 
 
+RecommenderFactory = Callable[[PlaneReadPort], RecommenderPort]
+"""Dựng RecommenderPort (F03) từ PlaneReadPort của runtime (f03.agent_adapter.F03RecommenderAdapter(plane=...))."""
+
 ExecutorFactory = Callable[[F07ApprovalRevalidator], ExecutorPort]
 """Dựng ExecutorPort (F08) từ F07 revalidator của runtime. G07: hiện thực nằm trong executor/ (vd.
 `lambda rv: executor.agent_port.F08Executor(..., revalidate=rv.revalidate_approved_action, ...)`) và chỉ được ghép
@@ -404,14 +407,21 @@ class Runtime:
                                          source_ref=source_ref, meeting_text=meeting_text,
                                          session_member_id=session_member_id)
 
-    def reviewer(self, *, session_user_id: str, project_id: str, plane_member_id: str) -> ReviewerContext:
+    def reviewer(self, *, session_user_id: str, project_id: str, plane_member_id: str,
+                 snapshot: PlaneReadSnapshotBridge | None = None) -> ReviewerContext:
         """ReviewerContext cho POST quyết định, dựng PHÍA SERVER: vai trò TaskMate từ SessionDirectory, vai trò Plane
-        đọc lại từ Plane READ (TaskMate ∩ Plane, §6.2). Không có vai trò TaskMate → PermissionError."""
+        đọc lại từ Plane READ (TaskMate ∩ Plane, §6.2). Không có vai trò TaskMate → PermissionError.
+
+        snapshot: CHỈ dùng khi dựng màn hình — tái dùng bản đọc Plane của CÙNG lần dựng trang (không phải cache theo
+        thời gian). Đường POST quyết định không truyền tham số này → luôn đọc lại Plane."""
         role = self.sessions.taskmate_role(session_user_id=session_user_id, project_id=project_id)
         if role is None:
             raise PermissionError('tài khoản không có vai trò trong project (server session)')
-        plane_role = PlaneReadSnapshotBridge(self.plane, project_id, timeout_s=self.read_timeout_s) \
-            .plane_role_of(plane_member_id)
+        if snapshot is None:
+            snapshot = PlaneReadSnapshotBridge(self.plane, project_id, timeout_s=self.read_timeout_s)
+        elif snapshot.project_id != project_id:
+            raise ValueError('snapshot thuộc project khác với project của phiên')
+        plane_role = snapshot.plane_role_of(plane_member_id)
         return ReviewerContext(session_user_id=session_user_id, plane_member_id=plane_member_id,
                                project_id=project_id, taskmate_role=role,
                                plane_can_write=normalize_plane_role(plane_role) in ('admin', 'member'),
@@ -425,13 +435,16 @@ class Runtime:
 def build_runtime(*, data_dir: str | Path, llm: LLMPort, sessions: SessionDirectory,
                   plane: PlaneReadPort | None = None, executor_factory: ExecutorFactory | None = None,
                   recommender: RecommenderPort | None = None, clock: Clock | None = None,
-                  read_timeout_s: float = DEFAULT_READ_TIMEOUT_S) -> Runtime:
+                  read_timeout_s: float = DEFAULT_READ_TIMEOUT_S,
+                  recommender_factory: RecommenderFactory | None = None) -> Runtime:
     """Dựng Agent runtime với F07 / F06 durable production + Plane READ + trace.
 
     - plane=None → PlaneMockAdapter offline (MOCK, không chứng minh kết nối Plane; Gate PENDING). Plane thật: truyền
       PlaneMCPReadAdapter đã cấu hình (resolve_live_config + stdio_session_factory) — cần token + Gate G01–G04.
     - executor_factory=None → F08 NOT WIRED: approval hợp lệ dừng ở APPROVED, không có thao tác ghi.
-    - recommender=None → F03 không khả dụng (Agent ghi F03_UNAVAILABLE); F03RecommenderAdapter cần seed snapshot WI-08.
+    - recommender / recommender_factory: F03 (RecommenderPort). recommender_factory nhận CÙNG PlaneReadPort mà Agent và
+      F07 dùng (vd. `lambda p: F03RecommenderAdapter(plane=p, ...)`, f03.plane_source) — F03 đọc members/Work Item
+      qua port này, không qua snapshot. Không có cả hai → F03 không khả dụng (Agent ghi F03_UNAVAILABLE).
     """
     from plane.mock_adapter import PlaneMockAdapter
 
@@ -444,6 +457,8 @@ def build_runtime(*, data_dir: str | Path, llm: LLMPort, sessions: SessionDirect
         wiring['plane_read'] = 'MOCK (PlaneMockAdapter, snapshot tổng hợp)'
     else:
         wiring['plane_read'] = type(plane).__name__
+    if recommender is None and recommender_factory is not None:
+        recommender = recommender_factory(plane)  # cùng port READ với Agent/F07 (§5.2: Plane là nguồn members/items)
     wiring['f03'] = type(recommender).__name__ if recommender is not None else 'NOT WIRED (None → F03_UNAVAILABLE)'
 
     trace_store = TraceStore(data / 'trace.sqlite3')
@@ -459,14 +474,17 @@ def build_runtime(*, data_dir: str | Path, llm: LLMPort, sessions: SessionDirect
                      review=review,
                      # Graph: có F07 revalidate mà thiếu F08 → INVALIDATED (fail closed); không có cả hai → APPROVED.
                      approval_validator=revalidator if executor is not None else None,
-                     executor=executor, execution_store=review)
+                     executor=executor, execution_store=review,
+                     # Ô chat chung → F02: Agent đăng ký nguyên văn tin nhắn vào CÙNG kho F07 đọc (MEETING_SPAN).
+                     meeting_sources=meetings)
     runner = AgentRunner(deps, trace_sink=ObservabilityTraceSink(trace_store),
                          checkpointer=open_sqlite_checkpointer(data / 'agent_checkpoints.sqlite3'))
     wiring.update({'agent': 'LangGraph AgentRunner (SQLite checkpointer)', 'llm': type(llm).__name__,
                    'f07': 'validator.proposal + validator.revalidate (production)',
                    'f06': 'SQLiteReviewService (durable; required-role policy của agent.hitl)',
                    'trace': 'observability.TraceStore'})
-    wiring['f02_sources'] = 'MeetingSourceStore (in-memory, server-side) → F07 meeting_sources'
+    wiring['f02_sources'] = ('MeetingSourceStore (in-memory, server-side) → F07 meeting_sources; nguồn từ '
+                             'start_meeting hoặc Agent REGISTER_MEETING_SOURCE (ô chat chung)')
     return Runtime(runner=runner, review=review, trace_store=trace_store, plane=plane, revalidator=revalidator,
                    executor=executor, sessions=sessions, read_timeout_s=read_timeout_s, wiring=wiring,
                    meetings=meetings)
@@ -474,4 +492,5 @@ def build_runtime(*, data_dir: str | Path, llm: LLMPort, sessions: SessionDirect
 
 __all__ = ['SystemClock', 'SessionDirectory', 'StaticSessionDirectory', 'ObservabilityTraceSink', 'FreshPlaneRead',
            'PlaneReadSnapshotBridge', 'MeetingSourceStore', 'F07ProposalValidator', 'RequesterTrackingReviewService',
-           'F07ApprovalRevalidator', 'ExecutorFactory', 'Runtime', 'build_runtime', 'as_port_result']
+           'F07ApprovalRevalidator', 'ExecutorFactory', 'RecommenderFactory', 'Runtime', 'build_runtime',
+           'as_port_result']

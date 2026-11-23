@@ -12,8 +12,9 @@ from pathlib import Path
 import pytest
 
 from runtime import StaticSessionDirectory, build_runtime
+from plane.mock_adapter import DEFAULT_SNAPSHOT, PlaneMockAdapter, load_fixture
 from shared.models import ActionStatus, ErrorCode, Intent
-from tests.agent_doubles import D, ScriptedLLM, T
+from tests.agent_doubles import D, FakeClock, ScriptedLLM, T
 from ui.agent_backend import DEFAULT_ACTORS, AgentActor, AgentBackend, UnavailableLLM
 from ui.demo_backend import BackendError
 
@@ -76,6 +77,62 @@ def test_login_uses_server_side_directory_and_plane_role(backend):
     with pytest.raises(BackendError) as e:
         b.whoami(tok)
     assert e.value.error.code == ErrorCode.AUTH_FAILED
+
+
+def _live_backend(tmp_path, plane, actors):
+    sessions = StaticSessionDirectory({(a.actor_id, a.project_id): a.taskmate_role for a in actors})
+    return AgentBackend(build_runtime(data_dir=tmp_path, llm=ScriptedLLM([]), sessions=sessions, plane=plane),
+                        actors, project_names={P: 'Plane Sandbox'}, plane_live=True)
+
+
+def test_live_login_intersects_allowlist_with_fresh_plane_roster_and_uses_full_name(tmp_path):
+    snapshot = load_fixture(DEFAULT_SNAPSHOT)
+    owner_row = next(m for m in snapshot['workspace_members'] if m['id'] == DEFAULT_ACTORS[0].plane_member_id)
+    owner_row.update({'display_name': 'member_5', 'first_name': 'Nguyễn Ngọc', 'last_name': 'Diệp'})
+    plane = PlaneMockAdapter('success', snapshot=snapshot)
+    unauthorized = AgentActor('configured-but-absent', 'Old name', P, '00000000-0000-4000-8000-000000000099',
+                              DEFAULT_ACTORS[0].taskmate_role)
+    b = _live_backend(tmp_path, plane, [DEFAULT_ACTORS[0], unauthorized])
+    try:
+        [option] = b.list_login_options()
+        assert option.actors == [(DEFAULT_ACTORS[0].actor_id, 'Nguyễn Ngọc Diệp',
+                                  DEFAULT_ACTORS[0].taskmate_role)]
+        token = b.login_sandbox(DEFAULT_ACTORS[0].actor_id, P)
+        actor = b.whoami(token)
+        assert actor.display_name == 'Nguyễn Ngọc Diệp'
+        assert actor.plane_member_id == DEFAULT_ACTORS[0].plane_member_id
+        assert actor.taskmate_role == DEFAULT_ACTORS[0].taskmate_role  # never inferred from Plane role
+    finally:
+        b.close()
+
+
+def test_live_login_fails_closed_for_incomplete_roster(tmp_path):
+    plane = PlaneMockAdapter('timeout')
+    b = _live_backend(tmp_path, plane, [DEFAULT_ACTORS[0]])
+    try:
+        with pytest.raises(BackendError) as exc:
+            b.list_login_options()
+        assert exc.value.error.code == ErrorCode.PAGINATION_INCOMPLETE
+    finally:
+        b.close()
+
+
+def test_live_login_rechecks_membership_after_option_was_rendered(tmp_path):
+    snapshot = load_fixture(DEFAULT_SNAPSHOT)
+    plane = PlaneMockAdapter('success', snapshot=snapshot)
+    b = _live_backend(tmp_path, plane, [DEFAULT_ACTORS[0]])
+    try:
+        assert b.list_login_options()[0].actors
+        # Replace the live source between render and submit: the second read must not trust the stale option.
+        removed = load_fixture(DEFAULT_SNAPSHOT)
+        removed['project_members'][P] = [mid for mid in removed['project_members'][P]
+                                         if mid != DEFAULT_ACTORS[0].plane_member_id]
+        b.runtime.plane = PlaneMockAdapter('success', snapshot=removed)
+        with pytest.raises(BackendError) as exc:
+            b.login_sandbox(DEFAULT_ACTORS[0].actor_id, P)
+        assert exc.value.error.code == ErrorCode.FORBIDDEN
+    finally:
+        b.close()
 
 
 def test_chat_runs_real_agent_and_f07_then_pending_review(backend):
@@ -176,6 +233,30 @@ def test_f02_meeting_from_ui_runs_real_f07_and_per_action_review(backend):
     assert res.find(drop.action.action_id).action.status == ActionStatus.REJECTED
     assert res.plane_writes == [] and res.find(keep.action.action_id).execution is None
     assert sorted(b.session_proposal_ids(tok)) == sorted([keep.action.action_id, drop.action.action_id])
+
+
+def test_f01_goal_via_chat_runs_real_f07_f06_and_keeps_existing_items(backend):
+    """F01 qua đường chat của UI → AgentRunner thật → F07 production (mục CREATE) → F06 chờ duyệt; KEEP chỉ trong kết quả."""
+    from plane.mock_adapter import PlaneMockAdapter
+    from runtime import FreshPlaneRead
+    items = FreshPlaneRead(lambda: PlaneMockAdapter('success')).search_work_items(
+        project_id=P, query=None, page_cursor=None, timeout_s=10).data.items
+    existing = items[0]
+    f01 = D('BUILD_PROPOSAL', 'đối chiếu mục tiêu', intent=Intent.GOAL_TO_WORK, proposal={'f01_items': [
+        {'goal_part': 'Phần đã có', 'coverage': 'KEEP', 'work_item_refs': [existing.work_item_id],
+         'rationale': 'Work Item hiện có đã đáp ứng'},
+        {'goal_part': 'Giám sát lỗi production', 'coverage': 'CREATE', 'rationale': 'chưa có Work Item nào',
+         'title': 'Thiết lập giám sát lỗi production', 'description': 'Cảnh báo lỗi 5xx cho môi trường production'}]})
+    b = backend(ScriptedLLM([_read('search_work_items', project_id=P), f01]))
+    tok = b.login_sandbox(OWNER, P)
+    reply = b.send_chat(tok, 'Mục tiêu: hệ thống có giám sát lỗi production và giữ các việc đang có')
+    assert reply.startswith('[Agent] Đã lập 1 đề xuất') and 'Chưa có thay đổi nào trên Plane' in reply
+    [g] = b.get_review_view(tok).groups
+    [av] = g.actions
+    assert av.action.source_feature.value == 'F01' and av.action.payload.title == 'Thiết lập giám sát lỗi production'
+    assert av.validation.passed and av.can_decide                           # F07 production + F06 thật
+    assert [e.kind for e in av.action.evidence_refs] == ['GOAL_REFERENCE']
+    assert b.get_result_view(tok).plane_writes == []
 
 
 def test_f02_input_rules_and_overlap_guard(backend):
@@ -460,37 +541,7 @@ def test_agent_mode_never_falls_back_to_demo_backend(agent_ui, monkeypatch):
     assert at.exception                                                     # lỗi hiện ra, không giả là đang chạy
 
 
-def test_f02_mode_in_ui_submits_meeting_to_real_agent(agent_ui):
-    """UI chế độ F02 (Agent runtime): dán biên bản → Agent thật (LLM kịch bản) → F07 → thẻ đề xuất trong chat;
-    F01 hiển thị BLOCKED, không giả lập."""
-    from ui.views import chat as chat_view
-    from ui.views import common
-    agent_ui['llm'] = ScriptedLLM(list(F02_ROUTE), f02=[F02_LLM])
-    at = st_testing.AppTest.from_file(APP, default_timeout=30).run()
-    next(btn for btn in at.button if btn.label == 'Vào sandbox').click()
-    at.run()
-    b = agent_ui['b']
-    tok = at.session_state[common.TOKEN_KEY]
-
-    f01 = st_testing.AppTest.from_function(_render_view, args=('chat',), default_timeout=30)
-    f01.session_state[common.TOKEN_KEY] = tok
-    f01.session_state[chat_view.MODE_KEY] = 'F01'
-    f01.run()
-    assert not f01.exception and any('F01 Goal-to-Work: BLOCKED' in m.value for m in f01.markdown)
-
-    view = st_testing.AppTest.from_function(_render_view, args=('chat',), default_timeout=30)
-    view.session_state[common.TOKEN_KEY] = tok
-    view.session_state[chat_view.MODE_KEY] = 'F02'
-    view.run()
-    assert not view.exception
-    view.text_area(key=chat_view.MEETING_KEY).set_value(MEETING)
-    next(btn for btn in view.button if btn.label == 'Gửi biên bản cho Agent').click()
-    view.run()
-    assert not view.exception
-    assert any('Đã lập 2 đề xuất' in m.value for m in view.markdown)
-    assert len(b.session_proposal_ids(tok)) == 2
-    assert sum('tm-sum__title' in m.value for m in view.markdown) == 2      # thẻ đề xuất từ dữ liệu có cấu trúc
-    assert b.get_result_view(tok).plane_writes == []
+# Ô chat thống nhất (không còn chế độ F02/F01 riêng): xem ui/tests/test_ui_unified_chat.py.
 
 
 def test_chat_view_shows_prompt_immediately_and_rejects_overlapping_submit(agent_ui):

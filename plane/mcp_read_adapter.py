@@ -20,9 +20,9 @@ Ràng buộc (SPEC v7.2 §3.1, §7.2, §9, §9.1; Contracts §3, §9, §12; revi
 - Chỉ coi là đọc đủ khi CÓ bằng chứng: envelope có total_count/next_page_results khớp; list trần chỉ được tin là
   đủ khi tool nằm trong `trusted_full_list_tools` (cấu hình sau khi Gate G03 xác minh) — mặc định rỗng.
 - list_members chỉ trả member được `project_member_source` xác minh thuộc project (hồ sơ lấy từ workspace,
-  role="workspace:<role>"). Live hiện KHÔNG có nguồn đã xác minh (G02/G03) → INCOMPLETE, không data (H-04).
+  role="workspace:<role>"). Plane Cloud dùng REST v2; thiếu nguồn hoặc đọc thiếu → INCOMPLETE (H-04).
 - Scope fail-closed: allowed_project_ids bắt buộc; list_projects lọc theo actor_projects(actor_scope).
-- Không giữ token: API key chỉ chuyển vào env của process MCP con; không log, không đưa vào ToolResult.
+- API key READ dùng cho MCP và REST membership phía server; không log, không đưa vào ToolResult.
 """
 from __future__ import annotations
 
@@ -42,6 +42,8 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, timezone
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Protocol
 
+from plane.project_membership import CloudProjectMembership
+from plane.work_item_list import CloudWorkItemList
 from shared.contracts import ToolResult
 from shared.models import (
     ErrorCode,
@@ -252,11 +254,13 @@ def map_member(raw: dict[str, Any], *, project_id: str, fetched_at: datetime) ->
     phải bot (ADR-001 G03). role là role WORKSPACE (role theo project chưa có nguồn) → tiền tố "workspace:".
     """
     raw_role = raw.get('role_slug') or _PLANE_ROLE_BY_NUMBER.get(raw.get('role'), str(raw.get('role') or 'unknown'))
-    display = raw.get('display_name') or ' '.join(
-        p for p in (raw.get('first_name'), raw.get('last_name')) if p) or raw['id']
+    name_parts = (raw.get('first_name'), raw.get('last_name'))
+    full_name = ' '.join(part.strip() for part in name_parts if isinstance(part, str) and part.strip())
+    username = raw.get('display_name')
+    display = (username.strip() if isinstance(username, str) else '') or full_name or raw['id']
     active = raw.get('is_active') is True
     return MemberSummary(
-        member_id=raw['id'], project_id=project_id, display_name=display,
+        member_id=raw['id'], project_id=project_id, display_name=display, full_name=full_name or None,
         status='active' if active else 'inactive', role=f'workspace:{raw_role}',
         eligible=active and raw.get('is_bot') is False, fetched_at=fetched_at,
     )
@@ -279,7 +283,22 @@ def _work_item_fields(raw: dict[str, Any], *, project_id: str) -> dict[str, Any]
         'due_date': _due_date(raw.get('target_date')),
         'created_at': raw['created_at'],
         'updated_at': raw['updated_at'],
+        # G04: detail MCP mang `state_group` (vd. "backlog"); thiếu/null → None. Giá trị ngoài 5 nhóm đã xác minh →
+        # lỗi validate → UPSTREAM_ERROR (như priority: không âm thầm đổi/bỏ dữ liệu trạng thái).
+        'state_group': _state_group(raw.get('state_group')),
     }
+
+
+def _state_group(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, dict):  # phòng khi server trả object state đầy đủ
+        value = value.get('group')
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError('state_group không hợp lệ')
+    return value
 
 
 def map_work_item_summary(raw: dict[str, Any], *, project_id: str) -> WorkItemSummary:
@@ -469,9 +488,13 @@ class _AuthzRunner:
 # ============================================================================ adapter
 
 ActorProjects = Callable[[str], Iterable[str]]
+REST_WORK_ITEMS = 'rest-v1-issues'
+"""Nhãn provenance của Work Item đọc qua work_item_source (Plane Cloud REST v1, plane.work_item_list)."""
 ProjectMemberSource = Callable[[str], Awaitable['tuple[Iterable[str], bool] | None']]
+WorkItemSource = Callable[[str], Awaitable['tuple[list[dict[str, Any]], bool] | None']]
+"""Danh sách Work Item ĐẦY ĐỦ trường detail của MỘT project (Plane Cloud REST, plane.work_item_list). None → INCOMPLETE."""
 """project_id → (member_ids đã xác minh thuộc project, complete) hoặc None nếu không có dữ liệu cho project đó.
-Chạy trên event loop của adapter (có thể là lời gọi đọc). Hiện CHƯA có nguồn live đã xác minh (G02/G03)."""
+Chạy trên event loop của adapter; Plane Cloud dùng danh sách project member REST v2 (GM-01)."""
 
 
 class PlaneMCPReadAdapter:
@@ -486,6 +509,9 @@ class PlaneMCPReadAdapter:
     - trusted_full_list_tools: tool trả list trần đã được Gate xác minh là trả đủ (mặc định rỗng → INCOMPLETE).
     - project_member_source: nguồn membership PROJECT đã xác minh. None (mặc định) → list_members INCOMPLETE,
       không trả workspace member như project member (H-04).
+    - work_item_source: danh sách Work Item đủ trường detail (Plane Cloud REST). Có → search_work_items/get_work_item
+      đọc từ đây (1 lời gọi, cycle_id đúng); ownership từng row vẫn qua _verify_ownership(owner_required=True), map
+      bằng map_work_item_*; None trả về → INCOMPLETE. None (mặc định, host không phải Cloud) → đường MCP như cũ.
     - max_inflight: số lời gọi LOGIC tối đa còn chạy trên loop, GỒM lời gọi đã quá hạn mà transport chưa dừng
       (H-02). Đầy → lời gọi mới bị từ chối ngay (UPSTREAM_ERROR).
     - max_transport_calls: số lời gọi MCP THÔ đồng thời tối đa trên session (M-03) — giới hạn thực tế ở tầng
@@ -503,6 +529,7 @@ class PlaneMCPReadAdapter:
         actor_projects: ActorProjects | None = None,
         trusted_full_list_tools: Iterable[str] = (),
         project_member_source: ProjectMemberSource | None = None,
+        work_item_source: WorkItemSource | None = None,
         enrich_concurrency: int = DEFAULT_ENRICH_CONCURRENCY,
         max_inflight: int = DEFAULT_MAX_INFLIGHT,
         max_transport_calls: int = DEFAULT_MAX_TRANSPORT_CALLS,
@@ -535,6 +562,7 @@ class PlaneMCPReadAdapter:
         self._actor_projects = actor_projects
         self._trusted = trusted
         self._member_source = project_member_source
+        self._work_item_source = work_item_source
         self._enrich_concurrency = enrich_concurrency
         self._max_inflight = max_inflight
         self._transport_slots = asyncio.Semaphore(max_transport_calls)  # gắn loop khi dùng lần đầu (3.10+)
@@ -643,9 +671,17 @@ class PlaneMCPReadAdapter:
         mapping G02 có phiên bản). Không đọc PLANE_WRITE_TOKEN. `session_factory` chỉ dùng cho test.
         """
         if session_factory is None:
+            cfg = resolve_live_config(server_version=server_version, api_key=api_key, workspace_slug=workspace_slug,
+                                      api_host_url=api_host_url)
+            is_cloud = cfg.get('host', 'https://api.plane.so').rstrip('/').lower() == 'https://api.plane.so'
+            if 'project_member_source' not in adapter_kwargs and is_cloud:
+                adapter_kwargs['project_member_source'] = CloudProjectMembership(workspace_slug=cfg['slug'],
+                                                                                 api_key=cfg['key'])
+            if 'work_item_source' not in adapter_kwargs and is_cloud:
+                adapter_kwargs['work_item_source'] = CloudWorkItemList(workspace_slug=cfg['slug'], api_key=cfg['key'])
             session_factory = stdio_session_factory(
-                server_version=server_version, api_key=api_key, workspace_slug=workspace_slug,
-                api_host_url=api_host_url, command=command)
+                server_version=cfg['version'], api_key=cfg['key'], workspace_slug=cfg['slug'],
+                api_host_url=cfg.get('host'), command=command)
         loop = _LoopThread()
         ready: concurrent.futures.Future = concurrent.futures.Future()
         stop_holder: dict[str, asyncio.Event] = {}
@@ -917,6 +953,27 @@ class PlaneMCPReadAdapter:
 
     # ------------------------------------------------------------------ tra cứu nội bộ
 
+    async def _rest_rows(self, project_id: str) -> list[dict[str, Any]]:
+        """Toàn bộ Work Item của project từ work_item_source (Plane Cloud REST), đã xác minh ownership TỪNG row.
+
+        Fail-closed: nguồn trả None / không đủ → INCOMPLETE (không data); kết quả sai kiểu → UPSTREAM_ERROR; row thiếu
+        `project` → UPSTREAM_ERROR, row project khác → SCOPE_VIOLATION (_verify_ownership, owner_required=True: row REST
+        luôn mang `project`, khác row rút gọn của MCP list)."""
+        if self._deadline_passed():
+            raise PlaneReadError(ErrorCode.TIMEOUT, 'quá deadline trước khi gọi nguồn Work Item')
+        listed = await self._work_item_source(project_id)  # type: ignore[misc]
+        if listed is None:
+            raise _Incomplete()
+        if not (isinstance(listed, tuple) and len(listed) == 2 and isinstance(listed[1], bool)):
+            raise PlaneReadError(ErrorCode.UPSTREAM_ERROR, 'nguồn Work Item trả dữ liệu không hợp lệ')
+        rows, complete = list(listed[0]), listed[1]
+        if not complete:
+            raise _Incomplete()
+        if not all(isinstance(r, dict) for r in rows):
+            raise PlaneReadError(ErrorCode.UPSTREAM_ERROR, 'row không hợp lệ')
+        self._verify_ownership(rows, project_id, owner_required=True)
+        return rows
+
     async def _project_rows(self) -> tuple[list[dict[str, Any]], bool]:
         rows, complete = await self._rows('get_projects')
         for r in rows:
@@ -994,7 +1051,7 @@ class PlaneMCPReadAdapter:
     def list_members(self, *, project_id: str, page_cursor: str | None = None,
                      timeout_s: float) -> ToolResult[PaginatedResult[MemberSummary]]:
         """Member của PROJECT (H-04): chỉ member được `project_member_source` xác minh; hồ sơ lấy từ workspace.
-        Không có nguồn membership (mặc định live, chờ G02/G03) → INCOMPLETE không data: không bao giờ trả workspace
+        Không có nguồn membership → INCOMPLETE không data: không bao giờ trả workspace
         member như danh sách project member, kể cả khi workspace list được tin là đủ."""
         def pre() -> None:
             self._check_project(project_id, page_cursor)
@@ -1012,15 +1069,28 @@ class PlaneMCPReadAdapter:
             if not all(isinstance(i, str) and i for i in ids):
                 raise PlaneReadError(ErrorCode.UPSTREAM_ERROR, 'nguồn membership trả ID không hợp lệ')
             member_ids = set(ids)
-            rows, workspace_complete = await self._rows('get_workspace_members')
+            cloud_roster = isinstance(self._member_source, CloudProjectMembership)
+            try:
+                rows, workspace_complete = await self._rows('get_workspace_members')
+            except PlaneReadError:
+                if cloud_roster:
+                    raise _Incomplete() from None
+                raise
             by_id = {r['id']: r for r in rows}
             missing = member_ids - by_id.keys()
+            if cloud_roster:
+                if missing or any(not isinstance(by_id[mid].get(key), bool)
+                                  for mid in member_ids for key in ('is_active', 'is_bot')):
+                    raise _Incomplete()
             if missing and workspace_complete:
                 raise PlaneReadError(ErrorCode.UPSTREAM_ERROR, 'member của project không có trong workspace')
             now = self._now()
             items = [map_member(r, project_id=project_id, fetched_at=now) for r in rows if r['id'] in member_ids]
-            complete = membership_complete and workspace_complete and not missing
-            return self._page(items, complete, 'get_workspace_members')
+            # An exhausted Cloud roster is authoritative for this project. The workspace lookup only has
+            # to supply every profile on that roster; its bare list remains untrusted for workspace enumeration.
+            complete = membership_complete and not missing and (workspace_complete or cloud_roster)
+            tool = 'get_workspace_members+rest-v2-project-members' if cloud_roster else 'get_workspace_members'
+            return self._page(items, complete, tool)
 
         return self._execute('list_members', timeout_s, pre, body)
 
@@ -1059,6 +1129,12 @@ class PlaneMCPReadAdapter:
             self._check_project(project_id, page_cursor)
 
         async def body():
+            if self._work_item_source is not None:   # Plane Cloud REST: 1 lời gọi, row đủ trường detail
+                items = [map_work_item_summary(r, project_id=project_id) for r in await self._rest_rows(project_id)]
+                if query:
+                    q = query.casefold()
+                    items = [i for i in items if q in i.title.casefold() or q in (i.description or '').casefold()]
+                return self._page(items, True, REST_WORK_ITEMS)
             rows, complete = await self._rows('list_project_issues', {'project_id': project_id})
             # Row rút gọn (G04) không có `project`: ownership chứng minh bằng detail của từng row (_issue_detail).
             self._verify_ownership(rows, project_id, owner_required=False)
@@ -1102,7 +1178,15 @@ class PlaneMCPReadAdapter:
                 if m.group(1).upper() != identifier.upper():
                     raise PlaneReadError(ErrorCode.SCOPE_VIOLATION, 'readable ID không thuộc project')
                 sequence_id = int(m.group(2))
-            else:
+            if self._work_item_source is not None:   # cùng nguồn với search_work_items → cycle_id nhất quán
+                rows = await self._rest_rows(project_id)
+                match = next((r for r in rows if (_sequence_number(r.get('sequence_id')) == sequence_id if m
+                                                  else r.get('id') == work_item_id)), None)
+                if match is None:   # _rest_rows chỉ trả danh sách đã đọc ĐỦ → NOT_FOUND có căn cứ (Contracts §12)
+                    raise PlaneReadError(ErrorCode.NOT_FOUND, 'không tìm thấy work item')
+                return map_work_item_detail(match, project_id=project_id,
+                                            provenance=self._provenance(REST_WORK_ITEMS)), True
+            if not m:
                 rows, complete = await self._rows('list_project_issues', {'project_id': project_id})
                 # Danh sách lẫn project khác không đủ tin cậy để kết luận NOT_FOUND (H-01).
                 self._verify_ownership(rows, project_id, owner_required=False)
@@ -1170,6 +1254,6 @@ def stdio_session_factory(*, command: str = 'npx', server_info: dict[str, Any] |
 __all__ = [
     'READ_TOOL_ALLOWLIST', 'BARE_LIST_TOOLS', 'PLANE_MCP_PACKAGE', 'PlaneMCPReadAdapter', 'AllowlistedSession',
     'McpSession', 'PlaneReadError', 'ToolNotAllowedError', 'classify_error_text', 'error_code_for_status',
-    'extract_page', 'dedupe_rows', 'ProjectMemberSource', 'map_project', 'map_member', 'map_work_item_summary', 'map_work_item_detail', 'map_plane_ref',
+    'extract_page', 'dedupe_rows', 'ProjectMemberSource', 'WorkItemSource', 'REST_WORK_ITEMS', 'map_project', 'map_member', 'map_work_item_summary', 'map_work_item_detail', 'map_plane_ref',
     'resolve_live_config', 'stdio_session_factory',
 ]

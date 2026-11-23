@@ -615,10 +615,21 @@ class MemberSummary(UtcModel):
     member_id: PlaneMemberID
     project_id: PlaneProjectID
     display_name: NonEmptyStr
+    full_name: NonEmptyStr | None = None
+    """Plane profile full name. None means the READ source did not provide first/last name."""
     status: NonEmptyStr
     role: NonEmptyStr
     eligible: bool
     fetched_at: UtcDatetime
+
+    @property
+    def preferred_name(self) -> str:
+        """Human-facing name; assignment identity remains member_id."""
+        return self.full_name or self.display_name
+
+StateGroup = Literal['backlog', 'unstarted', 'started', 'completed', 'cancelled']
+"""Nhóm trạng thái Plane (Gate G03/G04 live: list_states trả đủ 5 nhóm; Work Item detail có `state_group`)."""
+
 
 class WorkItemSummary(UtcModel):
     external_source: str | None = None
@@ -635,6 +646,9 @@ class WorkItemSummary(UtcModel):
     due_date: date | None = None
     created_at: UtcDatetime
     updated_at: UtcDatetime
+    state_group: StateGroup | None = None
+    """[Bổ sung, đã duyệt] tùy chọn, tương thích ngược: None = nguồn không cung cấp. Phục vụ F03 (§5.2/§5.3: phân biệt
+    việc mở/đã xong cho workload & lịch sử). KHÔNG thuộc before_state_fingerprint (danh sách include tường minh)."""
 
 class WorkItemDetail(WorkItemSummary):
     provenance: NonEmptyStr

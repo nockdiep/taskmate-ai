@@ -68,9 +68,10 @@ class RouterDecisionWire(_Wire):
     asserts_absence: bool
     proposal_json: str = Field(description=(
         'Khi kind=BUILD_PROPOSAL: phần "proposal" dưới dạng CHUỖI JSON object theo đúng schema sau (không thêm khóa '
-        'khác; KHÔNG đưa title/description/priority/due_date — backend lấy từ kết quả F05/F02 đã kiểm tra; khóa '
-        f'không dùng thì bỏ qua): {_proposal_schema_doc()}. Ý nghĩa các khóa như quy tắc trong system prompt. '
-        'Các kind khác: "".'))
+        'khác; khóa không dùng thì bỏ qua): ' + _proposal_schema_doc() + '. F05/F02: KHÔNG đưa title/description/'
+        'priority/due_date ở cấp proposal — backend lấy từ kết quả F05/F02 đã kiểm tra. F01 (intent GOAL_TO_WORK): mỗi '
+        'phần tử f01_items có coverage CREATE BẮT BUỘC có "title" (và có thể có "description", "recommendation_id") '
+        'ngay trong phần tử đó. Ý nghĩa các khóa như quy tắc trong system prompt. Các kind khác: "".'))
 
 
 class F05ExtractionWire(_Wire):

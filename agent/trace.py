@@ -15,10 +15,11 @@ from typing import TYPE_CHECKING, Any, Iterable
 from agent.ids import new_id
 from agent.routing import guard_code
 from agent.tools import READ_TOOL_NAMES, TOOL_SPECS
+from observability.f03_payload import f03_recommendation_payload
 from shared.models import EventEnvelope, EventType, StopReason, WaitState
 
 if TYPE_CHECKING:
-    from shared.models import ValidationResult
+    from shared.models import Execution, Operation, Recommendation, ValidationResult
     from agent.routing import RouterDecision
     from agent.state import AgentGraphState
     from agent.tools import DispatchOutcome
@@ -214,7 +215,8 @@ def step(state: 'AgentGraphState', now: datetime, *, step_index: int, selected: 
 
 
 NOT_ALLOWED_TOOL = '[NOT_ALLOWED]'
-_SAFE_SELECTED = frozenset({'RUN_F05_EXTRACTION', 'RUN_F02_EXTRACTION', 'ASK_CLARIFY', 'ANSWER_READ_ONLY',
+_SAFE_SELECTED = frozenset({'RUN_F05_EXTRACTION', 'RUN_F02_EXTRACTION', 'REGISTER_MEETING_SOURCE',
+                            'register_meeting_source', 'ASK_CLARIFY', 'ANSWER_READ_ONLY',
                             'BUILD_PROPOSAL', 'STOP_READ_FAILED', 'CALL_READ_TOOL', 'f05_extract', 'f02_extract',
                             'llm.route'})
 
@@ -270,6 +272,17 @@ def tool_result(state: 'AgentGraphState', now: datetime, outcome: 'DispatchOutco
     }, span_id=outcome.call_id)
 
 
+def f03_recommendation(state: 'AgentGraphState', now: datetime, rec: 'Recommendation', *,
+                       call_id: str) -> EventEnvelope:
+    """§10.2 f03.recommendation: bằng chứng F03 (ID ứng viên/evidence/skill, data_complete, limitation) cho MỖI
+    Recommendation Agent nhận được (SUCCESS hoặc INCOMPLETE). span_id = call_id của agent.tool.result tương ứng
+    để Trace Viewer ghép đúng lời gọi. Văn bản ngắn (gaps/limitations) che tên theo D24."""
+    known, maybe = sensitive_terms(state)
+    payload = f03_recommendation_payload(
+        rec, redact=lambda text: redact_text(text, known, limit=len(text) + 1, maybe_terms=maybe) or '')
+    return _event(state, EventType.F03_RECOMMENDATION, now, payload, span_id=call_id)
+
+
 def llm_usage(state: 'AgentGraphState', now: datetime, *, purpose: str, model: str | None,
               input_tokens: int | None, output_tokens: int | None, latency_ms: int | None) -> EventEnvelope:
     return _event(state, EventType.AGENT_LLM_USAGE, now, {
@@ -306,6 +319,17 @@ def f06_review(state: 'AgentGraphState', now: datetime, *, review_request_id: st
         'payload_hash': payload_hash,
         'result_status': result_status,
     }, action_id=action_id)
+
+
+def f08_execution(state: 'AgentGraphState', now: datetime, operation: 'Operation', ex: 'Execution') -> EventEnvelope:
+    """Correlate the bound F08 result with the Agent trace, including on durable recovery."""
+    rb = ex.readback
+    return _event(state, EventType.F08_EXECUTION, now, {
+        'action_id': ex.action_id, 'attempt_id': ex.attempt_id, 'operation': operation.value,
+        'result': ex.status.value, 'plane_work_item_id': ex.plane_work_item_id,
+        'readback_status': ('CONFIRMED' if rb.confirmed else 'UNCONFIRMED') if rb else None,
+        'reconciliation_status': rb.reconciliation_status if rb else None,
+    }, action_id=ex.action_id)
 
 
 def run_finished(state: 'AgentGraphState', now: datetime, *, stop_reason: StopReason | None, wait_state: WaitState,

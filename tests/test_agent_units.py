@@ -393,6 +393,54 @@ def _ready_state(plane: FakePlaneRead, *, assignee_text=None, cycle_text=None, s
     return s
 
 
+def _member_resolution_state(rows):
+    plane = FakePlaneRead(FakeClock())
+    plane.data['members']['proj-web'] = rows
+    state = _state(project_id='proj-web')
+    result = plane.list_members(project_id='proj-web', page_cursor=None, timeout_s=1)
+    return _observe(state, result, 'list_members', {'project_id': 'proj-web'})
+
+
+def test_member_resolution_full_name_accented_and_unaccented_uses_member_id():
+    state = _member_resolution_state([
+        {'member_id': 'mem-diep', 'display_name': 'ngoc.diep', 'full_name': 'Ngọc Diệp',
+         'status': 'active', 'role': 'member', 'eligible': True},
+    ])
+    for mention in ('Ngọc Diệp', 'Ngoc Diep'):
+        resolved = resolve_member(state, 'proj-web', mention)
+        assert (resolved.status, resolved.member_id) == ('RESOLVED', 'mem-diep')
+
+
+def test_member_resolution_unique_short_name():
+    state = _member_resolution_state([
+        {'member_id': 'mem-diep', 'display_name': 'ngoc.diep', 'full_name': 'Ngọc Diệp',
+         'status': 'active', 'role': 'member', 'eligible': True},
+        {'member_id': 'mem-linh', 'display_name': 'thuy.linh', 'full_name': 'Lê Thùy Linh',
+         'status': 'active', 'role': 'member', 'eligible': True},
+    ])
+    resolved = resolve_member(state, 'proj-web', 'Diệp')
+    assert (resolved.status, resolved.member_id) == ('RESOLVED', 'mem-diep')
+
+
+def test_member_resolution_duplicate_short_name_is_ambiguous():
+    state = _member_resolution_state([
+        {'member_id': 'mem-a', 'display_name': 'a.linh', 'full_name': 'Nguyễn Mỹ Linh',
+         'status': 'active', 'role': 'member', 'eligible': True},
+        {'member_id': 'mem-b', 'display_name': 'b.linh', 'full_name': 'Trần Hà Linh',
+         'status': 'active', 'role': 'member', 'eligible': True},
+    ])
+    resolved = resolve_member(state, 'proj-web', 'Linh')
+    assert resolved.status == 'AMBIGUOUS' and set(resolved.candidates) == {'mem-a', 'mem-b'}
+
+
+def test_member_resolution_missing_name_is_not_found():
+    state = _member_resolution_state([
+        {'member_id': 'mem-diep', 'display_name': 'ngoc.diep', 'full_name': 'Ngọc Diệp',
+         'status': 'active', 'role': 'member', 'eligible': True},
+    ])
+    assert resolve_member(state, 'proj-web', 'Minh Anh').status == 'NOT_FOUND'
+
+
 def _proposal(**spec):
     spec.setdefault('assignment_resolution', AssignmentResolution.UNASSIGNED)
     if spec['assignment_resolution'] == AssignmentResolution.UNASSIGNED:

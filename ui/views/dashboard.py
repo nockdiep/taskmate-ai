@@ -77,8 +77,9 @@ def _status_card(wi: WorkItemsView) -> None:
     if other:
         segments.append(('Khác (không rõ trạng thái)', other, '#E5E7EB'))
     with ui.card('dash_status'):
+        plane_label = 'Plane live' if common.is_live_plane() else 'Plane MOCK'
         ui.html(ui.card_head('Tình trạng Work Items', 'chart',
-                             sub='Theo trạng thái trên Plane MOCK (đọc qua adapter READ).'))
+                             sub=f'Theo trạng thái trên {plane_label} (đọc qua adapter READ).'))
         ui.html(ui.donut(segments, center_value=len(wi.items), center_label='Work Items'))
 
 
@@ -155,7 +156,7 @@ def activity_item(e: EventEnvelope, now: datetime) -> dict | None:
         return dict(icon='layers', tone=tone, meta=f'Work Items • {when}',
                     title=f'Executor MOCK: {ui.esc(result)} · {ui.esc(p.get("plane_work_item_id") or aid)}')
     if t == EventType.F03_RECOMMENDATION:
-        n = len(p.get('candidates') or [])
+        n = len(p.get('candidate_ids') or [])  # payload chuẩn §10.2 (observability.f03_payload)
         return dict(icon='user', tone='violet', meta=f'AI Workspace • {when}', title=f'F03 gợi ý {n} ứng viên')
     return None
 
@@ -184,9 +185,14 @@ def render() -> None:
                        'Trợ lý AI hỗ trợ tạo, quản lý và phân công Work Item theo ngữ cảnh dự án.')
     backend, token = common.get_backend(), common.token()
     try:
-        wi = backend.get_work_items_view(token)
-        res = backend.get_result_view(token)
-        rv = backend.get_review_view(token)
+        # Agent runtime: ba view dùng CHUNG một bản đọc Plane của lần dựng trang này (không đọc lại members/cycles).
+        dashboard_views = getattr(backend, 'dashboard_views', None)
+        if callable(dashboard_views):
+            wi, res, rv = dashboard_views(token)
+        else:
+            wi = backend.get_work_items_view(token)
+            res = backend.get_result_view(token)
+            rv = backend.get_review_view(token)
     except BackendError as e:
         common.handle_error(e)
         return

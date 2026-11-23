@@ -22,7 +22,7 @@ import pytest
 from f03 import llm_client, recommend, seed_f03
 from f03.canonical import work_item_source_hash
 from f03.llm_client import ClaudeClient, LLMError, MockRanker, RankedCandidate
-from f03.recommend import F03Budget, recommend_assignees
+from f03.recommend import F03Budget, F03OutputRejectedError, F03RankerUnavailableError, recommend_assignees
 from shared.models import Priority, Recommendation, RecommendAssigneesInput, WorkItemDraft
 
 PROJECT_ID = seed_f03.PROJECT_ID
@@ -169,8 +169,7 @@ def test_p2_1_forced_fts_rejects_content_not_matching_snapshot(env):
     assert "MS-1" not in ev, "noi dung FTS khac snapshot khong duoc dung lam evidence"
     assert all("CŨ" not in e.title and "stale" not in e.excerpt for e in ev.values())
     assert rec.retrieval_coverage.read_complete is False
-    # Schema §5.5: data_complete (du member/ho so/workload) tach rieng khoi retrieval coverage
-    assert rec.data_complete is True
+    assert rec.data_complete is False  # F07 rejects complete recommendations with incomplete retrieval
     assert any("outdated" in l or "khong khop snapshot" in l for l in rec.limitations)
     assert any("outdated" in l for l in rec.retrieval_coverage.limitations)
     _assert_contract(rec)
@@ -193,7 +192,7 @@ def test_p2_2_partial_fts_index_propagates_to_coverage(env):
     con.close()
     rec = recommend_assignees(_inp(), store=env["store"], llm_mode="mock", backend="fts")
     assert rec.retrieval_coverage.read_complete is False
-    assert rec.data_complete is True  # hai chi bao rieng (Schema §5.5)
+    assert rec.data_complete is False
     assert any("MS-5" in l for l in rec.retrieval_coverage.limitations)
     assert any("MS-5" in l for l in rec.limitations)
     _assert_contract(rec)
@@ -242,6 +241,7 @@ _MALFORMED = [
     ("member_id", ""),
     ("fit_level", ["HIGH"]),
     ("fit_level", "VERY_HIGH"),
+    ("fit_level", "high"),
     ("rationale", {"x": 1}),
     ("rationale", 42),
 ]
@@ -253,7 +253,8 @@ def _transport_returning(payload, *, record=None, sleep_s=0.0):
             record.append({"timeout": timeout, "body": json.loads(body.decode("utf-8"))})
         if sleep_s:
             time.sleep(sleep_s)
-        return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]}
+        return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                "stop_reason": "end_turn"}
     return transport
 
 
@@ -273,25 +274,22 @@ def test_p2_3_non_object_element_raises():
 
 
 @pytest.mark.parametrize("field,value", _MALFORMED)
-def test_p2_3_malformed_candidate_falls_back_safely_end_to_end(env, field, value):
+def test_p2_3_malformed_candidate_rejected_end_to_end(env, field, value):
     client = ClaudeClient(api_key="sk-test", model="claude-sonnet-5-5",
                           transport=_transport_returning([dict(_GOOD, **{field: value})]))
-    rec = recommend_assignees(_inp(), store=env["store"], llm_client=client, backend="fts")
-    assert rec.model_version == MockRanker.model_version
-    assert any("MockRanker" in l for l in rec.limitations)
-    _assert_contract(rec)
+    with pytest.raises(F03OutputRejectedError):
+        recommend_assignees(_inp(), store=env["store"], llm_client=client, backend="fts")
 
 
-def test_p2_3_custom_client_wrong_types_also_fall_back(env):
+def test_p2_3_custom_client_wrong_types_also_rejected(env):
     class Bad:
         model_version = "bad-v1"
 
         def rank(self, request, max_candidates=3):
             return [RankedCandidate(member_id="MEM-01", fit_level="HIGH", rationale="x",
                                     evidence_work_item_ids=[{"id": 1}], gaps=[1])]
-    rec = recommend_assignees(_inp(), store=env["store"], llm_client=Bad(), backend="fts")
-    assert rec.model_version == MockRanker.model_version
-    _assert_contract(rec)
+    with pytest.raises(F03OutputRejectedError):
+        recommend_assignees(_inp(), store=env["store"], llm_client=Bad(), backend="fts")
 
 
 def test_p2_3_well_formed_claude_response_still_accepted(env):
@@ -300,7 +298,7 @@ def test_p2_3_well_formed_claude_response_still_accepted(env):
     assert rec.model_version == "claude-sonnet-5-5"
     assert rec.candidates[0].member_id == "MEM-01" and rec.candidates[0].evidence_work_item_ids == ["MS-1"]
     assert any("không phải sự thật" in x
-               for x in rec.candidates[0].limitations)
+               for x in rec.limitations)
 
 
 # =============================================================================== P2-4 end-to-end deadline
@@ -344,17 +342,16 @@ def test_p2_4_no_llm_call_after_retrieval_exhausts_deadline(env, monkeypatch):
     _assert_contract(rec)
 
 
-def test_p2_4_llm_ignoring_timeout_is_bounded_and_falls_back(env):
+def test_p2_4_llm_ignoring_timeout_is_bounded_and_stops(env):
     client = ClaudeClient(api_key="sk-test", model="claude-sonnet-5-5",
                           transport=_transport_returning([_GOOD], sleep_s=3.0))  # adapter khong ton trong timeout
     t0 = time.monotonic()
-    rec = recommend_assignees(_inp(), store=env["store"], llm_client=client, backend="fts",
-                              budget=F03Budget(timeout_s=1.0))
+    with pytest.raises(F03RankerUnavailableError) as err:
+        recommend_assignees(_inp(), store=env["store"], llm_client=client, backend="fts",
+                            budget=F03Budget(timeout_s=1.0))
     elapsed = time.monotonic() - t0
     assert elapsed < 1.3, f"F03 vuot ngan sach: {elapsed:.2f}s"
-    assert rec.model_version == MockRanker.model_version
-    assert any("timeout" in l.lower() or "het ngan sach" in l.lower() for l in rec.limitations)
-    _assert_contract(rec)
+    assert err.value.code == "TIMEOUT"
 
 
 def test_p2_4_default_budget_is_45s_and_claude_capped(env):
@@ -378,14 +375,12 @@ def test_n1_candidate_must_be_evaluated_not_just_eligible(env):
             evaluated = {b.member_id for b in request.members}
             assert "MEM-04" not in evaluated
             return [RankedCandidate(member_id="MEM-04", fit_level="HIGH", rationale="Đoán.")]
-    rec = recommend_assignees(_inp(), store=env["store"], llm_client=Picker(), backend="fts",
-                              budget=F03Budget(max_eligible=2))
-    assert all(c.member_id in rec.evaluated_member_ids for c in rec.candidates)
-    assert "MEM-04" not in [c.member_id for c in rec.candidates]
-    assert any("MEM-04" in l for l in rec.limitations)
+    with pytest.raises(F03OutputRejectedError):
+        recommend_assignees(_inp(), store=env["store"], llm_client=Picker(), backend="fts",
+                            budget=F03Budget(max_eligible=2))
 
 
-def test_n2_unsupported_high_fit_is_downgraded(env):
+def test_n2_fabricated_evidence_is_rejected(env):
     """LLM khai HIGH nhung moi evidence/skill ref deu bia -> khong giu muc HIGH khong co can cu."""
     class Overconfident:
         model_version = "over-v1"
@@ -393,11 +388,8 @@ def test_n2_unsupported_high_fit_is_downgraded(env):
         def rank(self, request, max_candidates=3):
             return [RankedCandidate(member_id="MEM-03", fit_level="HIGH", rationale="Chuyên gia Android.",
                                     skill_evidence_refs=["SK-FAKE"], evidence_work_item_ids=["MS-999", "MS-1"])]
-    rec = recommend_assignees(_inp(), store=env["store"], llm_client=Overconfident(), backend="fts")
-    c = rec.candidates[0]
-    assert c.member_id == "MEM-03" and c.evidence_work_item_ids == [] and c.skill_evidence_refs == []
-    assert c.fit_level.value in ("LOW", "INSUFFICIENT_DATA")
-    assert c.limitations, "candidate phai ghi ro bang chung bi loai"
+    with pytest.raises(F03OutputRejectedError, match="F07-F03-001"):
+        recommend_assignees(_inp(), store=env["store"], llm_client=Overconfident(), backend="fts")
 
 
 def test_n2_high_kept_when_evidence_and_skill_verified(env):
@@ -409,7 +401,8 @@ def test_n2_high_kept_when_evidence_and_skill_verified(env):
 
         def rank(self, request, max_candidates=3):
             return [RankedCandidate(member_id="MEM-01", fit_level="HIGH", rationale="Android, MS-1.",
-                                    skill_evidence_refs=[sk], evidence_work_item_ids=["MS-1"])]
+                                    skill_evidence_refs=[sk], evidence_work_item_ids=["MS-1"],
+                                    limitations=["Seed demo skill profile."])]
     rec = recommend_assignees(_inp(), store=store, llm_client=Grounded(), backend="fts")
     assert rec.candidates[0].fit_level.value == "HIGH"
 
@@ -428,13 +421,14 @@ def test_n2_high_kept_with_one_verified_evidence_kind(env, kind):
             return [RankedCandidate(
                 member_id="MEM-01", fit_level="HIGH", rationale="Verified.",
                 evidence_work_item_ids=["MS-1"] if kind == "work_item" else [],
-                skill_evidence_refs=[skill] if kind == "skill" else [])]
+                skill_evidence_refs=[skill] if kind == "skill" else [],
+                limitations=["Seed demo skill profile."] if kind == "skill" else [])]
 
     rec = recommend_assignees(_inp(), store=store, llm_client=OneKind(), backend="fts")
     assert rec.candidates[0].fit_level.value == "HIGH"
 
 
-def test_n2_high_without_any_verified_ref_is_downgraded(env):
+def test_n2_missing_refs_disclosed_without_rewriting_llm_fit(env):
     class Unsupported:
         model_version = "unsupported-v1"
 
@@ -443,8 +437,8 @@ def test_n2_high_without_any_verified_ref_is_downgraded(env):
 
     rec = recommend_assignees(_inp(), store=env["store"],
                               llm_client=Unsupported(), backend="fts")
-    assert rec.candidates[0].fit_level.value == "LOW"
-    assert any("không viện dẫn" in x for x in rec.candidates[0].limitations)
+    assert rec.candidates[0].fit_level.value == "HIGH"
+    assert any("khong kem ref" in x for x in rec.limitations)
 
 
 def test_n3_prompt_marks_plane_text_untrusted_and_omits_names():
@@ -467,10 +461,11 @@ def test_n5_llm_error_detail_not_echoed_to_limitations(env):
     def transport(url, headers, body, timeout):
         raise LLMError("Anthropic API HTTP 401: {\"error\": \"secret upstream detail\"}")
     client = ClaudeClient(api_key="sk-test", model="claude-sonnet-5-5", transport=transport)
-    rec = recommend_assignees(_inp(), store=env["store"], llm_client=client, backend="fts")
-    blob = json.dumps(rec.model_dump(mode="json"), ensure_ascii=False)
+    with pytest.raises(F03RankerUnavailableError) as err:
+        recommend_assignees(_inp(), store=env["store"], llm_client=client, backend="fts")
+    blob = str(err.value)
     assert "secret upstream detail" not in blob and "sk-test" not in blob
-    assert rec.model_version == MockRanker.model_version
+    assert err.value.code == "LLM_UNAVAILABLE"
 
 
 def test_n4_default_transport_does_not_include_http_body(monkeypatch):
@@ -525,7 +520,7 @@ def test_p2_4_slow_fallback_mock_uses_same_deadline(env, monkeypatch):
     monkeypatch.setattr(recommend, "MockRanker", SlowFallback)
     t0 = time.monotonic()
     rec = recommend_assignees(
-        _inp(), store=env["store"], llm_client=FailsFast(), backend="fts",
+        _inp(), store=env["store"], llm_client=FailsFast(), backend="fts", fallback_to_mock=True,
         budget=F03Budget(timeout_s=0.12))
     assert time.monotonic() - t0 < 0.25
     assert rec.data_complete is False and rec.candidates == []
@@ -544,7 +539,7 @@ def test_p2_4_late_result_is_ignored(env):
                                     evidence_work_item_ids=["MS-1"])]
 
     rec = recommend_assignees(
-        _inp(), store=env["store"], llm_client=Late(), backend="fts",
+        _inp(), store=env["store"], llm_client=Late(), backend="fts", fallback_to_mock=True,
         budget=F03Budget(timeout_s=0.08))
     # The reserved tail may let the deterministic fallback finish, but the
     # primary worker's late candidate must never be consumed.
@@ -589,7 +584,7 @@ def test_p2_4_primary_incomplete_state_survives_successful_fallback(
 
     monkeypatch.setattr(recommend, "_rank_within", controlled)
     rec = recommend_assignees(
-        _inp(), store=env["store"], llm_client=Primary(), backend="fts",
+        _inp(), store=env["store"], llm_client=Primary(), backend="fts", fallback_to_mock=True,
         budget=F03Budget(timeout_s=1.0))
 
     assert calls == ["Primary", "MockRanker"]
@@ -622,7 +617,7 @@ def test_p2_4_ordinary_rank_error_can_recover_complete_with_fallback(
 
     monkeypatch.setattr(recommend, "_rank_within", controlled)
     rec = recommend_assignees(
-        _inp(), store=env["store"], llm_client=Primary(), backend="fts",
+        _inp(), store=env["store"], llm_client=Primary(), backend="fts", fallback_to_mock=True,
         budget=F03Budget(timeout_s=1.0))
     assert calls == 2 and rec.candidates
     assert rec.data_complete is True

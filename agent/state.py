@@ -22,6 +22,7 @@ from shared.models import (
     AgentState,
     ErrorCode,
     EventEnvelope,
+    F01Result,
     F02Result,
     F05Result,
     ProposalBatch,
@@ -49,8 +50,11 @@ class AgentLimits:
     - max_reasoning_steps / max_non_progress_streak / max_invalid_llm_outputs = 25/3/2: Leader duyệt, đo lại D2.
     - max_clarification_rounds = 3 mỗi thread: quyết định MVP của Leader (không phải quy định gốc SPEC).
     - F05 extraction KHÔNG tính vào 15 lời gọi tool (Leader quyết định tạm thời); vẫn tính bước reasoning và thời gian.
-    - read_tool_timeout_s = 10, retry_backoff_s = 0.5, observation_summary_max_chars = 4000,
-      max_inflight_adapter_calls = 4: mặc định kỹ thuật CHƯA được duyệt; SPEC §9.1 chỉ yêu cầu "có timeout".
+    - read_tool_timeout_s = 10, retry_backoff_s = 0.5, max_inflight_adapter_calls = 4: mặc định kỹ thuật CHƯA được
+      duyệt; SPEC §9.1 chỉ yêu cầu "có timeout".
+    - observation_summary_max_chars = 12000 (P0 2026-11-23, duyệt A1; trước: 4000): giới hạn NGỮ CẢNH, không phải thời
+      gian. 4000 ký tự chỉ chứa ~10 Work Item (~366 ký tự/item) → project 16 item luôn bị lược, guard "LLM thấy trọn"
+      của F01/F02 không thể đạt → LIMIT_REACHED. 12000 chứa ~30 item; lớn hơn vẫn lược như cũ (visible_complete=False).
     """
     max_reasoning_steps: int = 25
     max_non_progress_streak: int = 3
@@ -60,7 +64,7 @@ class AgentLimits:
     read_tool_timeout_s: float = 10.0
     f03_timeout_s: float = 45.0
     retry_backoff_s: float = 0.5
-    observation_summary_max_chars: int = 4000
+    observation_summary_max_chars: int = 12000
     max_inflight_adapter_calls: int = 4
 
     def recursion_limit(self) -> int:
@@ -99,6 +103,10 @@ class ToolCallRecord(StrictModel):
     draft_fp: str | None = None
     """Fingerprint draft lúc gọi tool phụ thuộc nội dung task (search_work_items: 'duplicate', recommend_assignees: 'f03').
     Bằng chứng chỉ được dùng khi khớp fingerprint của draft HIỆN HÀNH (C3/C4)."""
+    run_id: str | None = None
+    """Run đã thực hiện lời gọi (guard REPEATED_TIMEOUT chỉ xét trong CÙNG run). None = bản ghi cũ trước P0."""
+    attempt_count: int = Field(default=1, ge=1)
+    """Số lần thử vật lý của lời gọi logic (dispatcher tự retry lỗi đọc tạm thời)."""
 
 
 class PendingObservation(StrictModel):
@@ -106,6 +114,8 @@ class PendingObservation(StrictModel):
     records: list[ObservedRecord] = Field(default_factory=list)
     call_record: ToolCallRecord
     recommendation: Recommendation | None = None
+    recommendation_title: str | None = None
+    """Title bản nháp đã truyền cho recommend_assignees (hạng mục F01); None = bản nháp F05."""
 
 
 class F03Outcome(StrictModel):
@@ -128,6 +138,7 @@ class UserTurn(StrictModel):
     clarification_id: InternalID
     text: NonEmptyStr
     received_at: UtcDatetime
+    f02_assignee_extract_id: InternalID | None = None
 
 
 class AgentGraphState(AgentState):
@@ -137,6 +148,7 @@ class AgentGraphState(AgentState):
     parent_run_id: InternalID | None = None
 
     pending_clarification_id: InternalID | None = None
+    pending_f02_assignee_extract_id: InternalID | None = None
     clarification_rounds: int = Field(default=0, ge=0)
     user_turns: list[UserTurn] = Field(default_factory=list)
     processed_reply_ids: list[str] = Field(default_factory=list)
@@ -169,6 +181,11 @@ class AgentGraphState(AgentState):
     f05_result: F05Result | None = None
     planned_action_id: InternalID | None = None
     recommendation: Recommendation | None = None
+    item_recommendations: dict[str, Recommendation] = Field(default_factory=dict)
+    """F03 cho TỪNG hạng mục F01 (SPEC §4.5), khóa recommendation_id. Chỉ chứa Recommendation F03 đã trả hợp lệ
+    (F07 verify bên trong F03 đạt). Không thay `recommendation` (luồng F05)."""
+    item_recommendation_titles: dict[str, str] = Field(default_factory=dict)
+    """recommendation_id → title bản nháp (đã chuẩn hóa) dùng khi gọi F03 — guard F01 đối chiếu đúng hạng mục."""
     f03_available: bool = True
     f03_outcome: F03Outcome | None = None
     answer_text: str | None = None
@@ -183,8 +200,13 @@ class AgentGraphState(AgentState):
     session_member_id: str | None = None
     """Plane member ID của người yêu cầu do server ánh xạ từ phiên (không từ LLM/client)."""
     meeting_input: MeetingInput | None = None
+    meeting_source_registrable: bool = False
+    """Có kho nguồn biên bản phía server (AgentDeps.meeting_sources) → LLM được chọn REGISTER_MEETING_SOURCE để biến
+    tin nhắn chat thành nguồn F02. False → guard từ chối (F07 không thể kiểm MEETING_SPAN)."""
     f02_extraction: F02Extraction | None = None
     f02_result: F02Result | None = None
+    f01_result: F01Result | None = None
+    """F01 Goal-to-Work (§4.1): kết quả đối chiếu KEEP/PARTIAL/CREATE/CLARIFY của lần BUILD_PROPOSAL F01 gần nhất."""
     proposal_batch: ProposalBatch | None = None
     validation_results: list[ValidationResult] = Field(default_factory=list)
     validator_rejected_actions: list[ProposedAction] = Field(default_factory=list)

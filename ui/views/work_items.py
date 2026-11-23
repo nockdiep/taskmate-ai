@@ -298,7 +298,8 @@ def _forms_tab(wi: WorkItemsView) -> None:
 
 def render() -> None:
     actor = common.require_actor()
-    layout.page_header(actor, 'Work Items', 'Danh sách Work Item của dự án (Plane MOCK, chỉ đọc) và đề xuất thay đổi '
+    plane_label = 'Plane live' if common.is_live_plane() else 'Plane MOCK'
+    layout.page_header(actor, 'Work Items', f'Danh sách Work Item của dự án ({plane_label}, chỉ đọc) và đề xuất thay đổi '
                                              'qua quy trình phê duyệt.')
     try:
         wi = common.get_backend().get_work_items_view(common.token())

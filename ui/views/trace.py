@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 import streamlit as st
 
 from ui.demo_backend import BackendError, TraceView
+from ui.demo_backend.trace_view import F03_NOT_CALLED
 from ui.views import common, layout
 from ui.views import ui_kit as ui
 
@@ -82,21 +83,49 @@ def _section_tools(v: TraceView) -> None:
         } for c in v.tool_calls], hide_index=True)
 
 
+def _f03_call_note(call: dict) -> None:
+    """Lời gọi recommend_assignees KHÔNG có sự kiện f03.recommendation đi kèm — nói rõ nguyên nhân, không suy đoán."""
+    rid = f' · {common.md_code(call["recommendation_id"])}' if call['recommendation_id'] else ''
+    if call['status'] == 'ERROR':
+        st.error(f'F03 đã được gọi nhưng lỗi ({common.md_code(call["error_code"] or "UPSTREAM_ERROR")}) — không có '
+                 'Recommendation; đề xuất (nếu có) để trống người thực hiện với lý do F03_FAILED.')
+    elif call['status'] == 'CALLED':
+        st.warning('F03 đã được gọi nhưng trace chưa có kết quả tool (agent.tool.result).')
+    else:
+        st.warning(f'F03 đã chạy (recommend_assignees: {common.md_code(call["status"])}{rid}) nhưng trace THIẾU sự kiện '
+                   '`f03.recommendation` nên không hiển thị được ứng viên/bằng chứng. Đây là thiếu sót ghi trace, '
+                   'không có nghĩa F03 không chạy.')
+
+
 def _section_f03(v: TraceView) -> None:
     st.subheader('2. F03 — gợi ý người thực hiện & bằng chứng')
-    if not v.f03:
-        st.caption('Không gọi F03 trong trace này (đã có người được giao rõ ràng hoặc không phải yêu cầu tạo việc).')
+    if v.f03_state == F03_NOT_CALLED:
+        st.caption('Agent không gọi F03 (recommend_assignees) trong trace này.')
         return
+    for call in v.f03_calls:
+        if not call['has_event']:
+            _f03_call_note(call)
     for rec in v.f03:
         verified = {True: '✅ F07 xác minh đạt', False: '⛔ F07 loại (F07-F03-001)', None: 'chưa xác minh'}[rec['verified']]
-        st.caption(f'{common.md_code(rec["recommendation_id"])} · yêu cầu kỹ năng: '
-                   f'{common.md_inline(", ".join(rec["requirements"]))} · đã xét {rec["evaluated"]}/{rec["eligible"]} '
-                   f'thành viên đủ điều kiện · data_complete={rec["data_complete"]} · {verified}')
-        st.dataframe([{
-            'hạng': c['rank'], 'thành viên': c['name'], 'mức phù hợp': c['fit_label'],
-            'bằng chứng Work Item': '; '.join(f'{wid} {title or "(không tìm thấy)"}' for wid, title in c['evidence']),
-            'skill': ', '.join(c['skills']), 'đang mở': c['open'], 'quá hạn': c['overdue'], 'số lưu ý': c['gaps'],
-        } for c in rec['candidates']], hide_index=True)
+        st.caption(f'{common.md_code(rec["recommendation_id"] or "—")} · tool {common.md_code(rec["tool_status"] or "—")} · '
+                   f'đã xét {rec["evaluated"]}/{rec["eligible"]} thành viên đủ điều kiện · '
+                   f'data_complete={rec["data_complete"]} · {common.md_inline(rec["model_version"])} · {verified}')
+        if not rec['data_complete']:
+            st.warning('Dữ liệu F03 chưa đầy đủ (data_complete=false) — gợi ý vẫn hợp lệ nhưng cần đọc phần giới hạn.')
+        if not rec['has_evidence']:
+            st.warning('Không ứng viên nào có bằng chứng Work Item hoặc skill — F03 không đủ dữ liệu để so sánh; '
+                       'danh sách chỉ là thành viên đủ điều kiện, người duyệt cần tự xác minh trước khi chọn.')
+        if rec['candidates']:
+            st.dataframe([{'hạng': c['rank'], 'thành viên': c['name']} for c in rec['candidates']], hide_index=True)
+        else:
+            st.caption('F03 không trả ứng viên nào.')
+        if rec['evidence']:
+            st.caption('Bằng chứng Work Item: ' + common.md_inline(
+                '; '.join(f'{wid} {title or "(không tìm thấy)"}' for wid, title in rec['evidence'])))
+        if rec['skill_refs']:
+            st.caption('Skill: ' + common.md_inline(', '.join(rec['skill_refs'])))
+        if rec['gaps']:
+            st.caption('Lưu ý (gaps): ' + common.md_inline(' · '.join(rec['gaps'])))
         if rec['limitations']:
             st.caption('Giới hạn: ' + common.md_inline(' '.join(rec['limitations'])))
 

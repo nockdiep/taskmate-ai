@@ -14,14 +14,12 @@ Quy trinh (§5.4):
      project_id + member_id, top_k=5). Neu RAG khong tra ket qua,
      fallback truy van cau truc (label/tu khoa).
   4. Ranker so sanh ung vien -> toi da 3 nguoi theo thu tu, fit_level,
-     bang chung va diem bat dinh. Mac dinh dung MockRanker
-     (deterministic, khong key); co LLM_API_KEY thi dung Claude.
+     bang chung va diem bat dinh. Claude can LLM_API_KEY; mock dung cho test offline.
   5. Verifier (F07, deterministic, §5.7) kiem tra ket qua: rank
      lien tiep 1..N, member thuoc eligible, evidence ID ton tai +
      dung project + co quan he assignment voi member do, skill ref
      ton tai + thuoc dung member, evaluated == eligible hoac
-     data_complete=false kem limitation. Loi -> loai phan sai + ghi
-     limitation (khong sua ngam).
+     data_complete=false kem limitation. Loi -> tu choi toan bo recommendation.
   6. Tra Recommendation (model that cua shared.models) — F03 CHI DE
      XUAT: khong ghi Plane, khong tu sua nguoi da duoc chi dinh.
 
@@ -45,14 +43,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 import threading
 import time
 from concurrent.futures import Future, wait
 from functools import partial
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+
+from pydantic import ValidationError
 
 # De chay duoc ca dang `python f03/recommend.py`: them thu muc cha
 # cua thu muc f03/ vao sys.path truoc khi import shared.*.
@@ -128,12 +129,15 @@ def get_settings():
 try:
     from shared.models import (
         SCHEMA_VERSION,
+        MemberSummary,
+        PaginatedResult,
         Priority,
         Recommendation,
         RecommendationCandidate,
         RecommendAssigneesInput,
         RetrievalCoverage,
         WorkItemDraft,
+        WorkItemSummary,
     )
 except ImportError as exc:
     raise ImportError(
@@ -146,7 +150,7 @@ try:
         CLAUDE_TIMEOUT_S,
         LLMClient,
         LLMError,
-        LLMKeyMissingError,
+        LLMOutputError,
         LLMTimeoutError,
         ClaudeClient,
         MemberBundle,
@@ -154,7 +158,6 @@ try:
         MockRanker,
         RankingRequest,
         make_ranker,
-        resolve_api_key,
         tokenize,
         validate_ranked_candidates,
     )
@@ -168,7 +171,7 @@ except ImportError:  # chay truc tiep: python f03/recommend.py
         CLAUDE_TIMEOUT_S,
         LLMClient,
         LLMError,
-        LLMKeyMissingError,
+        LLMOutputError,
         LLMTimeoutError,
         ClaudeClient,
         MemberBundle,
@@ -176,7 +179,6 @@ except ImportError:  # chay truc tiep: python f03/recommend.py
         MockRanker,
         RankingRequest,
         make_ranker,
-        resolve_api_key,
         tokenize,
         validate_ranked_candidates,
     )
@@ -185,6 +187,9 @@ except ImportError:  # chay truc tiep: python f03/recommend.py
     from fts_fallback import (  # type: ignore[no-redef]
         retrieve_similar_work_evidence as _fts_retrieve,
     )
+
+from validator.context import InMemoryPlaneSnapshot
+from validator.recommendation import verify_recommendation
 
 DEFAULT_PROJECT_ID = "proj-minishop-dev"
 DEFAULT_TOP_K = 5
@@ -255,6 +260,66 @@ class RankWorkerCapacityError(LLMTimeoutError):
     """Khong tao them worker vi cac ranker blocking truoc van con song."""
 
 
+class F03RankerUnavailableError(RuntimeError):
+    """Ranker LLM da cau hinh loi/timeout/het slot (SPEC §0.1, §0, §5.1): F03 KHONG tu doi sang MockRanker tinh diem
+    trong so — tra loi ro rang de adapter bao ToolResult ERROR. `code`: 'TIMEOUT' | 'LLM_UNAVAILABLE' (gia tri
+    shared.models.ErrorCode). Thong diep co dinh, khong lap lai noi dung loi upstream."""
+
+    def __init__(self, code: str, message: str, *, diagnostic: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        # Chan doan AN TOAN (loai loi + LLMError.diagnostic: HTTP status / loai content block), khong co noi dung.
+        self.diagnostic: dict = dict(diagnostic or {})
+
+
+class F03OutputRejectedError(ValueError):
+    """Output ranker khong dung duoc thanh Recommendation hop le (member khong thuoc project, fit_level sai enum,
+    trung lap, qua 3 ung vien, thieu rationale...). SPEC §5.4 buoc 6 / §5.7: loi -> REJECT, khong sua ngam.
+
+    `diagnostic` (AN TOAN, chi de chan doan — KHONG doi chinh sach reject): stage, reason_code, field_path,
+    policy_rule_ids/f07_errors, metadata response (stop_reason, output_tokens, text_length, content_types).
+    Khong chua prompt, response, rationale, thinking, gia tri field do LLM sinh, token hay key."""
+
+    def __init__(self, message: str, *, diagnostic: dict | None = None):
+        super().__init__(message)
+        self.diagnostic: dict = dict(diagnostic or {})
+
+
+# Toi da so loi chi tiet (Pydantic/F07) dua vao chan doan — du de biet field nao sai, khong phinh log.
+_MAX_DIAG_ERRORS = 10
+
+
+def _response_diag(client) -> dict:
+    """Metadata response gan nhat cua ranker (ClaudeClient.last_response_meta) — ranker khac khong co thi bo qua."""
+    meta = getattr(client, "last_response_meta", None)
+    return dict(meta) if isinstance(meta, dict) else {}
+
+
+def _pydantic_diag(exc: ValidationError, prefix: str) -> list[dict]:
+    """Loi Pydantic -> [{field_path, error_type, message}]. Chi loc + type + msg co dinh cua validator; KHONG lay
+    'input' (gia tri do LLM sinh)."""
+    out = []
+    for e in exc.errors(include_url=False, include_context=False, include_input=False)[:_MAX_DIAG_ERRORS]:
+        loc = ".".join(str(p) for p in e.get("loc", ()))
+        out.append({"field_path": f"{prefix}.{loc}" if loc else prefix, "error_type": e.get("type"),
+                    "message": str(e.get("msg", ""))[:120]})
+    return out
+
+
+def _f07_diag(errors) -> list[dict]:
+    """Loi F07 verify_recommendation -> chi policy_rule_id, error_code va details co dinh do server dat
+    (field/reason/source), khong lay noi dung ung vien."""
+    out = []
+    for e in list(errors)[:_MAX_DIAG_ERRORS]:
+        details = e.details or {}
+        # safe_message: thong diep CO DINH cua validator.policy.MESSAGES (khong chua du lieu ung vien).
+        out.append({"policy_rule_id": e.policy_rule_id, "error_code": e.code.value,
+                    "safe_message": e.safe_message[:120],
+                    **{k: details[k] for k in ("field", "reason", "source")
+                       if isinstance(details.get(k), str)}})
+    return out
+
+
 def _rank_within(client, request: RankingRequest, timeout_s: float) -> list:
     """Goi ranker (LLM) trong timeout_s giay va kiem tra kieu ket qua (P2-3).
 
@@ -313,7 +378,27 @@ class F03Store:
     snapshot_version: str
     db_path: Path
     persist_dir: Path
-    snapshot_path: Path
+    snapshot_path: Path | None
+    # Nguon du lieu: 'snapshot' (seed WI-08, mac dinh) hoac 'plane' (PlaneReadPort — f03.plane_source).
+    source: str = "snapshot"
+    # Doc Plane thieu (membership/Work Item/state_group/ho so) -> data_complete=false + limitation (§5.5, §5.7).
+    data_complete: bool = True
+    limitations: list = field(default_factory=list)
+    # For Plane reads retain the original pages, including completeness and conflicting records.
+    verification_snapshot: InMemoryPlaneSnapshot | None = None
+
+    def evidence_snapshot(self) -> InMemoryPlaneSnapshot:
+        if self.verification_snapshot is not None:
+            return self.verification_snapshot
+        # Seed snapshots store WorkItemDetail, whose additional provenance field is not part of WorkItemSummary.
+        items = [{k: v for k, v in row.items() if k in WorkItemSummary.model_fields}
+                 for row in self.work_items.values()]
+        return InMemoryPlaneSnapshot(
+            self.project_id,
+            members=PaginatedResult[MemberSummary](items=list(self.members.values()), complete=self.data_complete,
+                                                   fetched_at=self.snapshot_at),
+            work_items=PaginatedResult[WorkItemSummary](items=items, complete=self.data_complete,
+                                                       fetched_at=self.snapshot_at))
 
 
 def default_paths():
@@ -410,7 +495,7 @@ def eligible_members(store: F03Store, project_id: str,
         m = store.members[mid]
         if m.get("project_id") != project_id:
             continue
-        if not m.get("eligible", False):
+        if not m.get("eligible", False) or str(m.get("status", "")).strip().lower() != "active":
             continue
         if store.member_meta.get(mid, {}).get("is_a03_fixture"):
             continue  # fixture kiem thu A03 — khong vao pool de xuat
@@ -500,6 +585,25 @@ def _retrieve(store: F03Store, project_id: str, member_id: str,
     P2-1: backend='fts' PHAI doi chieu snapshot authoritative
     (expected_hashes) nhu nhanh fallback cua retrieve_with_fallback —
     khong chap nhan noi dung SQLite/FTS khac snapshot."""
+    if store.snapshot_path is None:
+        # Live Plane is authoritative. Query the existing read-only FTS/RAG store, but accept evidence only when
+        # its ID, assignee and content hash still match the current Plane rows. Missing/stale retrieval never
+        # removes a roster member; build_member_bundle will use verified structured Plane history as fallback.
+        from .fts_fallback import item_source_hash
+        expected = {
+            wid: item_source_hash(item)
+            for wid, item in store.work_items.items()
+            if member_id in (item.get("assignee_ids") or [])
+        }
+        try:
+            return _fts_retrieve(project_id, member_id, query_text, top_k=top_k,
+                                 db_path=store.db_path, expected_hashes=expected)
+        except (FileNotFoundError, OSError, ValueError, sqlite3.Error):
+            return {"evidence": [], "backend": "sqlite_fts",
+                    "completeness": {"complete": False,
+                                     "reason": "RAG retrieval store unavailable or not synchronized with Plane"},
+                    "limitations": ["RAG retrieval khong kha dung hoac chua dong bo voi Plane (§5.8); "
+                                    "dung fallback cau truc tren Work Item da doc tu Plane."]}
     if backend == "fts":
         if snapshot is None:
             snapshot = load_snapshot(store.snapshot_path, project_id)
@@ -573,6 +677,7 @@ def build_member_bundle(store: F03Store, project_id: str, member: dict,
             "skill_id": p["skill_id"],
             "skill": p["skill"],
             "level": p["level"],
+            "provenance": p["provenance"],
             "evidence_excerpts": [
                 (ev.get("excerpt") or "")[:120]
                 for ev in p.get("evidence", [])[:2]
@@ -606,122 +711,41 @@ def build_member_bundle(store: F03Store, project_id: str, member: dict,
 
 
 # ---------------------------------------------------------------------------
-# Buoc 5 (F07) — verifier deterministic
+# Buoc 5 — chan doan output ranker (KHONG sua). Verifier F07 that su: validator.recommendation
 # ---------------------------------------------------------------------------
 
-def verify_ranked(store: F03Store, project_id: str,
-                  ranked: list, eligible_ids: list[str]
-                  ) -> tuple[list, list[str]]:
-    """Kiem tra ket qua ranker theo dac ta §5.7 (F07, code):
-    - member_id thuoc `eligible_ids` — recommend_assignees truyen danh
-      sach DA DANH GIA (evaluated), khong phai toan bo eligible: member
-      chua duoc doc du kien (vuot ngan sach/timeout) khong the co can cu;
-    - HIGH/MEDIUM co vien dan evidence thi phai con it nhat mot ref duoc
-      xac minh. Schema/Contracts khong quy dinh HIGH bat buoc dong thoi ca
-      Work Item va skill ref, nen verifier khong tu dat them policy do;
-    - moi evidence_work_item_id ton tai, dung project, co quan he
-      assignment voi member do, khong trung lap;
-    - moi skill_evidence_ref ton tai va thuoc dung member;
-    - fit_level dung enum.
-    Phan sai bi LOAI + ghi limitation (khong sua ngam, khong fail
-    ca Recommendation vi 1 ung vien loi).
-    """
-    limitations: list[str] = []
-    valid: list = []
-    seen_members: set[str] = set()
+def ranked_output_notes(store: F03Store, project_id: str,
+                        ranked: list, evaluated_ids: list[str]) -> list[str]:
+    """Chan doan output ranker theo §5.7 — CHI ghi limitation, KHONG sua/loai gi (SPEC §5.4 buoc 6:
+    "loi -> reject, khong sua ngam"). Viec REJECT do F07 (validator.recommendation.verify_recommendation) lam o
+    duong Agent truoc khi Recommendation duoc vao Review; output khong dung duoc thanh Recommendation hop le
+    (fit_level sai enum, trung lap...) bi reject khi dung model (F03OutputRejectedError).
+
+    Truoc day ham nay (verify_ranked) bo evidence bia, ha fit_level, doi fit_level sai thanh LOW roi van dua ung
+    vien vao Review — trai §5.4/§5.7/A23. HIGH/MEDIUM khong co ref xac minh: §5.7 giao viec danh gia "ly do co
+    khop bang chung" cho Evals, khong chan runtime -> chi ghi chu, khong ha muc, khong reject."""
+    notes: list[str] = []
     for cand in ranked:
         mid = getattr(cand, "member_id", None)
-        if mid not in eligible_ids:
-            limitations.append(
-                f"Loai ung vien {mid}: khong thuoc danh sach member "
-                "eligible da duoc danh gia.")
-            continue
-        if mid in seen_members:
-            limitations.append(f"Loai ung vien {mid}: trung lap.")
-            continue
-        seen_members.add(mid)
-
-        fit = str(getattr(cand, "fit_level", "")).upper()
-        if fit not in ("HIGH", "MEDIUM", "LOW", "INSUFFICIENT_DATA"):
-            limitations.append(
-                f"Ung vien {mid}: fit_level '{fit}' khong hop le — "
-                "doi thanh LOW.")
-            fit = "LOW"
-
-        # Evidence: ton tai + dung project + giao cho dung member.
-        good_evidence: list[str] = []
-        for wid in dict.fromkeys(getattr(
-                cand, "evidence_work_item_ids", []) or []):
+        if mid not in evaluated_ids:
+            notes.append(f"Ung vien {mid}: khong thuoc danh sach member da danh gia (F07 se tu choi).")
+        verified_any = False
+        for wid in getattr(cand, "evidence_work_item_ids", []) or []:
             it = store.work_items.get(wid)
-            if it is None:
-                limitations.append(
-                    f"Ung vien {mid}: evidence {wid} khong co trong "
-                    "snapshot — da loai (khong tu tao evidence ID).")
-                continue
-            if it.get("project_id") != project_id:
-                limitations.append(
-                    f"Ung vien {mid}: evidence {wid} sai project — "
-                    "da loai.")
-                continue
-            if mid not in (it.get("assignee_ids") or []):
-                limitations.append(
-                    f"Ung vien {mid}: evidence {wid} khong giao cho "
-                    "member nay — da loai (§5.7).")
-                continue
-            good_evidence.append(wid)
-
-        # Skill refs: ton tai + thuoc dung member.
-        member_skill_ids = {p["skill_id"] for p in
-                            store.skill_profiles.get(mid, [])}
-        good_skills: list[str] = []
-        for sid in dict.fromkeys(getattr(
-                cand, "skill_evidence_refs", []) or []):
+            if it is None or it.get("project_id") != project_id or mid not in (it.get("assignee_ids") or []):
+                notes.append(f"Ung vien {mid}: evidence {wid} khong xac minh duoc (F07 se tu choi).")
+            else:
+                verified_any = True
+        member_skill_ids = {p["skill_id"] for p in store.skill_profiles.get(mid, [])}
+        for sid in getattr(cand, "skill_evidence_refs", []) or []:
             if sid not in member_skill_ids:
-                limitations.append(
-                    f"Ung vien {mid}: skill ref {sid} khong thuoc "
-                    "member nay — da loai.")
-                continue
-            good_skills.append(sid)
-
-        cand_lim = list(getattr(cand, "limitations", []) or [])
-        claimed_ev = list(dict.fromkeys(
-            getattr(cand, "evidence_work_item_ids", []) or []))
-        claimed_sk = list(dict.fromkeys(
-            getattr(cand, "skill_evidence_refs", []) or []))
-        if len(good_evidence) != len(claimed_ev) \
-                or len(good_skills) != len(claimed_sk):
-            cand_lim.append("Một số bằng chứng do bộ xếp hạng nêu không "
-                            "xác minh được và đã bị loại.")
-        capped = fit
-        claimed_any = bool(claimed_ev or claimed_sk)
-        verified_any = bool(good_evidence or good_skills)
-        # FitLevel chi co enum, khong co threshold normative HIGH/MEDIUM
-        # trong SPEC/Contracts v1.4.  Khong ha muc khi mot loai evidence
-        # hop le la tat ca nhung gi duoc vien dan; chi chan HIGH/MEDIUM
-        # khong co bat ky ref da xac minh nao (khong vien dan hoac toan bo
-        # ref bia/sai scope/bi verifier loai).
+                notes.append(f"Ung vien {mid}: skill ref {sid} khong thuoc member nay (F07 se tu choi).")
+            else:
+                verified_any = True
+        fit = str(getattr(cand, "fit_level", "")).upper()
         if fit in ("HIGH", "MEDIUM") and not verified_any:
-            capped = "LOW"
-            if not claimed_any:
-                cand_lim.append(
-                    "Bộ xếp hạng không viện dẫn bằng chứng có thể xác minh "
-                    "cho mức HIGH/MEDIUM.")
-        if capped != fit:
-            limitations.append(
-                f"Ung vien {mid}: fit_level {fit} khong du bang chung da "
-                f"xac minh — ha xuong {capped}.")
-            cand_lim.append(f"Mức phù hợp hạ từ {fit} xuống {capped} vì "
-                            "thiếu bằng chứng đã xác minh.")
-            fit = capped
-
-        cand.limitations = cand_lim
-        cand.fit_level = fit
-        cand.evidence_work_item_ids = good_evidence
-        cand.skill_evidence_refs = good_skills
-        if not (cand.rationale or "").strip():
-            cand.rationale = "Chưa có lý do chi tiết."
-        valid.append(cand)
-    return valid, limitations
+            notes.append(f"Ung vien {mid}: fit_level {fit} khong kem ref da xac minh — can danh gia lai (Evals §5.7).")
+    return notes
 
 
 # ---------------------------------------------------------------------------
@@ -740,12 +764,16 @@ def recommend_assignees(
     backend: str = "auto",
     budget: F03Budget | None = None,
     top_k: int = DEFAULT_TOP_K,
+    fallback_to_mock: bool = False,
 ) -> Recommendation:
     """Tool tong hop F03 (dac ta §5.4). Chi de xuat — khong ghi Plane.
 
-    - llm_mode='auto' (mac dinh): co LLM_API_KEY -> Claude, khong co
-      -> MockRanker. 'mock' luon dung mock; 'claude' bat buoc Claude
-      (thieu key -> LLMKeyMissingError ro rang).
+    - Ranker LLM loi/timeout -> F03RankerUnavailableError (SPEC §0.1); KHONG tu dung MockRanker (diem trong so,
+      trai §0/§5.1). fallback_to_mock=True chi danh cho offline/test (bat tuong minh); adapter Agent khong bat.
+    - Output ranker khong hop le -> F03OutputRejectedError; ref sai project/member duoc giu nguyen de F07
+      verify_recommendation REJECT (SPEC §5.4 buoc 6, §5.7, A23) — khong sua ngam.
+
+    - 'claude' / 'auto' require the configured LLM. 'mock' explicitly selects offline ranking.
     - backend='auto': Chroma, loi -> FTS. 'fts': chi dung FTS (nhanh,
       khong can model — dung cho test). 'chroma': chi Chroma.
     """
@@ -774,26 +802,18 @@ def recommend_assignees(
     elif llm_mode == "mock":
         client = MockRanker()
         mock_used = True
-    elif llm_mode == "claude":
-        key = resolve_api_key()
-        if not key:
-            raise LLMKeyMissingError(
-                "llm_mode='claude' nhung thieu LLM_API_KEY.")
-        client = ClaudeClient(api_key=key, model=settings.llm_model,
-                              prompt_version=settings.prompt_version)
-    else:  # auto
-        client = make_ranker()
-        mock_used = isinstance(client, MockRanker)
+    elif llm_mode in ("auto", "claude"):
+        client = make_ranker(model=settings.llm_model, prompt_version=settings.prompt_version)
+    else:
+        raise ValueError("Unknown F03 ranker mode")
     if mock_used:
         limitations.append(
-            "Xep hang bang MockRanker deterministic (chua co "
-            "LLM_API_KEY; Ngoc lam viec voi Muse, khong dung Claude "
-            "app) — thu hang theo quy tac khop ky nang + bang chung "
-            "+ tai viec, khong phai danh gia ngu nghia cua LLM. "
-            "Bo LLM_API_KEY vao .env de bat duong Claude that.")
-    limitations.append(
-        "Du lieu seed_demo (MiniShop, chua phai Plane that) — "
-        "doi WI-07 Gate PASS moi co ID Plane that.")
+            "Xep hang offline bang MockRanker deterministic.")
+    if store.source == "snapshot":
+        limitations.append(
+            "Du lieu seed_demo (MiniShop, chua phai Plane that) — "
+            "doi WI-07 Gate PASS moi co ID Plane that.")
+    limitations.extend(store.limitations)  # gioi han khi doc Plane (thieu membership/trang/state_group/ho so)
 
     # --- Buoc 3: doc tung member trong ngan sach ---
     query_text = " ".join([
@@ -827,7 +847,7 @@ def recommend_assignees(
 
     def retrieve_member(member):
         nonlocal fts_snapshot
-        if backend == "fts" and fts_snapshot is None:
+        if backend == "fts" and fts_snapshot is None and store.snapshot_path is not None:
             fts_snapshot = load_snapshot(store.snapshot_path, project_id)
         return build_member_bundle(store, project_id, member, query_text, top_k, backend,
                                    snapshot=fts_snapshot)
@@ -875,7 +895,7 @@ def recommend_assignees(
 
     # --- Buoc 4: ranker so sanh (trong ngan sach con lai) ---
     ranked: list = []
-    if bundles:
+    if bundles and not timeout_hit:
         ranking_req = RankingRequest(
             requirements=requirements,
             draft_title=draft.title,
@@ -902,6 +922,11 @@ def recommend_assignees(
                 if primary_budget <= 0:
                     raise LLMTimeoutError("khong con ngan sach cho ranker")
                 ranked = _rank_within(client, ranking_req, primary_budget)
+            except LLMOutputError as exc:
+                # Stage json_extraction / candidate_count / candidate_schema do ranker ghi; them metadata response.
+                raise F03OutputRejectedError("Malformed ranked candidates", diagnostic={
+                    "stage": "ranker_output", "reason_code": "malformed_output",
+                    **_response_diag(client), **exc.diagnostic}) from None
             except Exception as exc:  # noqa: BLE001 — ranker khong duoc lam hong F03
                 primary_was_mock = mock_used
                 if isinstance(exc, RankWorkerCapacityError):
@@ -912,6 +937,17 @@ def recommend_assignees(
                     reason = "het ngan sach F03 con lai (timeout)"
                 else:
                     reason = f"loi {type(exc).__name__}"
+                if not primary_was_mock and not fallback_to_mock:
+                    # SPEC §0.1: loi/timeout LLM -> dung voi loi ro rang, KHONG doi ngam sang ranker khac; §0/§5.1:
+                    # khong dung diem trong so lam co che quyet dinh. Thong diep co dinh (khong lap loi upstream).
+                    code = ("TIMEOUT" if isinstance(exc, LLMTimeoutError)
+                            and not isinstance(exc, RankWorkerCapacityError) else "LLM_UNAVAILABLE")
+                    raise F03RankerUnavailableError(
+                        code, f"Ranker LLM {reason}; F03 khong tu chuyen sang MockRanker (SPEC §0.1).",
+                        diagnostic={"error_type": type(exc).__name__,
+                                    **(exc.diagnostic if isinstance(getattr(exc, "diagnostic", None), dict)
+                                       else {})}) from None
+                # Chi khi fallback_to_mock=True (offline/test, bat tuong minh): giu hanh vi cu.
                 # Khong lap lai noi dung loi upstream (co the chua body
                 # HTTP) vao Recommendation.limitations — chi ghi loai loi.
                 limitations.append(
@@ -953,46 +989,61 @@ def recommend_assignees(
     if deadline_exhausted:
         ranked = []
 
-    # --- Buoc 5: F07 verify (chi member DA DANH GIA) ---
-    valid, verify_lim = verify_ranked(store, project_id, ranked,
-                                      evaluated)
-    limitations.extend(verify_lim)
-
-    if not mock_used:
-        for cand in valid:
-            cand.limitations = list(cand.limitations or []) + [
-                "Rationale/related experience do LLM tạo, không phải sự thật "
-                "đã được verifier xác minh; chỉ member/evidence refs được "
-                "kiểm tra deterministic."
-            ]
+    # --- Buoc 5: chan doan (KHONG sua). Reject do F07 verify_recommendation o duong Agent (SPEC §5.4 buoc 6). ---
+    limitations.extend(ranked_output_notes(store, project_id, ranked, evaluated))
+    if len(ranked) > 3:
+        raise F03OutputRejectedError("Ranker tra qua 3 ung vien (SPEC §5.5: rank 1..3) — reject, khong cat bot.",
+                                     diagnostic={**_response_diag(client), "stage": "candidate_count",
+                                                 "reason_code": "too_many_candidates",
+                                                 "candidate_count": len(ranked)})
+    llm_note = ([] if mock_used else [
+        "Rationale/related experience do LLM tạo, không phải sự thật "
+        "đã được verifier xác minh; chỉ member/evidence refs được "
+        "kiểm tra deterministic."])
 
     candidates: list[RecommendationCandidate] = []
-    for idx, cand in enumerate(valid[:3]):
+    for idx, cand in enumerate(ranked):
+        member = store.members.get(cand.member_id)
+        if member is None:
+            # Khong ghi gia tri member_id (co the do LLM bia) — chi vi tri va co "co trong danh sach da danh gia".
+            raise F03OutputRejectedError("Ranker neu member khong thuoc project — reject (SPEC §5.7).", diagnostic={
+                **_response_diag(client), "stage": "roster_validation",
+                "reason_code": "member_not_in_project_roster", "field_path": f"candidates[{idx}].member_id",
+                "in_evaluated_member_ids": cand.member_id in evaluated})
         wl = store.workload_by_member.get(cand.member_id, {})
         as_of_raw = wl.get("as_of") or store.snapshot_at
         as_of = datetime.fromisoformat(
             str(as_of_raw).replace("Z", "+00:00"))
         if as_of.tzinfo is None:
             as_of = as_of.replace(tzinfo=timezone.utc)
-        member = store.members[cand.member_id]
-        candidates.append(RecommendationCandidate.model_validate({
-            "member_id": cand.member_id,
-            "display_name": member.get("display_name", ""),
-            "rank": idx + 1,
-            "fit_level": cand.fit_level,
-            "rationale": cand.rationale,
-            "skill_evidence_refs": cand.skill_evidence_refs,
-            "evidence_work_item_ids": cand.evidence_work_item_ids,
-            "related_experience": cand.related_experience,
-            "gaps": cand.gaps,
-            "limitations": cand.limitations,
-            "workload_snapshot": {
-                "open_count": int(wl.get("open_count", 0) or 0),
-                "overdue_count": int(wl.get("overdue_count", 0) or 0),
-                "due_soon_count": int(wl.get("due_soon_count", 0) or 0),
-                "as_of": as_of,
-            },
-        }))
+        try:
+            # Giu NGUYEN gia tri ranker tra (evidence/skill refs/fit_level): sai thi reject, khong sua ngam.
+            candidates.append(RecommendationCandidate.model_validate({
+                "member_id": cand.member_id,
+                "display_name": _candidate_name(member, store, limitations),
+                "rank": idx + 1,
+                "fit_level": cand.fit_level,
+                "rationale": cand.rationale,
+                "skill_evidence_refs": cand.skill_evidence_refs,
+                "evidence_work_item_ids": cand.evidence_work_item_ids,
+                "related_experience": cand.related_experience,
+                "gaps": cand.gaps,
+                "limitations": list(cand.limitations or []),
+                "workload_snapshot": {
+                    "open_count": int(wl.get("open_count", 0) or 0),
+                    "overdue_count": int(wl.get("overdue_count", 0) or 0),
+                    "due_soon_count": int(wl.get("due_soon_count", 0) or 0),
+                    "as_of": as_of,
+                },
+            }))
+        except ValidationError as exc:
+            errors = _pydantic_diag(exc, f"candidates[{idx}]")
+            raise F03OutputRejectedError(
+                "Output ranker sai schema (fit_level/rationale/trung lap ref) — reject (SPEC §5.7).", diagnostic={
+                    **_response_diag(client), "stage": "recommendation_candidate_schema",
+                    "reason_code": errors[0]["error_type"] if errors else "validation_error",
+                    "field_path": errors[0]["field_path"] if errors else f"candidates[{idx}]",
+                    "schema_errors": errors}) from None
 
     # --- Coverage + Recommendation ---
     all_evaluated = (not budget_hit and not timeout_hit
@@ -1004,8 +1055,8 @@ def recommend_assignees(
     # retrieval_coverage.read_complete la HAI chi bao rieng — khong suy
     # cai nay tu cai kia; retrieval thieu duoc ghi o coverage + limitation.
     retrieval_read_complete = all_evaluated and retrieval_complete_all
-    data_complete = all_evaluated
-    limitations = list(dict.fromkeys(limitations))
+    data_complete = retrieval_read_complete and store.data_complete
+    limitations = list(dict.fromkeys(limitations + llm_note))
     coverage = RetrievalCoverage.model_validate({
         "read_complete": retrieval_read_complete,
         "members_with_evidence": members_with_evidence,
@@ -1022,7 +1073,50 @@ def recommend_assignees(
     if evidence_at.tzinfo is None:
         evidence_at = evidence_at.replace(tzinfo=timezone.utc)
 
-    recommendation = Recommendation.model_validate({
+    try:
+        recommendation = _build_recommendation(inp, project_id, requirements, candidates, eligible_ids, evaluated,
+                                               data_complete, coverage, limitations, client, settings, evidence_at)
+    except ValidationError as exc:
+        errors = _pydantic_diag(exc, "recommendation")
+        raise F03OutputRejectedError("Recommendation sai schema (trung ung vien/rank) — reject (SPEC §5.7).",
+                                     diagnostic={**_response_diag(client), "stage": "recommendation_schema",
+                                                 "reason_code": errors[0]["error_type"] if errors
+                                                 else "validation_error",
+                                                 "field_path": errors[0]["field_path"] if errors else "recommendation",
+                                                 "schema_errors": errors}) from None
+    result = verify_recommendation(
+        recommendation, action_id=inp.action_id, revision=1, snapshot=store.evidence_snapshot(),
+        skill_profiles=[p for profiles in store.skill_profiles.values() for p in profiles],
+        now=datetime.now(timezone.utc))
+    if not result.passed:
+        rules = sorted({e.policy_rule_id for e in result.errors if e.policy_rule_id})
+        f07_errors = _f07_diag(result.errors)
+        raise F03OutputRejectedError("F07 rejected recommendation: " + ", ".join(rules), diagnostic={
+            **_response_diag(client), "stage": "f07_verification",
+            "reason_code": ((f07_errors[0].get("reason") or f07_errors[0]["error_code"]) if f07_errors
+                            else "f07_rejected"),
+            "field_path": f07_errors[0].get("field") if f07_errors else None,
+            "policy_rule_ids": rules, "f07_errors": f07_errors})
+    return recommendation
+
+
+def _candidate_name(member: dict, store: F03Store, limitations: list[str]) -> str:
+    """Ten hien thi ung vien: Full name Plane (first_name + last_name, map o MemberSummary.full_name) truoc;
+    chi fallback display_name (username) khi Plane khong co Full name — nguon Plane thi ghi limitation ro rang.
+    Chi anh huong nhan hien thi: member_id giu nguyen cho payload phan cong."""
+    full_name = (member.get("full_name") or "").strip()
+    if full_name:
+        return full_name
+    if store.source == "plane":
+        limitations.append(
+            f"Plane không cung cấp Full name (first_name/last_name) cho thành viên {member.get('member_id')} — "
+            "đang hiển thị display_name (username) thay thế.")
+    return member.get("display_name", "")
+
+
+def _build_recommendation(inp, project_id, requirements, candidates, eligible_ids, evaluated, data_complete,
+                          coverage, limitations, client, settings, evidence_at) -> Recommendation:
+    return Recommendation.model_validate({
         "recommendation_id": f"REC-{inp.request_id}",
         "project_id": project_id,
         "work_item_ref": None,  # draft chua tao Work Item that (§5.5)
@@ -1034,11 +1128,10 @@ def recommend_assignees(
         "retrieval_coverage": coverage.model_dump(mode="json"),
         "limitations": limitations,
         "model_version": client.model_version,
-        "prompt_version": settings.prompt_version,
+        "prompt_version": getattr(client, "prompt_version", settings.prompt_version),
         "embedding_model": settings.embedding_model,
         "evidence_snapshot_at": evidence_at,
     })
-    return recommendation
 
 
 # ---------------------------------------------------------------------------

@@ -37,8 +37,8 @@ def _demo_box() -> None:
         info = getattr(common.get_backend(), 'wiring_info', dict)()
         title = 'Chế độ: Agent runtime'
         body = (f'Agent LangGraph, F07, F06 chạy thật. LLM: {ui.esc(info.get("llm", "?"))}. '
-                f'Plane READ: {ui.esc(info.get("plane_read", "?"))}. F08 chưa nối trong UI (G07) — '
-                'duyệt xong dừng ở APPROVED, không ghi Plane. Đăng nhập giả lập.')
+                f'Plane READ: {ui.esc(info.get("plane_read", "?"))}. '
+                f'Plane WRITE: {ui.esc(info.get("plane_write", "?"))}. Đăng nhập giả lập.')
     else:
         title = 'Chế độ: Demo (Mock)'
         body = ('Dữ liệu mô phỏng, chưa kết nối Plane thật. Agent, F03, F07, F08 '

@@ -45,7 +45,7 @@ def test_live_review_launcher_limits_scope_and_isolates_credentials(monkeypatch,
         return
     live_review.main()
     assert os.environ['TASKMATE_PLANE_PROJECT_IDS'] == P
-    assert os.environ['USE_MOCK_PLANE'] == 'true'
+    assert os.environ['USE_MOCK_PLANE'] == 'false'
     assert (os.environ['TASKMATE_UI_BACKEND'], os.environ['TASKMATE_PLANE_MODE']) == ('agent', 'live')
     assert calls == [['run', APP, '--server.address=127.0.0.1']]
 

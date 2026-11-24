@@ -5,10 +5,10 @@
 > `views/layout.py` (sidebar navy + menu + hộp Demo Mock, header với dự án/tài khoản), `ui/.streamlit/config.toml`
 > (theme Streamlit, font Inter). Chuyển trang chỉ đổi nội dung chính; sidebar/header/card giữ nguyên.
 
-> ⚠️ **Mô phỏng cho demo — MOCK.** Đăng nhập = chọn actor/project trong sandbox phía server (KHÔNG phải
+> ⚠️ **`streamlit run ui/app.py` mặc định là demo MOCK.** Đăng nhập = chọn actor/project trong sandbox phía server (KHÔNG phải
 > xác thực/RBAC production). Agent F05, F03, F07, Executor F08 và Plane đều là **mock trong `ui/services/`**:
 > không gọi LLM, không có LangGraph, Executor chỉ ghi vào **Plane MOCK in-memory** — không ghi Plane thật,
-> không chứng minh API Gate (P01–P07 vẫn PENDING GATE).
+> không chứng minh API Gate.
 
 ## Chạy
 
@@ -17,11 +17,84 @@ Mọi thay đổi của nhánh này nằm trong `ui/` (không sửa file ngoài 
 ```bash
 pip install -r ui/requirements.txt              # = requirements.txt gốc + streamlit
 streamlit run ui/app.py --browser.gatherUsageStats false
-pytest ui/tests                                 # backend + luồng mock + app/views (AppTest, không cần trình duyệt)
+python -m pytest -q tests ui/tests              # shared/backend + UI (AppTest, không cần trình duyệt)
 ```
 
-Khi merge, đề nghị Leader thêm `streamlit>=1.40,<2` vào `requirements.txt` gốc và `ui/tests` vào
-`testpaths` trong `pyproject.toml` (nhánh UI không tự sửa hai file này).
+CI phải cài thêm UI/live test dependencies và gọi rõ cả hai thư mục test; `pyproject.toml` hiện chỉ đặt
+`testpaths = ["tests"]`.
+
+## Agent UI với Plane Cloud thật (READ)
+
+Đây là entrypoint riêng; không đổi hành vi demo mặc định:
+
+```powershell
+python -m pip install -r ui\requirements.txt
+python -m pip install -r plane\requirements-live.txt
+$env:TASKMATE_UI_ACTORS_FILE = "C:\path\to\actors.json"
+python -m ui.live_review --project-ids "<project-uuid-1>" "<project-uuid-2>"
+```
+
+Cần Node.js >= 18, npx, Plane Cloud URL/workspace/READ token, `PLANE_MCP_SERVER_VERSION=0.1.5`,
+`LLM_API_KEY`, project UUID trong allowlist và actor JSON có mapping riêng actor/project/member/role. Trang chủ liệt
+kê project hiện actor được map; bộ chọn project đổi context trước khi vào AI Workspace. Entrypoint bật Agent + live
+READ, không giữ Plane WRITE token. Danh bạ actor chỉ là allowlist/ánh xạ, chưa phải xác thực người dùng production.
+Với một project vẫn dùng `--project-id "<project-uuid>"`. Cách cấu hình, Gate và F08 WRITE riêng xem
+[docs/10_PLANE_SETUP.md](../docs/10_PLANE_SETUP.md).
+
+### Đưa nhiều dự án Plane lên TaskMate
+
+1. Liệt kê project trong workspace (chỉ đọc, dùng credential READ trong `.env`) và sinh danh bạ actor nhiều project:
+
+   ```powershell
+   .venv\Scripts\python.exe -m scripts.discover_plane_projects --actors C:\path\to\actors.json --write C:\path\to\actors.multi.json
+   ```
+
+   Script in danh sách project, cho biết actor nào là thành viên project nào và in dòng `TASKMATE_PLANE_PROJECT_IDS=...`.
+   `--write` sinh file **v2**: mỗi actor có `projects` = các project mà Plane member của họ thuộc về. Dùng
+   `--only <id> <id>` để chỉ lấy một số project.
+2. Trỏ `TASKMATE_UI_ACTORS_FILE` tới file mới. `TASKMATE_PLANE_PROJECT_IDS` có thể để trống: allowlist khi đó là đúng
+   các project liệt kê trong danh bạ (không tự mở toàn bộ workspace).
+
+Định dạng danh bạ v2 (định dạng v1 một dòng/project vẫn được hỗ trợ):
+
+```json
+{
+  "project_names": {"<uuid-1>": "Website Development", "<uuid-2>": "Mobile Banking"},
+  "actors": [
+    {"actor_id": "nam", "display_name": "Nguyễn Văn Nam", "plane_member_id": "<member-uuid>",
+     "taskmate_role": "OWNER",
+     "projects": ["<uuid-1>", {"project_id": "<uuid-2>", "taskmate_role": "MEMBER"}]}
+  ]
+}
+```
+
+`"projects": "*"` = mọi project trong `TASKMATE_PLANE_PROJECT_IDS`. Membership Plane vẫn được đọc lại mỗi khi đăng
+nhập/đổi project; project mà actor không còn là thành viên sẽ bị ẩn khỏi Dashboard.
+
+### Giao diện
+
+- **Dashboard**: KPI danh mục dự án, bảng dự án (tìm kiếm, phân trang, tiến độ, thời hạn, trạng thái), tiến độ chung,
+  xu hướng, dự án cần chú ý, đề xuất chờ duyệt, thao tác nhanh. Trạng thái dự án suy ra từ state group của Work Item
+  (Tạm dừng = không có việc đang làm và mọi việc còn mở nằm ở Backlog); thời hạn = hạn muộn nhất của Work Item chưa hủy.
+- **Chi tiết dự án** (nút "Xem chi tiết"): tab Tổng quan / Công việc / Thành viên / Hoạt động. Mở project khác sẽ đổi
+  phiên sang project đó trước.
+- **AI Workspace**: phiên làm việc mới và phiên gần đây ở sidebar; banner chọn dự án giao task; cột "Bản nháp đề xuất"
+  xuất hiện khi Agent đã lập đề xuất — sửa tiêu đề/mô tả/ưu tiên/người thực hiện/hạn/cycle (lưu = EDIT, F07 kiểm tra
+  lại), rồi Phê duyệt / Từ chối. Chỉ sau khi duyệt, F08 mới tạo Work Item trên Plane.
+- Xu hướng tiến độ lấy từ ảnh chụp mỗi ngày trong `TASKMATE_UI_DATA_DIR/project_history.sqlite3`
+  (`TASKMATE_UI_HISTORY=off` để tắt). Nút "Mở Plane" dùng `PLANE_WEB_URL` (mặc định `https://app.plane.so`).
+
+## Báo cáo tiến độ và biên bản rà soát (Agent UI live)
+
+Trang **Báo cáo** tổng hợp trạng thái, hạn chót, phân công và workload từ Plane READ của project hiện tại. Chọn
+**Báo cáo tiến độ** hoặc **Biên bản rà soát tiến độ**; sửa nội dung và xác nhận trước khi lưu. Báo cáo ghi rõ nguồn,
+thời điểm đọc và cảnh báo khi dữ liệu chưa đầy đủ. Gợi ý trong tài liệu chỉ để thảo luận, không phải quyết định hay
+task đã được duyệt. Tài liệu lưu trong SQLite thuộc `TASKMATE_UI_DATA_DIR/project_reports.sqlite3` và có thể tải
+DOCX/PDF. Biên bản đã lưu có thể gửi qua F02; chỉ action/decision đã chốt mới trở thành đề xuất, vẫn phải qua F07,
+F06 và F08 như các task khác.
+
+Xuất PDF tiếng Việt cần font TTF Unicode có sẵn trên máy (Windows thường dùng Arial); có thể đặt
+`TASKMATE_REPORT_UNICODE_FONT` nếu font không được tự tìm thấy. Trang này không dùng dữ liệu demo làm báo cáo live.
 
 ## Luồng đã nối (demo P0 (1))
 
@@ -90,8 +163,8 @@ Sinh lại từ file Excel (chỉ cần `openpyxl` lúc sinh): `python ui/mock/b
 
 | Menu | File | Nội dung |
 |---|---|---|
-| Dashboard (mặc định) | `views/dashboard.py` | 4 KPI (Work Items, Chưa giao, Chờ phê duyệt, Cần xử lý) **tính từ mock**, donut trạng thái, đề xuất chờ duyệt, hoạt động gần đây (từ trace). Không có lịch sử → không hiển thị xu hướng 7 ngày. |
-| AI Workspace | `views/chat.py` | Chat với Agent F05 mock (một cột rộng), câu hỏi lại. Sau khi Agent lập đề xuất: chỉ hiện **Proposal Summary Card** (tên, loại thao tác, trạng thái dễ hiểu) với nút **Xem đề xuất** → điều hướng thật tới trang chi tiết. Card dựng từ ActionView + trace `f06.review` — không parse phản hồi Agent. F01/F02: chỉ hiển thị trạng thái "chưa có Agent thật". |
+| Dashboard (mặc định) | `views/dashboard.py` | Danh sách project actor được map, tiến độ từng project và project selector; KPI, donut trạng thái, đề xuất chờ duyệt, hoạt động gần đây tính theo project đang chọn. |
+| AI Workspace | `views/chat.py` | Ba cột: phiên làm việc, chat và bản nháp đề xuất. Agent runtime hỗ trợ tạo/chọn phiên; đề xuất từ phiên hiện tại hiện ở cột phải để chỉnh sửa, sau đó duyệt/từ chối qua cùng API F06. Bản demo giữ một hội thoại mẫu. |
 | (ẩn khỏi menu) Chi tiết đề xuất | `views/proposal.py` | `/proposal?action=<action_id>` (dự phòng: session). Nội dung đề xuất, F03 xếp dọc (tối đa 3, fit_level, lý do, bằng chứng, workload, lưu ý), cảnh báo dữ liệu không che giới hạn, nút Quay lại / Đi tới Phê duyệt. Thông tin kỹ thuật (nguồn F05/F07/F08, ID, hash, pipeline, JSON) trong mục "Chi tiết kỹ thuật". Chỉ hiển thị — không duyệt. |
 | Phê duyệt (F06) | `views/review.py` + `views/result.py` | Tab Chờ phê duyệt / Đã xử lý / Kết quả thực thi; duyệt, từ chối, EDIT, duyệt lô, lịch sử revision, lỗi F07, Execution + read-back. |
 | Work Items | `views/work_items.py` | Bảng Work Item (Plane MOCK, READ) có tìm kiếm + lọc; form CREATE / UPDATE / ASSIGN / ATTACH_CYCLE theo Schema 1.2.0. Cả 4 form chỉ kiểm tra + xem trước payload; nút gửi khóa, ghi rõ **chưa khả dụng (BLOCKED)** kèm dependency. Không chuyển payload thành câu chat (từng làm mất description / acceptance_criteria). |
@@ -107,6 +180,7 @@ ui/
 ├── views/                     # chỉ hiển thị; gọi backend bằng session token, escape mọi text không tin cậy
 │   ├── theme.py · ui_kit.py · layout.py   # design system dùng chung
 │   ├── common.py              # backend, phiên, thẻ proposal, panel F03, execution, pipeline, định dạng giờ GMT+7
+│   ├── reports.py             # báo cáo Plane live: chỉnh sửa, xác nhận/lưu, xuất DOCX/PDF, gửi biên bản vào F02
 │   ├── dashboard.py · chat.py · review.py · result.py · work_items.py · trace.py · settings.py · login.py
 ├── demo_backend/              # KHÔNG import streamlit → test bằng pytest
 │   ├── session.py             # token opaque (SHA-256), TTL 8h, câu hỏi lại đang chờ, thread_id

@@ -18,7 +18,14 @@ from ui.views import ui_kit as ui
 
 SELECT_KEY = 'tm_trace_select'
 QUERY_KEY = 'tm_trace_query'
-_STEP_ICON = {'SUCCESS': '✅', 'FAILED': '❌', 'UNKNOWN': '❓'}
+_STEP_STATUS = {'SUCCESS': 'Thành công', 'FAILED': 'Thất bại', 'UNKNOWN': 'Chưa rõ'}
+
+
+def _step_label(step: str) -> str:
+    if ':' not in step:
+        return step
+    name, status = step.rsplit(':', 1)
+    return f'{name}: {_STEP_STATUS.get(status, status)}'
 # Nhóm sự kiện §10.2 để lọc.
 EVENT_GROUPS = {
     'Agent run': ('agent.run.started', 'agent.run.finished', 'agent.step', 'agent.llm.usage'),
@@ -106,7 +113,8 @@ def _section_f03(v: TraceView) -> None:
         if not call['has_event']:
             _f03_call_note(call)
     for rec in v.f03:
-        verified = {True: '✅ F07 xác minh đạt', False: '⛔ F07 loại (F07-F03-001)', None: 'chưa xác minh'}[rec['verified']]
+        verified = {True: 'F07 xác minh đạt', False: 'F07 loại (F07-F03-001)',
+                    None: 'Chưa xác minh'}[rec['verified']]
         st.caption(f'{common.md_code(rec["recommendation_id"] or "—")} · tool {common.md_code(rec["tool_status"] or "—")} · '
                    f'đã xét {rec["evaluated"]}/{rec["eligible"]} thành viên đủ điều kiện · '
                    f'data_complete={rec["data_complete"]} · {common.md_inline(rec["model_version"])} · {verified}')
@@ -141,7 +149,7 @@ def _section_f07(v: TraceView) -> None:
     } for x in v.f07], hide_index=True)
     for x in v.f07:
         if not x['passed']:
-            st.error(f'⛔ F07 chặn ({common.md_inline(x["phase"])}, {common.md_code(x["action_id"])}): ' + '; '.join(
+            st.error(f'F07 chặn ({common.md_inline(x["phase"])}, {common.md_code(x["action_id"])}): ' + '; '.join(
                 f'{common.md_code(e.get("rule"))} {common.md_inline(e.get("message"))}' for e in x['errors']))
 
 
@@ -168,7 +176,7 @@ def _section_f08(v: TraceView) -> None:
         return
     st.dataframe([{
         'thời điểm': common.fmt_dt(x['at']), 'action': x['action_id'] or '', 'kết quả': x['result'] or '',
-        'các bước': ' → '.join(f'{_STEP_ICON.get(s.split(":")[-1], "")} {s}' for s in x['steps']),
+        'các bước': ' → '.join(_step_label(step) for step in x['steps']),
         'Plane ID': x['plane_work_item_id'] or '', 'read-back': str(x['readback']),
         'đối soát': x['reconciliation'] or '', 'adapter': x['adapter'] or '',
     } for x in v.f08], hide_index=True)

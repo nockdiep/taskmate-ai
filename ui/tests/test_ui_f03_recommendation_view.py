@@ -82,7 +82,7 @@ def test_review_edit_options_list_candidates_and_default_to_unassigned(proposed)
     cands = [c.member_id for c in av.recommendation.recommendation.candidates]
     assert order[0] == NO_VALUE and labels[NO_VALUE] == '(chưa giao)'   # mặc định: chưa giao (không tự chọn)
     assert order[1:1 + len(cands)] == cands
-    assert all(labels[m].startswith('⭐ F03 #') for m in cands)
+    assert all(labels[m].startswith('F03 #') for m in cands)
 
 
 def test_choosing_a_candidate_goes_through_edit_and_new_review(proposed):

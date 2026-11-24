@@ -65,6 +65,49 @@ def _body(group, decision='APPROVE', **extra):
                            'reviewed_payload_hash': a.payload_hash}]}
 
 
+def test_from_env_rejects_unknown_plane_mode(tmp_path, monkeypatch):
+    monkeypatch.setattr(AgentBackend, '_runtime_hook', None)
+    monkeypatch.setenv('TASKMATE_PLANE_MODE', 'real')
+    monkeypatch.setenv('USE_MOCK_PLANE', 'true')
+    monkeypatch.setenv('TASKMATE_UI_DATA_DIR', str(tmp_path / 'runtime'))
+    monkeypatch.delenv('LLM_API_KEY', raising=False)
+
+    with pytest.raises(ValueError, match='TASKMATE_PLANE_MODE'):
+        AgentBackend.from_env()
+
+
+def test_live_from_env_requires_actor_mapping_before_connect(tmp_path, monkeypatch):
+    monkeypatch.setattr(AgentBackend, '_runtime_hook', None)
+    monkeypatch.setenv('TASKMATE_PLANE_MODE', 'live')
+    monkeypatch.setenv('USE_MOCK_PLANE', 'false')
+    monkeypatch.setenv('TASKMATE_PLANE_PROJECT_IDS', OTHER_PROJECT)
+    monkeypatch.delenv('TASKMATE_UI_ACTORS_FILE', raising=False)
+    monkeypatch.setenv('TASKMATE_UI_DATA_DIR', str(tmp_path / 'runtime'))
+    monkeypatch.delenv('LLM_API_KEY', raising=False)
+
+    with pytest.raises(ValueError, match='TASKMATE_UI_ACTORS_FILE'):
+        AgentBackend.from_env()
+
+
+def test_live_from_env_rejects_actor_outside_project_allowlist(tmp_path, monkeypatch):
+    actor_file = tmp_path / 'actors.json'
+    actor_file.write_text(
+        '{"actors":[{"actor_id":"actor","display_name":"Actor","project_id":"%s",'
+        '"plane_member_id":"member","taskmate_role":"OWNER"}]}' % P,
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(AgentBackend, '_runtime_hook', None)
+    monkeypatch.setenv('TASKMATE_PLANE_MODE', 'live')
+    monkeypatch.setenv('USE_MOCK_PLANE', 'false')
+    monkeypatch.setenv('TASKMATE_PLANE_PROJECT_IDS', OTHER_PROJECT)
+    monkeypatch.setenv('TASKMATE_UI_ACTORS_FILE', str(actor_file))
+    monkeypatch.setenv('TASKMATE_UI_DATA_DIR', str(tmp_path / 'runtime'))
+    monkeypatch.delenv('LLM_API_KEY', raising=False)
+
+    with pytest.raises(ValueError, match='ngoài TASKMATE_PLANE_PROJECT_IDS'):
+        AgentBackend.from_env()
+
+
 def test_login_uses_server_side_directory_and_plane_role(backend):
     b = backend(ScriptedLLM([]))
     assert {o.project.project_id for o in b.list_login_options()} == {P, OTHER_PROJECT}
@@ -77,6 +120,29 @@ def test_login_uses_server_side_directory_and_plane_role(backend):
     with pytest.raises(BackendError) as e:
         b.whoami(tok)
     assert e.value.error.code == ErrorCode.AUTH_FAILED
+
+
+def test_actor_can_switch_between_explicitly_mapped_projects(tmp_path):
+    actor_id = 'multi-project-owner'
+    actors = [
+        AgentActor(actor_id, 'Owner', P, DEFAULT_ACTORS[0].plane_member_id, DEFAULT_ACTORS[0].taskmate_role),
+        AgentActor(actor_id, 'Owner', OTHER_PROJECT, DEFAULT_ACTORS[0].plane_member_id,
+                   DEFAULT_ACTORS[0].taskmate_role),
+    ]
+    sessions = StaticSessionDirectory({(a.actor_id, a.project_id): a.taskmate_role for a in actors})
+    backend = AgentBackend(build_runtime(data_dir=tmp_path / 'runtime', llm=ScriptedLLM([]), sessions=sessions),
+                           actors, project_names={P: 'Sandbox', OTHER_PROJECT: 'Development'})
+    try:
+        token = backend.login_sandbox(actor_id, P)
+        assert {project.project_id for project in backend.list_accessible_projects(token)} == {P, OTHER_PROJECT}
+
+        switched = backend.switch_project(token, OTHER_PROJECT)
+        actor = backend.whoami(switched)
+        assert (actor.actor_id, actor.project_id, actor.project_name) == (actor_id, OTHER_PROJECT, 'Development')
+        with pytest.raises(BackendError):
+            backend.whoami(token)
+    finally:
+        backend.close()
 
 
 def _live_backend(tmp_path, plane, actors):
@@ -149,7 +215,27 @@ def test_chat_runs_real_agent_and_f07_then_pending_review(backend):
     assert b.get_chat(tok)[-1]['role'] == 'ASSISTANT'
 
 
-def test_owner_approval_goes_through_f06_and_stops_at_approved_without_f08(backend):
+def test_workspace_sessions_keep_transcripts_and_proposals_separate(backend):
+    b = backend(ScriptedLLM(list(F05_ROUTE), [F05]))
+    tok, _ = _propose(b)
+    [original] = b.list_workspace_sessions(tok)
+    original_chat = b.get_chat(tok)
+    assert original.is_active is True and original_chat
+
+    new_id = b.create_workspace_session(tok)
+    assert b.get_chat(tok) == []
+    assert b.session_proposal_views(tok) == []
+    assert len(b.list_workspace_sessions(tok)) == 2
+
+    b.select_workspace_session(tok, original.session_id)
+    assert b.get_chat(tok) == original_chat
+    assert len(b.session_proposal_views(tok)) == 1
+    with pytest.raises(BackendError):
+        b.select_workspace_session(tok, 'not-this-session')
+    assert new_id != original.session_id
+
+
+def test_owner_approval_stays_approved_until_f08_worker_runs(backend):
     b = backend(ScriptedLLM(list(F05_ROUTE), [F05]))
     tok, _ = _propose(b)
     g = b.get_review_view(tok).groups[0]
@@ -157,8 +243,8 @@ def test_owner_approval_goes_through_f06_and_stops_at_approved_without_f08(backe
     assert (resp.status, resp.resume_status) == ('ACCEPTED', 'RESUMED')
     res = b.get_result_view(tok)
     av = res.find(g.actions[0].action.action_id)
-    assert av.action.status == ActionStatus.APPROVED and av.execution is None    # F08 NOT WIRED (G07)
-    assert 'F08 chưa được nối' in (av.note or '') and res.plane_writes == []
+    assert av.action.status == ActionStatus.APPROVED and av.execution is None
+    assert 'F08 worker chưa chạy' in (av.note or '') and res.plane_writes == []
     assert av.approvals and av.approvals[0].decision.value == 'APPROVE'
     assert b.get_review_view(tok).groups[0].review.status == 'COMPLETED'
     again = b.submit_review_decisions(tok, _body(g))
@@ -267,7 +353,7 @@ def test_f02_input_rules_and_overlap_guard(backend):
         with pytest.raises(BackendError) as e:
             b.submit_meeting(tok, bad)
         assert e.value.error.code == ErrorCode.VALIDATION_FAILED
-    b._ctx(tok)[2].processing_chat = True
+    b._active_workspace(b._ctx(tok)[2]).processing_chat = True
     with pytest.raises(BackendError):
         b.submit_meeting(tok, MEETING)
     assert b.get_chat(tok) == [] and b.list_traces(tok) == []
@@ -493,11 +579,12 @@ def test_streamlit_pages_render_against_agent_backend(agent_ui):
     assert not at.exception
     assert any('Agent runtime' in m.value for m in at.sidebar.markdown)            # nhãn chế độ đúng
     b = agent_ui['b']
-    assert next(s for s in at.selectbox if s.label == 'Project').value == P
+    assert not any(s.label == 'Project' for s in at.selectbox)                      # chỉ chọn tài khoản
     next(btn for btn in at.button if btn.label == 'Vào sandbox').click()
     at.run()
     assert not at.exception
     tok = at.session_state[common.TOKEN_KEY]
+    assert b.whoami(tok).project_id == P
     assert b.whoami(tok).actor_id == OWNER
 
     chat = _view('chat', tok)
@@ -519,7 +606,7 @@ def test_streamlit_pages_render_against_agent_backend(agent_ui):
     assert any('AGENT' in m.value for m in settings.markdown)
 
     review = _view('review', tok)
-    next(btn for btn in review.button if btn.label == 'Gửi quyết định').click().run()
+    next(btn for btn in review.button if btn.key == f'tm_approve_{aid}_1').click().run()
     assert not review.exception
     assert b.get_result_view(tok).find(aid).action.status == ActionStatus.APPROVED
 
@@ -553,7 +640,7 @@ def test_chat_view_shows_prompt_immediately_and_rejects_overlapping_submit(agent
     at.run()
     b = agent_ui['b']
     tok = at.session_state[common.TOKEN_KEY]
-    b._ctx(tok)[2].processing_chat = True                     # lượt trước của CÙNG phiên đang xử lý
+    b._active_workspace(b._ctx(tok)[2]).processing_chat = True  # lượt trước của CÙNG phiên đang xử lý
     chat = _view('chat', tok)
     chat.chat_input[0].set_value('Kiểm tra công việc hiện tại').run()
     assert not chat.exception

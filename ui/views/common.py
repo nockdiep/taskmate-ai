@@ -17,7 +17,15 @@ from ui.views import ui_kit as ui
 
 TOKEN_KEY = 'tm_session_token'
 UI_STATE_PREFIX = 'tm_'          # mọi state UI gắn với một phiên đăng nhập đều có tiền tố này
+PROJECT_SELECTOR_KEY = 'tm_project_selector'
+PROJECT_SWITCH_CLEANUP_KEY = 'tm_project_switch_cleanup'
 FLASH_KEY = 'tm_flash'           # thông báo một lần cho trang đăng nhập (đặt SAU khi dọn phiên)
+WORK_ITEM_SEARCH_KEY = 'tm_wi_q'
+WORK_ITEM_STATE_KEY = 'tm_wi_state'
+WORK_ITEM_ASSIGNEE_KEY = 'tm_wi_assignee'
+WORK_ITEM_CYCLE_KEY = 'tm_wi_cycle'
+WORK_ITEM_PRIORITY_KEY = 'tm_wi_prio'
+UPCOMING_DUE_FILTER_KEY = 'tm_wi_due_filter'
 # Registry st.Page để dùng với st.page_link. Lưu trong st.session_state (theo từng phiên trình duyệt),
 # KHÔNG dùng biến module: module được import một lần cho cả process nên dict toàn cục bị mọi phiên
 # Streamlit (mỗi phiên một thread) ghi đè/clear lẫn nhau.
@@ -65,18 +73,38 @@ def clear_ui_session() -> None:
             del st.session_state[k]
 
 
-DECISION_LABEL = {'APPROVE': '✅ Duyệt', 'REJECT': '❌ Từ chối', 'EDIT': '✏️ Sửa'}
+DECISION_LABEL = {'APPROVE': 'Duyệt', 'REJECT': 'Từ chối', 'EDIT': 'Sửa'}
 # §5.5: nhãn hiển thị fit_level (không xuất điểm 0–100).
 FIT_LABEL = {'HIGH': 'Phù hợp cao', 'MEDIUM': 'Phù hợp khá', 'LOW': 'Ít phù hợp',
              'INSUFFICIENT_DATA': 'Cần xác minh (thiếu dữ liệu)'}
 
 
 BACKEND_ENV = 'TASKMATE_UI_BACKEND'
+_TRUE_VALUES = {'1', 'true', 'yes', 'on'}
+_FALSE_VALUES = {'0', 'false', 'no', 'off'}
+
+
+def _use_mock_plane() -> bool:
+    raw = os.getenv('USE_MOCK_PLANE')
+    if raw is None or not raw.strip():
+        return True
+    value = raw.strip().lower()
+    if value in _TRUE_VALUES:
+        return True
+    if value in _FALSE_VALUES:
+        return False
+    raise ValueError('USE_MOCK_PLANE phải là true/false')
 
 
 def backend_mode() -> str:
-    """'demo' (mặc định: orchestration MOCK trong ui/services) | 'agent' (Agent runtime thật qua ui.agent_backend)."""
-    return 'agent' if (os.getenv(BACKEND_ENV) or 'demo').strip().lower() == 'agent' else 'demo'
+    """Resolve the UI backend without silently treating invalid/live settings as the demo."""
+    configured = os.getenv(BACKEND_ENV)
+    mode = configured.strip().lower() if configured and configured.strip() else 'demo'
+    if mode not in {'demo', 'agent'}:
+        raise ValueError(f'{BACKEND_ENV} phải là demo hoặc agent')
+    if mode == 'demo' and not _use_mock_plane():
+        raise ValueError('USE_MOCK_PLANE=false không dùng được với backend demo; chọn backend agent và Plane live')
+    return mode
 
 
 @st.cache_resource(show_spinner=False)
@@ -188,6 +216,76 @@ def logout() -> None:
     get_backend().logout(token())
     clear_ui_session()
     st.rerun()
+
+
+def switch_project(project_id: str, *, goto: str | None = None, **query: str) -> None:
+    """Đổi project bằng mapping server-side của cùng actor; không nhận actor_id từ UI.
+
+    `goto`: mở trang này (vd. 'project', 'chat') ngay sau khi đổi; mặc định ở lại trang hiện tại."""
+    backend = get_backend()
+    old_token = token()
+    try:
+        new_token = backend.switch_project(old_token, project_id)
+    except BackendError as e:
+        handle_error(e)
+        return
+    st.session_state[PROJECT_SWITCH_CLEANUP_KEY] = True
+    st.session_state[TOKEN_KEY] = new_token
+    page = pages().get(goto) if goto else None
+    if page is not None:
+        st.switch_page(page, query_params=query or None)
+    st.rerun()
+
+
+def cleanup_project_switch_state() -> None:
+    """Clear project-scoped widgets at app start, before any widget in the new project is rendered.
+
+    Bộ chọn dự án ở header cũng được xóa để nó khởi tạo lại theo project MỚI của phiên (đổi project từ nơi khác,
+    vd. nút "Xem chi tiết" hay "Đổi dự án" trong AI Workspace, không làm bộ chọn cũ kéo phiên về project trước)."""
+    if not st.session_state.pop(PROJECT_SWITCH_CLEANUP_KEY, False):
+        return
+    for key in list(st.session_state.keys()):
+        if isinstance(key, str) and key.startswith(UI_STATE_PREFIX) and key != TOKEN_KEY:
+            st.session_state.pop(key, None)
+
+
+def new_workspace_session() -> None:
+    """Tạo phiên AI Workspace mới (nếu backend hỗ trợ) rồi mở trang AI Workspace."""
+    create = getattr(get_backend(), 'create_workspace_session', None)
+    if callable(create):
+        try:
+            create(token())
+        except BackendError as e:
+            handle_error(e)
+            return
+    go('chat')
+
+
+def open_workspace_session(session_id: str) -> None:
+    select = getattr(get_backend(), 'select_workspace_session', None)
+    if callable(select):
+        try:
+            select(token(), session_id)
+        except BackendError as e:
+            handle_error(e)
+            return
+    go('chat')
+
+
+PLANE_WEB_URL_ENV = 'PLANE_WEB_URL'
+
+
+def plane_project_url(project_id: str) -> str | None:
+    """Link mở project trên Plane (chỉ khi đọc Plane live và biết workspace slug). Không có → None."""
+    if not is_live_plane():
+        return None
+    slug = (os.getenv('PLANE_WORKSPACE_SLUG') or '').strip()
+    if not re.fullmatch(r'[a-zA-Z0-9_-]+', slug) or not re.fullmatch(r'[0-9a-fA-F-]{36}', project_id or ''):
+        return None
+    base = (os.getenv(PLANE_WEB_URL_ENV) or 'https://app.plane.so').rstrip('/')
+    if not base.startswith('https://'):
+        return None
+    return f'{base}/{slug}/projects/{project_id}/issues/'
 
 
 def require_actor() -> ActorContext:
@@ -377,9 +475,9 @@ def render_execution(ex: Execution | None) -> None:
     if rb is not None:
         rb_txt = (f'<div class="tm-cell-muted" style="margin-top:.4rem">Read-back: confirmed={ui.esc(rb.confirmed)} · '
                   f'đối soát={ui.esc(rb.reconciliation_status or "—")} · {ui.esc(fmt_dt(rb.checked_at))}</div>')
-    executor_label = 'F08 isolated executor' if is_live_plane() else 'Executor MOCK'
+    execution_label = 'F08 isolated process' if is_live_plane() else 'Worker MOCK'
     plane_suffix = '' if is_live_plane() else ' (Plane MOCK)'
     ui.html(f'<div style="margin:.4rem 0 .2rem"><div class="tm-proposal__meta" style="margin-bottom:.45rem">'
-            f'<b style="color:#171936">Execution ({executor_label})</b>{ui.status_badge(ex.status.value)}'
+            f'<b style="color:#171936">Execution ({execution_label})</b>{ui.status_badge(ex.status.value)}'
             f'<span>attempt {ui.esc(ex.attempt_id)} · Plane ID {ui.esc(ex.plane_work_item_id or "—")}{plane_suffix}'
             f'</span></div>{ui.steps(steps)}{rb_txt}</div>')

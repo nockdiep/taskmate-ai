@@ -79,6 +79,17 @@ _ICON_PATHS = {
             'a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 '
             '1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
     'link': '<path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/>',
+    'home': '<path d="M3.5 10.5 12 3.5l8.5 7"/><path d="M5.5 9v10.5a1 1 0 0 0 1 1H10v-6h4v6h3.5a1 1 0 0 0 1-1V9"/>',
+    'calendar': '<rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 10h17"/><path d="M8 3v4"/><path d="M16 3v4"/>',
+    'pause': '<circle cx="12" cy="12" r="9"/><path d="M10 9v6"/><path d="M14 9v6"/>',
+    'plus': '<path d="M12 5v14"/><path d="M5 12h14"/>',
+    'users': '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.4 3.2-5.3 6.5-5.3s5.9 1.9 6.5 5.3"/><path d="M16 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M18 14.9c2 .7 3.2 2.4 3.5 5.1"/>',
+    'zap': '<path d="M13 2.5 4.5 13.5H12l-1 8 8.5-11H12z"/>',
+    'flag': '<path d="M5 21V4"/><path d="M5 4h11l-2 4 2 4H5"/>',
+    'external': '<path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+    'cycle': '<path d="M20 12a8 8 0 0 1-14.3 4.9"/><path d="M4 12A8 8 0 0 1 18.3 7.1"/><path d="M18.5 3v4.3h-4.3"/><path d="M5.5 21v-4.3h4.3"/>',
+    'bulb': '<path d="M9 18h6"/><path d="M10 21h4"/><path d="M12 3a6 6 0 0 0-3.6 10.8c.7.6 1.1 1.4 1.1 2.2h5c0-.8.4-1.6 1.1-2.2A6 6 0 0 0 12 3z"/>',
+    'list': '<path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/>',
 }
 
 
@@ -88,17 +99,15 @@ def icon(name: str, *, size: int = 20, color: str = 'currentColor', stroke: floa
             f'stroke-width="{stroke}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{body}</svg>')
 
 
-LOGO_SVG = ('<svg width="26" height="26" viewBox="0 0 24 24" fill="#FFFFFF" aria-hidden="true">'
-            '<path d="M11 2.5 12.9 8.6 19 10.5 12.9 12.4 11 18.5 9.1 12.4 3 10.5 9.1 8.6z"/>'
-            '<path d="M18.5 13.5 19.4 16.1 22 17 19.4 17.9 18.5 20.5 17.6 17.9 15 17 17.6 16.1z" opacity=".9"/>'
-            '<path d="M5 16.5 5.6 18.4 7.5 19 5.6 19.6 5 21.5 4.4 19.6 2.5 19 4.4 18.4z" opacity=".75"/></svg>')
+LOGO_SVG = ('<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.6" '
+            'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 12.5 4 4 8-9"/></svg>')
 
 # ----------------------------------------------------------------------------- màu theo tone
 
 TONE = {
-    'blue': ('#2F6BF2', '#EAF1FF'), 'violet': ('#7C4DEB', '#F1EBFF'), 'orange': ('#F08A12', '#FFF3E4'),
-    'green': ('#1FA45B', '#E7F7EE'), 'red': ('#E5484D', '#FDECEC'), 'gray': ('#6B7090', '#EEF0F5'),
-    'indigo': ('#5145D9', '#ECEBFF'),
+    'blue': ('#2563EB', '#E3EDFF'), 'violet': ('#7C3AED', '#EFE8FF'), 'orange': ('#F08A12', '#FFEBD3'),
+    'green': ('#16A34A', '#DDF3E5'), 'red': ('#E5484D', '#FBDADB'), 'gray': ('#64748B', '#E8EDF4'),
+    'indigo': ('#1D4ED8', '#E8F0FF'),
 }
 
 # Trạng thái nghiệp vụ (enum schema 1.2.0 + trạng thái review/execution) → tone. Không thêm trạng thái mới.
@@ -181,11 +190,11 @@ def donut(segments: list[tuple[str, int, str]], *, center_value: object, center_
                     f'stroke-dasharray="{ln:.2f} {c - ln:.2f}" stroke-dashoffset="{-offset:.2f}"/>')
         offset += ln
     if not arcs:
-        arcs.append(f'<circle cx="100" cy="100" r="{r}" fill="none" stroke="#E6E8F2" stroke-width="{w}"/>')
+        arcs.append(f'<circle cx="100" cy="100" r="{r}" fill="none" stroke="#E9EEF7" stroke-width="{w}"/>')
     svg = (f'<svg class="tm-donut" width="{size}" height="{size}" viewBox="0 0 200 200" role="img" '
            f'aria-label="{esc(center_label)}"><g transform="rotate(-90 100 100)">{"".join(arcs)}</g>'
-           f'<text x="100" y="98" text-anchor="middle" font-size="34" font-weight="800" fill="#171936">'
-           f'{esc(center_value)}</text><text x="100" y="124" text-anchor="middle" font-size="14" fill="#6B7090">'
+           f'<text x="100" y="98" text-anchor="middle" font-size="34" font-weight="800" fill="#0F172A">'
+           f'{esc(center_value)}</text><text x="100" y="124" text-anchor="middle" font-size="14" fill="#64748B">'
            f'{esc(center_label)}</text></svg>')
     rows = []
     for name, n, color in segments:
@@ -233,11 +242,13 @@ def note(text_html: str, tone: str = 'info', icon_name: str = 'info') -> str:
 def steps(items: Iterable[tuple[str, str]]) -> str:
     """Chuỗi bước pipeline. state ∈ done | wait | fail | skip | todo."""
     parts = []
-    mark = {'done': '✓', 'wait': '…', 'fail': '✕', 'skip': '–', 'todo': '○'}
+    mark = {'done': icon('check', size=14), 'wait': icon('clock', size=14), 'fail': icon('x', size=14)}
     for i, (label, state) in enumerate(items):
         if i:
             parts.append('<span class="tm-step-arrow">→</span>')
-        parts.append(f'<span class="tm-step tm-step--{state}">{mark.get(state, "")} {esc(label)}</span>')
+        symbol = mark.get(state, '')
+        separator = ' ' if symbol else ''
+        parts.append(f'<span class="tm-step tm-step--{state}">{symbol}{separator}{esc(label)}</span>')
     return f'<div class="tm-steps">{"".join(parts)}</div>'
 
 
@@ -271,3 +282,144 @@ def remaining(expires_at: datetime | None, *, now: datetime | None = None) -> st
         return 'Đã hết hạn'
     h, rem = divmod(secs, 3600)
     return f'Còn {h} giờ' if h else f'Còn {max(1, rem // 60)} phút'
+
+
+# ----------------------------------------------------------------------------- thẻ thống kê & biểu đồ SVG
+
+def initials(name: object) -> str:
+    """Chữ cái đầu cho avatar (tối đa 2 ký tự, đã escape)."""
+    words = [w for w in str(name or '').replace('(', ' ').split() if w[:1].isalnum()]
+    if not words:
+        return '?'
+    letters = words[-1][0] if len(words) == 1 else words[0][0] + words[-1][0]
+    return esc(letters.upper()[:2])
+
+
+def sparkline(values: list[float], *, color: str, width: int = 110, height: int = 40) -> str:
+    """Sparkline SVG từ DỮ LIỆU THẬT (>= 2 điểm); không đủ điểm → chuỗi rỗng (không vẽ đường giả)."""
+    if len(values) < 2:
+        return ''
+    lo, hi = min(values), max(values)
+    span = (hi - lo) or 1.0
+    step = width / (len(values) - 1)
+    pts = [(i * step, height - 4 - (v - lo) / span * (height - 8)) for i, v in enumerate(values)]
+    line = ' '.join(f'{x:.1f},{y:.1f}' for x, y in pts)
+    area = f'0,{height} ' + line + f' {width},{height}'
+    return (f'<svg class="tm-stat__spark" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+            f'aria-hidden="true"><polygon points="{area}" fill="{color}" opacity=".10"/>'
+            f'<polyline points="{line}" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" '
+            f'stroke-linejoin="round"/></svg>')
+
+
+def stat_card(*, label: str, value: object, tone: str, icon_name: str, meta: str = '',
+              spark: list[float] | None = None) -> str:
+    """Thẻ thống kê (icon tròn, số lớn, nhãn, ghi chú HTML đã escape). `spark` chỉ truyền khi có lịch sử thật."""
+    fg, bg = TONE[tone]
+    return (f'<div class="tm-stat tm-stat--{tone}"><span class="tm-stat__icon" style="background:{bg};color:{fg}">'
+            f'{icon(icon_name, size=26, stroke=2.1)}</span><div class="tm-stat__body">'
+            f'<div class="tm-stat__value">{esc(value)}</div><div class="tm-stat__label">{esc(label)}</div>'
+            f'<div class="tm-stat__meta">{meta}</div></div>{sparkline(spark or [], color=fg)}</div>')
+
+
+def progress(ratio: float | None, *, color: str = '#2563EB', label: str | None = None) -> str:
+    pct = max(0.0, min(1.0, ratio or 0.0)) * 100
+    text = esc(label) if label is not None else f'{pct:.0f}%'
+    return (f'<div class="tm-prog"><div class="tm-prog__pct">{text}</div><div class="tm-prog__bar">'
+            f'<span style="width:{pct:.1f}%;background:{color}"></span></div></div>')
+
+
+def line_chart(points: list[tuple[str, float]], *, color: str = '#2563EB', height: int = 210,
+               y_max: float = 100.0, suffix: str = '%', plan: list[float] | None = None,
+               empty_title: str = 'Chưa đủ dữ liệu', empty_body: str = '') -> str:
+    """Biểu đồ đường (SVG co giãn theo bề rộng). `points`: (nhãn trục X, giá trị). Cần >= 2 điểm thật."""
+    if len(points) < 2:
+        return empty(empty_title, empty_body)
+    w, h, left, right, top, bottom = 600.0, float(height), 40.0, 16.0, 16.0, 28.0
+    pw, ph = w - left - right, h - top - bottom
+    n = len(points)
+
+    def xy(i: int, v: float) -> tuple[float, float]:
+        return left + pw * i / (n - 1), top + ph * (1 - max(0.0, min(v, y_max)) / y_max)
+
+    grid = []
+    for k in range(5):
+        val = y_max * k / 4
+        y = top + ph * (1 - k / 4)
+        grid.append(f'<line x1="{left}" y1="{y:.1f}" x2="{w - right}" y2="{y:.1f}" stroke="#EEF2F8"/>'
+                    f'<text x="{left - 8}" y="{y + 4:.1f}" text-anchor="end" font-size="13" fill="#94A3B8">'
+                    f'{val:.0f}{esc(suffix)}</text>')
+    coords = [xy(i, v) for i, (_, v) in enumerate(points)]
+    line = ' '.join(f'{x:.1f},{y:.1f}' for x, y in coords)
+    area = f'{coords[0][0]:.1f},{top + ph:.1f} {line} {coords[-1][0]:.1f},{top + ph:.1f}'
+    every = max(1, n // 6)
+    labels = ''.join(f'<text x="{coords[i][0]:.1f}" y="{h - 8:.1f}" text-anchor="middle" font-size="13" '
+                     f'fill="#94A3B8">{esc(points[i][0])}</text>' for i in range(n) if i % every == 0 or i == n - 1)
+    dots = ''.join(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.2" fill="#FFFFFF" stroke="{color}" stroke-width="2"/>'
+                   for x, y in coords) if n <= 31 else ''
+    plan_svg = ''
+    if plan and len(plan) == n:
+        pl = ' '.join(f'{xy(i, v)[0]:.1f},{xy(i, v)[1]:.1f}' for i, v in enumerate(plan))
+        plan_svg = f'<polyline points="{pl}" fill="none" stroke="#93C5FD" stroke-width="2" stroke-dasharray="6 5"/>'
+    lx, ly = coords[-1]
+    last = (f'<rect x="{min(lx - 22, w - right - 44):.1f}" y="{max(ly - 30, 0):.1f}" width="44" height="20" rx="6" '
+            f'fill="{color}"/><text x="{min(lx, w - right - 22):.1f}" y="{max(ly - 16, 14):.1f}" text-anchor="middle" '
+            f'font-size="13" font-weight="700" fill="#FFFFFF">{points[-1][1]:.0f}{esc(suffix)}</text>')
+    return (f'<div class="tm-chart"><svg width="100%" viewBox="0 0 {w:.0f} {h:.0f}" preserveAspectRatio="none" '
+            f'role="img" aria-label="Biểu đồ xu hướng">{"".join(grid)}'
+            f'<polygon points="{area}" fill="{color}" opacity=".08"/>{plan_svg}'
+            f'<polyline points="{line}" fill="none" stroke="{color}" stroke-width="2.4" stroke-linejoin="round"/>'
+            f'{dots}{labels}{last}</svg></div>')
+
+
+def bar_chart(groups: list[tuple[str, int, int]], *, done_color: str = '#2563EB', rest_color: str = '#C7D9FB',
+              height: int = 210, width: int = 600) -> str:
+    """Cột chồng (hoàn thành / còn lại) theo nhóm, vd. theo Cycle. `groups`: (nhãn, hoàn thành, còn lại)."""
+    if not groups:
+        return empty('Chưa có dữ liệu Cycle', 'Work Item chưa được gắn vào Cycle nào.')
+    w, h, left, bottom, top = float(width), float(height), 34.0, 38.0, 12.0
+    ph = h - top - bottom
+    peak = max(d + r for _, d, r in groups) or 1
+    nice = max(5, -(-peak // 5) * 5)
+    slot = (w - left - 10) / len(groups)
+    bw = min(56.0, slot * 0.5)
+    parts = []
+    for k in range(4):
+        val = nice * k / 3
+        y = top + ph * (1 - k / 3)
+        parts.append(f'<line x1="{left}" y1="{y:.1f}" x2="{w - 10}" y2="{y:.1f}" stroke="#EEF2F8"/>'
+                     f'<text x="{left - 6}" y="{y + 4:.1f}" text-anchor="end" font-size="13" fill="#94A3B8">{val:.0f}</text>')
+    for i, (label, done, rest) in enumerate(groups):
+        x = left + slot * i + (slot - bw) / 2
+        hd, hr = ph * done / nice, ph * rest / nice
+        base = top + ph
+        total = done + rest
+        pct = f'{round(100 * done / total)}%' if total else '—'
+        parts.append(f'<rect x="{x:.1f}" y="{base - hd - hr:.1f}" width="{bw:.1f}" height="{hr:.1f}" rx="4" fill="{rest_color}"/>'
+                     f'<rect x="{x:.1f}" y="{base - hd:.1f}" width="{bw:.1f}" height="{hd:.1f}" rx="4" fill="{done_color}"/>'
+                     f'<text x="{x + bw / 2:.1f}" y="{h - 22:.1f}" text-anchor="middle" font-size="13" font-weight="600" '
+                     f'fill="#334155">{esc(label[:18])}</text><text x="{x + bw / 2:.1f}" y="{h - 7:.1f}" '
+                     f'text-anchor="middle" font-size="13" fill="#94A3B8">({esc(pct)})</text>')
+    return (f'<div class="tm-chart"><svg width="100%" viewBox="0 0 {w:.0f} {h:.0f}" role="img" '
+            f'aria-label="Thống kê theo Cycle">{"".join(parts)}</svg></div>')
+
+
+def chart_legend(items: list[tuple[str, str]]) -> str:
+    return ('<div class="tm-chart-legend">' + ''.join(f'<span><i style="background:{c}"></i>{esc(t)}</span>'
+                                                      for t, c in items) + '</div>')
+
+
+def milestones(items: list[tuple[str, str, str]]) -> str:
+    """Mốc ngang. items: (tiêu đề, ngày, state ∈ done|late|todo)."""
+    if not items:
+        return empty('Chưa có mốc', 'Work Item chưa có hạn hoàn thành.')
+    mark = {'done': icon('check', size=14, stroke=2.6), 'late': '!', 'todo': ''}
+    out = ''.join(f'<div class="tm-ms"><div class="tm-ms__dot tm-ms__dot--{state}">{mark.get(state, "")}</div>'
+                  f'<div class="tm-ms__title" title="{esc(title)}">{esc(title)}</div>'
+                  f'<div class="tm-ms__date">{esc(day)}</div></div>' for title, day, state in items)
+    return f'<div class="tm-milestones">{out}</div>'
+
+
+def info_row(icon_name: str, label: str, value_html: str) -> str:
+    return (f'<div class="tm-info-row"><span class="tm-info-row__icon">{icon(icon_name, size=18)}</span><div>'
+            f'<div class="tm-info-row__label">{esc(label)}</div><div class="tm-info-row__value">{value_html}</div>'
+            f'</div></div>')

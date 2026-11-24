@@ -18,7 +18,6 @@ from ui.tests.test_ui_f03_recommendation_view import _make, _roster_names
 
 st_testing = pytest.importorskip('streamlit.testing.v1')
 PICK_LABEL = 'Người phụ trách'
-PICK_BUTTON = 'Chọn người phụ trách'
 OUTSIDER = '00000000-0000-4000-8000-000000000099'
 
 
@@ -43,7 +42,7 @@ def _pending(b, tok):
 
 
 def _picker(page):
-    return next((r for r in page.radio if r.label == PICK_LABEL), None)
+    return next((select for select in page.selectbox if select.label == PICK_LABEL), None)
 
 
 def _edit(b, tok, assignee_ids, submission='s-edit'):
@@ -66,20 +65,22 @@ def _approve(b, tok, submission='s-approve'):
     return a, g, resp
 
 
-# ------------------------------------------------------------------ UI: bộ chọn riêng, mặc định chưa giao
+# ------------------------------------------------------------------ UI: chọn người trong form Sửa, mặc định chưa giao
 
 
-def test_review_page_shows_dedicated_assignee_picker_defaulting_to_unassigned(ui_backend):
+def test_review_edit_form_offers_assignee_picker_defaulting_to_unassigned(ui_backend):
     b, tok = ui_backend
     _, av = _pending(b, tok)
     page = _view('review', tok)
     assert not page.exception
+    assert _picker(page) is None
+    next(btn for btn in page.button if btn.key.startswith(f'tm_edit_toggle_{av.action.action_id}_')).click().run()
     picker = _picker(page)
-    assert picker is not None, 'RCA: không có bộ chọn người phụ trách cạnh gợi ý F03'
+    assert picker is not None, 'RCA: form Sửa không có bộ chọn người phụ trách'
     cands = [c.member_id for c in av.recommendation.recommendation.candidates]
     assert picker.value == '__none__'                                    # không tự chọn top-1
     assert list(picker.options)[0] == '(chưa giao)'
-    assert all(any(o.startswith(f'⭐ F03 #{i + 1}') for o in picker.options) for i in range(len(cands)))
+    assert all(any(o.startswith(f'F03 #{i + 1}') for o in picker.options) for i in range(len(cands)))
 
 
 def test_picking_a_candidate_submits_member_id_and_requires_new_approval(ui_backend):
@@ -87,8 +88,9 @@ def test_picking_a_candidate_submits_member_id_and_requires_new_approval(ui_back
     _, av = _pending(b, tok)
     top = av.recommendation.recommendation.candidates[0]
     page = _view('review', tok)
+    next(btn for btn in page.button if btn.key.startswith(f'tm_edit_toggle_{av.action.action_id}_')).click().run()
     _picker(page).set_value(top.member_id)
-    next(btn for btn in page.button if btn.label == PICK_BUTTON).click().run()
+    next(btn for btn in page.button if btn.label == 'Lưu & kiểm tra lại').click().run()
     assert not page.exception
     _, now = _pending(b, tok)
     a = now.action
@@ -97,13 +99,17 @@ def test_picking_a_candidate_submits_member_id_and_requires_new_approval(ui_back
     assert now.assignee_names == [_roster_names()[top.member_id]]            # Full name hiển thị trước khi duyệt
     assert now.recommendation is not None                                    # gợi ý + bằng chứng còn nguyên
     again = _view('review', tok)
+    next(btn for btn in again.button if btn.key.startswith(f'tm_edit_toggle_{a.action_id}_')).click().run()
     assert _picker(again).value == top.member_id                             # lựa chọn hiển thị trước khi duyệt
 
 
 def test_keeping_unassigned_does_not_create_a_revision(ui_backend):
     b, tok = ui_backend
+    _, before = _pending(b, tok)
     page = _view('review', tok)
-    next(btn for btn in page.button if btn.label == PICK_BUTTON).click().run()   # giữ "(chưa giao)"
+    next(btn for btn in page.button if btn.key.startswith(f'tm_edit_toggle_{before.action.action_id}_')).click().run()
+    assert _picker(page).value == '__none__'
+    next(btn for btn in page.button if btn.label == 'Lưu & kiểm tra lại').click().run()
     assert not page.exception
     _, av = _pending(b, tok)
     assert av.action.revision == 1 and av.action.payload.assignee_ids is None

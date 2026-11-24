@@ -421,6 +421,11 @@ def test_live_requirements_file_pins_mcp():
     assert any(line.startswith('mcp') and '<' in line for line in req.splitlines())
 
 
+def test_stdio_launch_command_uses_npx_cmd_on_windows():
+    assert mra._stdio_launch_command('npx', 'win32') == ('cmd.exe', ['/d', '/s', '/c', 'npx.cmd'])
+    assert mra._stdio_launch_command('npx', 'linux') == ('npx', [])
+
+
 def test_connect_requires_pinned_server_version(monkeypatch):
     monkeypatch.delenv('PLANE_MCP_SERVER_VERSION', raising=False)
     with pytest.raises(ValueError):

@@ -82,7 +82,7 @@ def backend(tmp_path):
 
 
 def _thread(b, tok):
-    return b.runtime.runner.get_state(b._ctx(tok)[2].current_thread)
+    return b.runtime.runner.get_state(b._active_workspace(b._ctx(tok)[2]).current_thread)
 
 
 def _events(b, state):
@@ -281,10 +281,10 @@ def test_ambiguous_request_asks_and_reply_continues_same_thread(backend):
     b = backend(ScriptedLLM(route, [F05]))
     tok = b.login_sandbox(OWNER, P)
     assert b.send_chat(tok, 'Làm cái đó giúp tôi') == '[Agent] Bạn muốn tạo công việc gì?'
-    first = b._ctx(tok)[2].current_thread
+    first = b._active_workspace(b._ctx(tok)[2]).current_thread
     assert b.get_pending_clarification(tok) is not None
     b.send_chat(tok, f'Tạo task "{TITLE}"')                          # câu trả lời → tiếp tục đúng thread đang chờ
-    assert b._ctx(tok)[2].current_thread == first and len(b._threads) == 1
+    assert b._active_workspace(b._ctx(tok)[2]).current_thread == first and len(b._threads) == 1
     st = _thread(b, tok)
     assert st.wait_state == WaitState.PENDING_REVIEW and len(st.draft_actions) == 1
 
@@ -294,11 +294,11 @@ def test_new_request_after_cancel_does_not_answer_old_question(backend):
     b = backend(ScriptedLLM(route, [F05]))
     tok = b.login_sandbox(OWNER, P)
     b.send_chat(tok, 'Làm cái đó giúp tôi')
-    old = b._ctx(tok)[2].current_thread
+    old = b._active_workspace(b._ctx(tok)[2]).current_thread
     b.answer_clarification(tok, 'cancel')                            # người dùng chủ động bỏ câu hỏi
     assert b.get_pending_clarification(tok) is None
     b.send_chat(tok, f'Tạo task "{TITLE}"')
-    new = b._ctx(tok)[2].current_thread
+    new = b._active_workspace(b._ctx(tok)[2]).current_thread
     assert new != old and len(b._threads) == 2
     assert b.runtime.runner.get_state(old).draft_actions == []       # yêu cầu cũ không nhận nhầm nội dung mới
 

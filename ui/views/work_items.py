@@ -30,6 +30,7 @@ from ui.demo_backend import BackendError, WorkItemsView
 from ui.services.text import fold
 from ui.views import common, layout
 from ui.views import ui_kit as ui
+from ui.project_overview import today_clock, upcoming_due
 
 ALL = '__all__'
 NONE = '__none__'
@@ -53,18 +54,18 @@ DEPENDENCIES = {
 
 def _filters(wi: WorkItemsView) -> tuple[str, str, str, str, str]:
     c1, c2, c3, c4, c5 = st.columns([2.2, 1, 1.2, 1, 1])
-    q = c1.text_input('Tìm kiếm', key='tm_wi_q', placeholder='Tìm theo ID hoặc tiêu đề…',
+    q = c1.text_input('Tìm kiếm', key=common.WORK_ITEM_SEARCH_KEY, placeholder='Tìm theo ID hoặc tiêu đề…',
                       label_visibility='collapsed')
     states = dict(wi.states)
-    state = c2.selectbox('Trạng thái', [ALL, *states], key='tm_wi_state',
+    state = c2.selectbox('Trạng thái', [ALL, *states], key=common.WORK_ITEM_STATE_KEY,
                          format_func=lambda x: 'Mọi trạng thái' if x == ALL else states[x])
     members = {mid: name for mid, name in wi.members.items()}
-    assignee = c3.selectbox('Người được giao', [ALL, NONE, *members], key='tm_wi_assignee',
+    assignee = c3.selectbox('Người được giao', [ALL, NONE, *members], key=common.WORK_ITEM_ASSIGNEE_KEY,
                             format_func=lambda x: {ALL: 'Mọi người', NONE: 'Chưa giao'}.get(x) or members[x])
     cycles = dict(wi.cycles)
-    cycle = c4.selectbox('Cycle', [ALL, NONE, *cycles], key='tm_wi_cycle',
+    cycle = c4.selectbox('Cycle', [ALL, NONE, *cycles], key=common.WORK_ITEM_CYCLE_KEY,
                          format_func=lambda x: {ALL: 'Mọi cycle', NONE: 'Không cycle'}.get(x) or cycles[x])
-    prio = c5.selectbox('Priority', [ALL, *[p.value for p in Priority]], key='tm_wi_prio',
+    prio = c5.selectbox('Priority', [ALL, *[p.value for p in Priority]], key=common.WORK_ITEM_PRIORITY_KEY,
                         format_func=lambda x: 'Mọi priority' if x == ALL else x)
     return q, state, assignee, cycle, prio
 
@@ -72,10 +73,18 @@ def _filters(wi: WorkItemsView) -> tuple[str, str, str, str, str]:
 def _list_tab(wi: WorkItemsView) -> None:
     now = datetime.now(timezone.utc)
     with ui.card('wi_list'):
+        due_only = bool(st.session_state.get(common.UPCOMING_DUE_FILTER_KEY))
+        if due_only:
+            st.caption('Bộ lọc: Sắp đến hạn (7 ngày tới, quá hạn xếp đầu).')
+            st.button('Xóa bộ lọc', key='tm_wi_clear_due_filter', on_click=_clear_due_filter)
         q, state, assignee, cycle, prio = _filters(wi)
         needle = fold(q) if q else ''
+        due_ids = ({item.work_item_id for item in upcoming_due(wi, wi.actor.project_id, today_clock())}
+                   if due_only else None)
         items = []
         for w in sorted(wi.items, key=lambda w: (w.state_id in wi.done_state_ids, w.work_item_id)):
+            if due_ids is not None and w.work_item_id not in due_ids:
+                continue
             if needle and needle not in fold(w.title) and needle not in fold(w.work_item_id):
                 continue
             if state != ALL and w.state_id != state:
@@ -115,6 +124,14 @@ def _list_tab(wi: WorkItemsView) -> None:
                          rows, empty_text='Không có Work Item khớp bộ lọc.'))
         if len(items) > MAX_ROWS:
             st.caption(f'Chỉ hiển thị {MAX_ROWS} dòng đầu — thu hẹp bộ lọc để xem thêm.')
+
+
+def _clear_due_filter() -> None:
+    st.session_state[common.UPCOMING_DUE_FILTER_KEY] = False
+    st.session_state[common.WORK_ITEM_SEARCH_KEY] = ''
+    for key in (common.WORK_ITEM_STATE_KEY, common.WORK_ITEM_ASSIGNEE_KEY,
+                common.WORK_ITEM_CYCLE_KEY, common.WORK_ITEM_PRIORITY_KEY):
+        st.session_state[key] = ALL
 
 
 # ----------------------------------------------------------------------------- form đề xuất

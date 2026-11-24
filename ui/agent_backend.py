@@ -2,12 +2,12 @@
 
 Cùng API (duck-typed) với ui.demo_backend.DemoBackend mà ui/views đang gọi, nhưng mọi xử lý đi qua:
     Agent LangGraph → Plane READ → F07 validate_proposal → F06 SQLiteReviewService (interrupt PENDING_REVIEW)
-    → POST quyết định (runner.submit_review) → [F07 revalidate → F08 nếu được tiêm] → trace/audit observability.
+    → POST quyết định (runner.submit_review) → F08 worker process riêng (nếu đang chạy) → trace/audit observability.
 
 Ranh giới (SPEC §6.1, §7; Contracts §5–§7, §12; D05; G07):
 - KHÔNG import executor/ và KHÔNG dùng ui/services/mock_* thay cho Agent: process UI/backend không giữ Plane WRITE
-  credential. F08 chạy ở process riêng; kênh gọi backend ↔ F08 chưa có hợp đồng → mặc định NOT WIRED: approval hợp lệ
-  dừng ở APPROVED (đã duyệt, chưa thực thi), không ghi Plane.
+  credential. F08 live chạy trong worker process riêng trên cùng store F06: nếu worker không chạy, approval vẫn ở
+  APPROVED; nếu worker đang chạy, nó revalidate rồi thực thi.
 - Actor chỉ lấy từ server session (token opaque → ActorContext); body quyết định parse bằng ReviewDecisionInput
   (extra=forbid → client chèn actor_id bị từ chối). ReviewerContext dựng phía server (Runtime.reviewer: vai trò
   TaskMate từ danh bạ phiên ∩ vai trò Plane đọc lại).
@@ -67,6 +67,14 @@ from ui.demo_backend.service import (
 from ui.demo_backend.session import ActorContext, SandboxSessionStore
 from ui.demo_backend.trace_view import TraceView, build_trace_view
 from ui.services.trace_store import TraceSummary, summarize
+from ui.project_reports import (
+    ProjectReport,
+    ProjectReportDraft,
+    ProjectReportStore,
+    ReportError,
+    ReportStoreError,
+    build_project_report_draft,
+)
 
 MAX_MEETING_CHARS = 20000   # giới hạn kỹ thuật của UI (không có trong SPEC); vượt → từ chối, không cắt bằng chứng
 MAX_CHAT_CHARS = MAX_MEETING_CHARS
@@ -78,8 +86,9 @@ MAPPING_NOTES = {
     'done_states': 'PlaneRef không có nhóm trạng thái → không xác định được trạng thái "đã đóng".',
     'reset': 'Không có contract reset runtime thật → reset sandbox bị tắt ở chế độ Agent.',
     'thread_index': 'Danh sách thread theo project giữ in-memory (checkpoint LangGraph vẫn bền trên SQLite).',
-    'f08': ('Process UI không giữ WRITE (G07). F08 live chạy ở process riêng: python -m executor.run_approved '
-            '(cùng data dir F06); offline: python -m executor.mock_ui (Plane MOCK).'),
+    'f08': ('Process UI không giữ WRITE (G07). F08 live chạy ở process riêng: khởi động '
+            'python -m executor.watch_approved với cùng data dir F06; nếu worker chưa chạy, approval vẫn ở APPROVED. '
+            'Offline: python -m executor.mock_ui (Plane MOCK).'),
     'f02_sources': 'Văn bản biên bản F02 giữ server-side in-memory cho F07 MEETING_SPAN; restart → gửi lại biên bản.',
     'f01': ('F01 Goal-to-Work (P1 basic) qua chat; Agent có thể tự gọi F03 cho từng hạng mục CREATE (§4.5) → '
             'RECOMMENDED, người dùng chọn ở F06; không gọi/F03 lỗi → để trống assignee.'),
@@ -113,15 +122,35 @@ class _Thread:
     project_id: str
     session_user_id: str
     session_id: str
+    workspace_id: str
     created_at: datetime
     trace_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
-class _Session:
+class _WorkspaceSession:
+    workspace_id: str
+    title: str
+    created_at: datetime
+    updated_at: datetime
     chat: list[dict] = field(default_factory=list)
     current_thread: str | None = None
     processing_chat: bool = False
+
+
+@dataclass
+class _Session:
+    workspace_sessions: dict[str, _WorkspaceSession] = field(default_factory=dict)
+    current_workspace_id: str | None = None
+
+
+@dataclass(frozen=True)
+class WorkspaceSessionSummary:
+    session_id: str
+    title: str
+    created_at: datetime
+    updated_at: datetime
+    is_active: bool
 
 
 def f03_factory_from_env():
@@ -151,17 +180,19 @@ class AgentBackend:
         cls._runtime_hook = hook
 
     def __init__(self, runtime: Runtime, actors: list[AgentActor], *, project_names: dict[str, str] | None = None,
-                 llm_configured: bool = True, plane_live: bool = False, exit_stack: ExitStack | None = None):
+                 llm_configured: bool = True, plane_live: bool = False, exit_stack: ExitStack | None = None,
+                 report_store: ProjectReportStore | None = None):
         if not actors:
             raise ValueError('cần ít nhất một actor trong danh bạ phiên')
         self.runtime = runtime
-        self._actors = {a.actor_id: a for a in actors}
+        self._actors = {(a.actor_id, a.project_id): a for a in actors}
         self._project_names = dict(project_names or {})
         self._sessions = SandboxSessionStore()
         self._ui: dict[str, _Session] = {}
         self._threads: dict[str, _Thread] = {}
         self._lock = threading.RLock()
         self._exit = exit_stack
+        self._report_store = report_store
         self.llm_configured = llm_configured
         self.plane_live = plane_live
         self.write_label: str | None = None
@@ -173,7 +204,7 @@ class AgentBackend:
     def from_env(cls) -> 'AgentBackend':
         """TASKMATE_UI_DATA_DIR (mặc định ./data/ui_agent), LLM_API_KEY (thiếu → LLM_UNAVAILABLE thật),
         TASKMATE_PLANE_MODE=mock|live (live cần PLANE_* + TASKMATE_PLANE_PROJECT_IDS — NOT VERIFIED),
-        TASKMATE_UI_ACTORS_FILE (JSON danh bạ phiên; thiếu → danh bạ sandbox của Plane mock),
+        TASKMATE_UI_ACTORS_FILE (bắt buộc với Plane live; JSON danh bạ actor/project/member),
         TASKMATE_F03=off (tắt F03; mặc định bật), TASKMATE_F03_SKILL_DB (SQLite có bảng skill_profiles, tùy chọn)."""
         data_dir = Path(os.getenv('TASKMATE_UI_DATA_DIR') or 'data/ui_agent')
         llm_configured = bool(os.getenv('LLM_API_KEY'))
@@ -183,10 +214,39 @@ class AgentBackend:
         else:
             llm = UnavailableLLM()
         plane = None
-        plane_live = (os.getenv('TASKMATE_PLANE_MODE') or 'mock').strip().lower() == 'live'
+        plane_mode = (os.getenv('TASKMATE_PLANE_MODE') or 'mock').strip().lower()
+        if plane_mode not in {'mock', 'live'}:
+            raise ValueError('TASKMATE_PLANE_MODE phải là mock hoặc live')
+        plane_live = plane_mode == 'live'
+        raw_mock_plane = (os.getenv('USE_MOCK_PLANE') or 'true').strip().lower()
+        if raw_mock_plane in {'1', 'true', 'yes', 'on'}:
+            use_mock_plane = True
+        elif raw_mock_plane in {'0', 'false', 'no', 'off'}:
+            use_mock_plane = False
+        else:
+            raise ValueError('USE_MOCK_PLANE phải là true/false')
+        if plane_live == use_mock_plane:
+            raise ValueError('USE_MOCK_PLANE và TASKMATE_PLANE_MODE mâu thuẫn (MOCK/LIVE); đặt cùng chế độ Plane')
         if cls._runtime_hook is not None and plane_live:
             raise ValueError('runtime hook (F08 MOCK offline) chỉ dùng với Plane MOCK — không kết hợp Plane live')
-        actors, names = _load_actors(os.getenv('TASKMATE_UI_ACTORS_FILE'))
+        actor_file = os.getenv('TASKMATE_UI_ACTORS_FILE')
+        if plane_live and not actor_file:
+            raise ValueError('Plane live cần TASKMATE_UI_ACTORS_FILE để map actor với project và Plane member')
+        actors, names = _load_actors(actor_file)
+        plane_project_ids: list[str] = []
+        if plane_live:
+            plane_project_ids = _env_project_ids()
+            if not plane_project_ids:
+                # Không khai báo allowlist riêng: dùng đúng các project được liệt kê tường minh trong danh bạ actor
+                # (danh bạ vẫn là allowlist do người vận hành cấu hình — không tự mở toàn bộ workspace).
+                plane_project_ids = list(dict.fromkeys(a.project_id for a in actors))
+            if not plane_project_ids:
+                raise ValueError('TASKMATE_PLANE_MODE=live cần TASKMATE_PLANE_PROJECT_IDS')
+            if len(set(plane_project_ids)) != len(plane_project_ids):
+                raise ValueError('TASKMATE_PLANE_PROJECT_IDS chứa project ID bị trùng')
+            unscoped_projects = sorted({a.project_id for a in actors} - set(plane_project_ids))
+            if unscoped_projects:
+                raise ValueError('actor trong TASKMATE_UI_ACTORS_FILE nằm ngoài TASKMATE_PLANE_PROJECT_IDS')
         sessions = StaticSessionDirectory({(a.actor_id, a.project_id): a.taskmate_role for a in actors})
         with ExitStack() as stack:
             hook = cls._runtime_hook() if cls._runtime_hook is not None else {}
@@ -194,15 +254,14 @@ class AgentBackend:
                 stack.callback(hook['close'])
             if plane_live:
                 from plane.mcp_read_adapter import PlaneMCPReadAdapter
-                ids = [p for p in (os.getenv('TASKMATE_PLANE_PROJECT_IDS') or '').split(',') if p.strip()]
-                if not ids:
-                    raise ValueError('TASKMATE_PLANE_MODE=live cần TASKMATE_PLANE_PROJECT_IDS')
-                plane = stack.enter_context(PlaneMCPReadAdapter.connect(allowed_project_ids=ids))
+                plane = stack.enter_context(
+                    PlaneMCPReadAdapter.connect(allowed_project_ids=plane_project_ids))
             else:
                 plane = hook.get('plane')
             rt = build_runtime(data_dir=data_dir, llm=llm, sessions=sessions, plane=plane,
                                recommender_factory=f03_factory_from_env(), executor_factory=hook.get('executor_factory'))
-            backend = cls(rt, actors, project_names=names, llm_configured=llm_configured, plane_live=plane_live)
+            backend = cls(rt, actors, project_names=names, llm_configured=llm_configured, plane_live=plane_live,
+                          report_store=ProjectReportStore(data_dir / 'project_reports.sqlite3'))
             backend._exit = stack.pop_all()
         backend.write_label = hook.get('write_label')
         backend._execution_audits = hook.get('audit_events')
@@ -236,6 +295,16 @@ class AgentBackend:
             ui = self._ui.setdefault(rec.session_id, _Session())
         return rec.actor, rec, ui
 
+    def _active_workspace(self, ui: _Session) -> _WorkspaceSession:
+        with self._lock:
+            if ui.current_workspace_id is None or ui.current_workspace_id not in ui.workspace_sessions:
+                now = datetime.now(timezone.utc)
+                workspace_id = str(uuid.uuid4())
+                ui.workspace_sessions[workspace_id] = _WorkspaceSession(
+                    workspace_id=workspace_id, title='Phiên làm việc mới', created_at=now, updated_at=now)
+                ui.current_workspace_id = workspace_id
+            return ui.workspace_sessions[ui.current_workspace_id]
+
     def list_login_options(self) -> list[LoginOption]:
         now = datetime.now(timezone.utc)
         by_project: dict[str, list[tuple[str, str, ApproverRole]]] = {}
@@ -261,11 +330,17 @@ class AgentBackend:
 
     def login_sandbox(self, actor_id: str, project_id: str) -> str:
         """Đăng nhập GIẢ LẬP: điểm duy nhất nhận actor_id từ UI, chỉ để chọn danh tính trong danh bạ phía server."""
-        a = self._actors.get(actor_id)
-        if a is None or a.project_id != project_id:
+        a = self._actors.get((actor_id, project_id))
+        if a is None:
             raise BackendError(ErrorCode.NOT_FOUND, 'Không tìm thấy actor trong project của danh bạ.')
+        ctx = self._actor_context(a)
+        token, _ = self._sessions.create(ctx)
+        return token
+
+    def _actor_context(self, a: AgentActor) -> ActorContext:
+        project_id = a.project_id
         if self.plane_live:
-            # Re-read at login so a stale rendered option cannot create a session after membership removal.
+            # Re-read when entering/switching project so a stale option cannot create a session after membership removal.
             member = self._complete_member_roster(project_id).get(a.plane_member_id)
             if member is None:
                 raise BackendError(ErrorCode.FORBIDDEN,
@@ -274,11 +349,52 @@ class AgentBackend:
         else:
             display_name = a.display_name
             role = PlaneReadSnapshotBridge(self.runtime.plane, project_id).plane_role_of(a.plane_member_id)
-        ctx = ActorContext(actor_id=a.actor_id, display_name=display_name, project_id=project_id,
-                           project_name=self._project_name(project_id), plane_member_id=a.plane_member_id,
-                           taskmate_role=a.taskmate_role, plane_role=role or 'unknown')
-        token, _ = self._sessions.create(ctx)
-        return token
+        return ActorContext(actor_id=a.actor_id, display_name=display_name, project_id=project_id,
+                            project_name=self._project_name(project_id), plane_member_id=a.plane_member_id,
+                            taskmate_role=a.taskmate_role, plane_role=role or 'unknown')
+
+    def list_accessible_projects(self, token: str | None) -> list[ProjectSummary]:
+        actor, _, _ = self._ctx(token)
+        now = datetime.now(timezone.utc)
+        return [
+            ProjectSummary(project_id=project_id, name=self._project_name(project_id),
+                           provenance='actor-project-allowlist', fetched_at=now)
+            for actor_id, project_id in sorted(self._actors)
+            if actor_id == actor.actor_id
+        ]
+
+    def switch_project(self, token: str | None, project_id: str) -> str:
+        actor, _, _ = self._ctx(token)
+        new_token = self.login_sandbox(actor.actor_id, project_id)
+        self.logout(token)
+        return new_token
+
+    def project_overview_views(self, token: str | None, *,
+                               current_view: WorkItemsView | None = None) -> list[WorkItemsView]:
+        actor, _, _ = self._ctx(token)
+        views = []
+        project_ids = [project_id for actor_id, project_id in sorted(self._actors)
+                       if actor_id == actor.actor_id]
+        for project_id in project_ids:
+            if project_id == actor.project_id and current_view is not None:
+                views.append(current_view)
+                continue
+            configured_actor = self._actors[(actor.actor_id, project_id)]
+            try:
+                project_actor = self._actor_context(configured_actor)
+            except BackendError as exc:
+                if exc.error.code == ErrorCode.FORBIDDEN:
+                    continue   # actor không còn là thành viên project này trên Plane: không hiển thị
+                raise
+            snapshot = self._snapshot(project_actor)
+            items, states = snapshot.search_work_items(), snapshot.list_states()
+            views.append(WorkItemsView(
+                actor=project_actor, items=list(items.items), states=[(state.id, state.name) for state in states.items],
+                done_state_ids=frozenset(), done_states_known=False, members={}, assignable_members=[], cycles=[],
+                labels={}, read_complete=items.complete and states.complete,
+                provenance=items.provenance or self.wiring_info()['plane_read'], fetched_at=items.fetched_at,
+            ))
+        return views
 
     def _complete_member_roster(self, project_id: str):
         """Fresh, authoritative project roster for live login; never falls back to configured/mock names."""
@@ -318,18 +434,51 @@ class AgentBackend:
 
     # ------------------------------------------------------------------ chat → Agent
 
+    def list_workspace_sessions(self, token: str | None) -> list[WorkspaceSessionSummary]:
+        _, _, ui = self._ctx(token)
+        self._active_workspace(ui)
+        with self._lock:
+            sessions = sorted(ui.workspace_sessions.values(), key=lambda s: s.updated_at, reverse=True)
+            return [WorkspaceSessionSummary(
+                session_id=session.workspace_id,
+                title=session.title,
+                created_at=session.created_at,
+                updated_at=session.updated_at,
+                is_active=session.workspace_id == ui.current_workspace_id,
+            ) for session in sessions]
+
+    def create_workspace_session(self, token: str | None) -> str:
+        _, _, ui = self._ctx(token)
+        now = datetime.now(timezone.utc)
+        session_id = str(uuid.uuid4())
+        with self._lock:
+            ui.workspace_sessions[session_id] = _WorkspaceSession(
+                workspace_id=session_id, title='Phiên làm việc mới', created_at=now, updated_at=now)
+            ui.current_workspace_id = session_id
+        return session_id
+
+    def select_workspace_session(self, token: str | None, session_id: str) -> None:
+        _, _, ui = self._ctx(token)
+        with self._lock:
+            if session_id not in ui.workspace_sessions:
+                raise BackendError(ErrorCode.NOT_FOUND, 'Không tìm thấy phiên AI Workspace trong phiên đăng nhập này.')
+            ui.current_workspace_id = session_id
+
     def get_chat(self, token: str | None) -> list[dict]:
-        return [dict(m) for m in self._ctx(token)[2].chat]
+        ui = self._ctx(token)[2]
+        return [dict(m) for m in self._active_workspace(ui).chat]
 
     def get_pending_clarification(self, token: str | None) -> ClarificationView | None:
         _, _, ui = self._ctx(token)
-        st = self._state(ui.current_thread) if ui.current_thread else None
+        workspace = self._active_workspace(ui)
+        st = self._state(workspace.current_thread) if workspace.current_thread else None
         if st is None or st.wait_state != WaitState.WAIT_USER or st.clarification is None:
             return None
         return ClarificationView(question=st.clarification.question, options=[], kind='AGENT_QUESTION')
 
     def send_chat(self, token: str | None, text: str) -> str:
         actor, rec, ui = self._ctx(token)
+        workspace = self._active_workspace(ui)
         text = (text or '').strip()
         if not text:
             raise BackendError(ErrorCode.VALIDATION_FAILED, 'Tin nhắn trống.')
@@ -337,9 +486,9 @@ class AgentBackend:
             raise BackendError(ErrorCode.VALIDATION_FAILED,
                                f'Tin nhắn dài {len(text)} ký tự, vượt giới hạn {MAX_CHAT_CHARS}; hãy tách nhỏ '
                                '(không cắt bớt để tránh mất nội dung).')
-        self._begin_turn(ui, text)
+        self._begin_turn(workspace, text)
         try:
-            current = self._state(ui.current_thread) if ui.current_thread else None
+            current = self._state(workspace.current_thread) if workspace.current_thread else None
             if current is not None and current.wait_state == WaitState.WAIT_USER and current.pending_clarification_id:
                 res = self.runtime.runner.resume_user_reply(
                     thread_id=current.thread_id, session_user_id=actor.actor_id,
@@ -352,36 +501,41 @@ class AgentBackend:
                 thread_id = f'ui-{uuid.uuid4().hex}'
                 with self._lock:
                     self._threads[thread_id] = _Thread(thread_id, actor.project_id, actor.actor_id, rec.session_id,
-                                                       datetime.now(timezone.utc))
-                ui.current_thread = thread_id
+                                                       workspace.workspace_id, datetime.now(timezone.utc))
+                workspace.current_thread = thread_id
                 state = self.runtime.runner.start_turn(
                     thread_id=thread_id, session_user_id=actor.actor_id, user_request=text,
                     project_id=actor.project_id, session_member_id=actor.plane_member_id)
             reply = describe_state(state)
             with self._lock:
-                ui.chat.append({'role': 'ASSISTANT', 'content': reply})
+                workspace.chat.append({'role': 'ASSISTANT', 'content': reply})
+                workspace.updated_at = datetime.now(timezone.utc)
             return reply
         except ThreadBusyError as exc:
             raise BackendError(ErrorCode.VALIDATION_FAILED, 'Hội thoại đang chờ xử lý, thử lại sau.') from exc
         finally:
             with self._lock:
-                ui.processing_chat = False
+                workspace.processing_chat = False
 
-    def _begin_turn(self, ui: '_Session', transcript_text: str) -> None:
+    def _begin_turn(self, workspace: _WorkspaceSession, transcript_text: str) -> None:
         """Streamlit có thể xếp thêm một lượt chạy lại khi lượt trước còn chờ LLM. AgentRunner chỉ tuần tự hóa trong
         MỘT thread, còn mỗi yêu cầu mới tạo thread mới → chặn gửi chồng ở phiên UI (gọi trước try/finally)."""
         with self._lock:
-            if ui.processing_chat:
+            if workspace.processing_chat:
                 raise BackendError(ErrorCode.VALIDATION_FAILED,
                                    'Agent đang xử lý tin nhắn trước. Vui lòng chờ kết quả.')
-            ui.processing_chat = True
-            ui.chat.append({'role': 'USER', 'content': transcript_text})
+            workspace.processing_chat = True
+            if not workspace.chat and workspace.title == 'Phiên làm việc mới':
+                workspace.title = transcript_text[:60] + ('…' if len(transcript_text) > 60 else '')
+            workspace.chat.append({'role': 'USER', 'content': transcript_text})
+            workspace.updated_at = datetime.now(timezone.utc)
 
     def submit_meeting(self, token: str | None, meeting_text: str) -> str:
         """F02 Meeting-to-Work qua runtime thật (Contracts §4: meeting_text, project_id, source_ref).
         project_id / actor từ phiên server; source_ref do backend cấp; văn bản KHÔNG bị cắt (cắt sẽ làm sai span/hash
         bằng chứng) — quá giới hạn thì từ chối. Văn bản gốc được runtime lưu server-side cho F07 MEETING_SPAN."""
         actor, rec, ui = self._ctx(token)
+        workspace = self._active_workspace(ui)
         text = (meeting_text or '').strip()
         if not text:
             raise BackendError(ErrorCode.VALIDATION_FAILED, 'Biên bản họp trống.')
@@ -389,40 +543,56 @@ class AgentBackend:
             raise BackendError(ErrorCode.VALIDATION_FAILED,
                                f'Biên bản dài {len(text)} ký tự, vượt giới hạn {MAX_MEETING_CHARS}; hãy tách nhỏ.')
         source_ref = f'meeting-{uuid.uuid4().hex[:12]}'
-        self._begin_turn(ui, f'[F02] Gửi biên bản họp {source_ref} ({len(text)} ký tự)')
+        self._begin_turn(workspace, f'[F02] Gửi biên bản họp {source_ref} ({len(text)} ký tự)')
         try:
             thread_id = f'ui-{uuid.uuid4().hex}'
             with self._lock:
                 self._threads[thread_id] = _Thread(thread_id, actor.project_id, actor.actor_id, rec.session_id,
-                                                   datetime.now(timezone.utc))
-            ui.current_thread = thread_id
+                                                   workspace.workspace_id, datetime.now(timezone.utc))
+            workspace.current_thread = thread_id
             state = self.runtime.start_meeting(
                 thread_id=thread_id, session_user_id=actor.actor_id, project_id=actor.project_id,
                 source_ref=source_ref, meeting_text=text, session_member_id=actor.plane_member_id)
             reply = describe_state(state)
             with self._lock:
-                ui.chat.append({'role': 'ASSISTANT', 'content': reply})
+                workspace.chat.append({'role': 'ASSISTANT', 'content': reply})
+                workspace.updated_at = datetime.now(timezone.utc)
             return reply
         except ThreadBusyError as exc:
             raise BackendError(ErrorCode.VALIDATION_FAILED, 'Hội thoại đang chờ xử lý, thử lại sau.') from exc
         finally:
             with self._lock:
-                ui.processing_chat = False
+                workspace.processing_chat = False
 
     def answer_clarification(self, token: str | None, value: str) -> str:
         if value == 'cancel':
             _, _, ui = self._ctx(token)
-            ui.current_thread = None
-            ui.chat.append({'role': 'ASSISTANT', 'content': '[Agent] Đã bỏ câu hỏi đang chờ; chưa có đề xuất nào.'})
-            return ui.chat[-1]['content']
+            workspace = self._active_workspace(ui)
+            workspace.current_thread = None
+            workspace.chat.append({'role': 'ASSISTANT', 'content': '[Agent] Đã bỏ câu hỏi đang chờ; chưa có đề xuất nào.'})
+            workspace.updated_at = datetime.now(timezone.utc)
+            return workspace.chat[-1]['content']
         return self.send_chat(token, value)
 
+    def pending_review_count(self, token: str | None) -> int:
+        """READ-ONLY (badge sidebar): số action PENDING_REVIEW trong các review đang mở của project — không đọc Plane."""
+        actor, _, _ = self._ctx(token)
+        n = 0
+        for _, st in self._project_threads(actor.project_id):
+            req = self.runtime.review.get_request(st.review_request_id) if st.review_request_id else None
+            if req is None or req.status != 'PENDING':
+                continue
+            n += sum(1 for a in st.draft_actions
+                     if a.action_id in req.action_ids and a.status == ActionStatus.PENDING_REVIEW)
+        return n
+
     def session_proposal_ids(self, token: str | None) -> list[str]:
-        """action_id do hội thoại của PHIÊN này tạo (mới nhất trước) — từ draft_actions của các thread của phiên."""
-        actor, rec, _ = self._ctx(token)
+        """action_id do hội thoại Workspace hiện tại tạo (mới nhất trước) — lấy từ draft_actions."""
+        actor, rec, ui = self._ctx(token)
+        workspace = self._active_workspace(ui)
         ids: list[str] = []
         for t, st in reversed(self._project_threads(actor.project_id)):
-            if t.session_id == rec.session_id:
+            if t.session_id == rec.session_id and t.workspace_id == workspace.workspace_id:
                 ids += [a.action_id for a in st.draft_actions if a.action_id not in ids]
         return ids
 
@@ -436,7 +606,7 @@ class AgentBackend:
         views = []
         for a in st.draft_actions:
             if a.status == ActionStatus.APPROVED and (a.action_id, a.revision) not in execs:
-                # F08 live chạy ở process riêng (executor.run_approved) trên CÙNG store F06: Execution bền gắn đúng
+                # F08 live chạy ở worker process riêng trên CÙNG store F06; Execution bền gắn đúng
                 # (action_id, revision, approval) là nguồn đúng; graph state của UI vẫn ghi APPROVED.
                 ex = self._durable_execution(a, approvals)
                 if ex is not None:
@@ -508,15 +678,16 @@ class AgentBackend:
                 self._review_view(actor, snap, refresh=False))
 
     def session_proposal_views(self, token: str | None) -> list[ActionView]:
-        """Thẻ tóm tắt đề xuất của hội thoại trong PHIÊN này (mới nhất trước), KHÔNG đọc Plane: thẻ chỉ dùng action
+        """Thẻ tóm tắt đề xuất của Workspace hiện tại (mới nhất trước), KHÔNG đọc Plane: thẻ chỉ dùng action
         (tiêu đề, thao tác, trạng thái). Trạng thái vẫn đọc lại F06/Execution bền như get_result_view. View trả về chỉ
         để hiển thị: không có reviewer → can_decide=False; quyền duyệt kiểm tra ở trang Phê duyệt / submit."""
-        actor, rec, _ = self._ctx(token)
+        actor, rec, ui = self._ctx(token)
+        workspace = self._active_workspace(ui)
         self._refresh_review_store()
         now = datetime.now(timezone.utc)
         views: dict[str, ActionView] = {}       # thứ tự = session_proposal_ids (thread mới nhất trước)
         for t, st in reversed(self._project_threads(actor.project_id)):
-            if t.session_id == rec.session_id:
+            if t.session_id == rec.session_id and t.workspace_id == workspace.workspace_id:
                 for av in self._action_views(actor, st, now, None, {}, {}):
                     views.setdefault(av.action.action_id, av)
         return list(views.values())
@@ -619,6 +790,55 @@ class AgentBackend:
         actor, _, _ = self._ctx(token)
         return self._work_items_view(actor, self._snapshot(actor))
 
+    def create_project_report_draft(self, token: str | None, report_kind: str) -> ProjectReportDraft:
+        actor, _, _ = self._ctx(token)
+        if not self.plane_live:
+            raise BackendError(ErrorCode.FORBIDDEN, 'Báo cáo tiến độ thật chỉ khả dụng khi Plane READ đang ở chế độ LIVE.')
+        view = self._work_items_view(actor, self._snapshot(actor))
+        return build_project_report_draft(view, report_kind=report_kind, author_id=actor.actor_id,
+                                          author_name=actor.display_name)
+
+    def save_project_report(self, token: str | None, draft: ProjectReportDraft, *, title: str, body: str,
+                            confirmed: bool) -> ProjectReport:
+        actor, _, _ = self._ctx(token)
+        if self._report_store is None:
+            raise BackendError(ErrorCode.UPSTREAM_ERROR, 'Kho lưu báo cáo chưa được cấu hình.')
+        if draft.project_id != actor.project_id or draft.author_id != actor.actor_id:
+            raise BackendError(ErrorCode.FORBIDDEN, 'Bản nháp không thuộc project hoặc người dùng hiện tại.')
+        try:
+            return self._report_store.save(draft, title=title, body=body, confirmed=confirmed)
+        except ReportError as exc:
+            raise BackendError(ErrorCode.VALIDATION_FAILED, str(exc)) from exc
+        except ReportStoreError as exc:
+            raise BackendError(ErrorCode.UPSTREAM_ERROR, str(exc)) from exc
+
+    def list_project_reports(self, token: str | None) -> list[ProjectReport]:
+        actor, _, _ = self._ctx(token)
+        if self._report_store is None:
+            raise BackendError(ErrorCode.UPSTREAM_ERROR, 'Kho lưu báo cáo chưa được cấu hình.')
+        try:
+            return self._report_store.list_for_project(actor.project_id)
+        except ReportStoreError as exc:
+            raise BackendError(ErrorCode.UPSTREAM_ERROR, str(exc)) from exc
+
+    def get_project_report(self, token: str | None, report_id: str) -> ProjectReport:
+        actor, _, _ = self._ctx(token)
+        if self._report_store is None:
+            raise BackendError(ErrorCode.UPSTREAM_ERROR, 'Kho lưu báo cáo chưa được cấu hình.')
+        try:
+            report = self._report_store.get_for_project(report_id, actor.project_id)
+        except ReportStoreError as exc:
+            raise BackendError(ErrorCode.UPSTREAM_ERROR, str(exc)) from exc
+        if report is None:
+            raise BackendError(ErrorCode.NOT_FOUND, 'Không tìm thấy báo cáo trong project hiện tại.')
+        return report
+
+    def submit_saved_report_to_f02(self, token: str | None, report_id: str) -> str:
+        report = self.get_project_report(token, report_id)
+        if report.report_kind != 'MEETING_MINUTES':
+            raise BackendError(ErrorCode.VALIDATION_FAILED, 'Chỉ biên bản rà soát mới được gửi qua F02.')
+        return self.submit_meeting(token, report.body)
+
     def _work_items_view(self, actor: ActorContext, snap: PlaneReadSnapshotBridge) -> WorkItemsView:
         items, members, cycles =snap.search_work_items(None), snap.list_members(), snap.list_cycles()
         labels, states = snap.list_labels(), snap.list_states()
@@ -680,8 +900,8 @@ class AgentBackend:
 
 
 _NOTES = {
-    ActionStatus.APPROVED: ('Đã duyệt. F08 chưa được nối trong process UI (G07) — chưa thực thi, chưa ghi Plane; '
-                            'F08 live: python -m executor.run_approved (process riêng).'),
+    ActionStatus.APPROVED: ('Đã duyệt. Nếu F08 worker chưa chạy thì task chưa được ghi lên Plane; '
+                            'khởi động worker riêng bằng python -m executor.watch_approved.'),
 }
 
 
@@ -764,12 +984,56 @@ DEFAULT_ACTORS = [
 ]
 
 
+def _env_project_ids() -> list[str]:
+    """Allowlist project từ TASKMATE_PLANE_PROJECT_IDS (giữ thứ tự, bỏ khoảng trắng)."""
+    return [p.strip() for p in (os.getenv('TASKMATE_PLANE_PROJECT_IDS') or '').split(',') if p.strip()]
+
+
+def _actor_project_entries(raw: dict) -> list[tuple[str, str]]:
+    """(project_id, taskmate_role) của MỘT actor trong danh bạ.
+
+    Hỗ trợ hai định dạng (tương thích ngược):
+    - v1: {"project_id": "...", "taskmate_role": "OWNER"} — một dòng cho mỗi cặp actor/project;
+    - v2: {"projects": ["<id>", {"project_id": "<id>", "taskmate_role": "MEMBER"}], "taskmate_role": "OWNER"}
+      hoặc {"projects": "*"} = mọi project trong TASKMATE_PLANE_PROJECT_IDS. Vai trò riêng của project ghi đè vai trò
+      mặc định của actor. Membership Plane vẫn được xác minh lại khi đăng nhập/đổi project (fail-closed)."""
+    default_role = raw.get('taskmate_role')
+    if 'project_id' in raw:
+        if 'projects' in raw:
+            raise ValueError('actor trong TASKMATE_UI_ACTORS_FILE không được khai báo cả project_id và projects')
+        return [(raw['project_id'], default_role)]
+    projects = raw.get('projects')
+    if projects == '*':
+        projects = _env_project_ids()
+        if not projects:
+            raise ValueError('"projects": "*" trong TASKMATE_UI_ACTORS_FILE cần TASKMATE_PLANE_PROJECT_IDS')
+    if not isinstance(projects, list) or not projects:
+        raise ValueError('actor trong TASKMATE_UI_ACTORS_FILE cần project_id hoặc danh sách projects')
+    out: list[tuple[str, str]] = []
+    for entry in projects:
+        if isinstance(entry, str):
+            out.append((entry, default_role))
+        elif isinstance(entry, dict) and isinstance(entry.get('project_id'), str):
+            out.append((entry['project_id'], entry.get('taskmate_role') or default_role))
+        else:
+            raise ValueError('mục projects trong TASKMATE_UI_ACTORS_FILE phải là project ID hoặc {project_id, ...}')
+    return out
+
+
 def _load_actors(path: str | None) -> tuple[list[AgentActor], dict[str, str]]:
     if not path:
         return list(DEFAULT_ACTORS), {_SANDBOX_PROJECT: 'Sandbox (Plane MOCK)'}
     data = json.loads(Path(path).read_text(encoding='utf-8'))
-    actors = [AgentActor(a['actor_id'], a['display_name'], a['project_id'], a['plane_member_id'],
-                         ApproverRole(a['taskmate_role'])) for a in data['actors']]
+    actors = []
+    for raw in data['actors']:
+        for project_id, role in _actor_project_entries(raw):
+            if not role:
+                raise ValueError('actor trong TASKMATE_UI_ACTORS_FILE thiếu taskmate_role')
+            actors.append(AgentActor(raw['actor_id'], raw['display_name'], project_id.strip(),
+                                     raw['plane_member_id'], ApproverRole(role)))
+    actor_projects = [(actor.actor_id, actor.project_id) for actor in actors]
+    if len(set(actor_projects)) != len(actor_projects):
+        raise ValueError('TASKMATE_UI_ACTORS_FILE chứa actor/project mapping bị trùng')
     return actors, dict(data.get('project_names') or {})
 
 

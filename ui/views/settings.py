@@ -74,7 +74,7 @@ def _reset_card(actor) -> None:
                    f'Đang có **{scope.other_active_sessions}** phiên khác mở project này. Không ảnh hưởng: phiên đăng '
                    'nhập, chat, project khác, audit log, trace.')
         if not scope.allowed:
-            st.caption(f'🔒 {scope.reason}')
+            st.caption(f'Yêu cầu quyền: {scope.reason}')
             return
         confirmed = st.checkbox('Tôi hiểu reset ảnh hưởng mọi phiên của project', key='tm_reset_confirm')
         if st.button('Reset dữ liệu demo', disabled=not confirmed, icon=':material/restart_alt:'):

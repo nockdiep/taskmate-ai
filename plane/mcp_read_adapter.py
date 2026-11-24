@@ -35,6 +35,7 @@ import logging
 import math
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -1229,6 +1230,7 @@ def stdio_session_factory(*, command: str = 'npx', server_info: dict[str, Any] |
                           **config: Any) -> Callable[[], Any]:
     """Factory mở ClientSession stdio tới `@makeplane/plane-mcp-server@<version>`. Cấu hình được kiểm tra NGAY."""
     cfg = resolve_live_config(**config)
+    executable, command_prefix = _stdio_launch_command(command, sys.platform)
 
     @asynccontextmanager
     async def factory() -> AsyncIterator[Any]:
@@ -1238,7 +1240,8 @@ def stdio_session_factory(*, command: str = 'npx', server_info: dict[str, Any] |
         env = {**get_default_environment(), 'PLANE_API_KEY': cfg['key'], 'PLANE_WORKSPACE_SLUG': cfg['slug']}
         if 'host' in cfg:
             env['PLANE_API_HOST_URL'] = cfg['host']
-        params = StdioServerParameters(command=command, args=['-y', f"{PLANE_MCP_PACKAGE}@{cfg['version']}"], env=env)
+        params = StdioServerParameters(command=executable,
+                                       args=[*command_prefix, '-y', f"{PLANE_MCP_PACKAGE}@{cfg['version']}"], env=env)
         async with stdio_client(params) as (read, write):
             async with ClientSession(read, write) as session:
                 init = await session.initialize()
@@ -1249,6 +1252,13 @@ def stdio_session_factory(*, command: str = 'npx', server_info: dict[str, Any] |
                 yield session
 
     return factory
+
+
+def _stdio_launch_command(command: str, platform: str) -> tuple[str, list[str]]:
+    """Windows exposes npx as npx.cmd; launch it through cmd.exe, not the policy-blocked npx.ps1 shim."""
+    if platform == 'win32' and command == 'npx':
+        return 'cmd.exe', ['/d', '/s', '/c', 'npx.cmd']
+    return command, []
 
 
 __all__ = [

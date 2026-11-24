@@ -422,7 +422,8 @@ def test_views_never_call_plane_or_executor_directly():
     views = pathlib.Path(__file__).resolve().parents[1] / 'views'
     for f in views.glob('*.py'):
         src = f.read_text(encoding='utf-8')
-        for bad in ('create_work_item', 'attach_cycle', '.writer(', 'executor', 'PLANE_WRITE_TOKEN', '()._state'):
+        for bad in ('create_work_item', 'attach_cycle', '.writer(', 'from executor', 'import executor',
+                    'executor.', 'PLANE_WRITE_TOKEN', '()._state'):
             assert bad not in src, f'{f.name} chứa {bad}'
 
 

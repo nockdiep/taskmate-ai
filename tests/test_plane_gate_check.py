@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+import plane.gate_check as gate_check
 from plane.gate_check import GATE_READ_TOOLS, collect, g07_dispatcher_check, main
 from plane.mcp_read_adapter import READ_TOOL_ALLOWLIST, AllowlistedSession
 from plane.mock_adapter import DEFAULT_SNAPSHOT, load_fixture
@@ -124,6 +125,35 @@ def test_main_never_echoes_api_key(monkeypatch, capsys):
     assert main(['--project-identifier', 'SBX']) == 2
     captured = capsys.readouterr()
     assert 'SECRET123' not in captured.err + captured.out
+
+
+def test_gate_keeps_collected_result_if_stdio_close_only_reports_broken_resource(monkeypatch):
+    from types import SimpleNamespace
+
+    import anyio
+
+    class FakeSession:
+        async def list_tools(self):
+            return []
+
+    @asynccontextmanager
+    async def close_with_broken_resource():
+        yield FakeSession()
+        raise ExceptionGroup('stdio close', [anyio.BrokenResourceError()])
+
+    async def collect_result(*_args, **_kwargs):
+        return {'G01': {'status': 'OBSERVED'}}
+
+    monkeypatch.setattr(gate_check, 'stdio_session_factory', lambda **_kwargs: close_with_broken_resource)
+    monkeypatch.setattr(gate_check, 'collect', collect_result)
+    args = SimpleNamespace(skip_invalid_token=True, project_identifier='SBX', max_details=10,
+                           expect_projects=None, expect_members=None, forbidden_project_id=None,
+                           rate_limit_probe=None)
+
+    result = asyncio.run(gate_check._main_async(args))
+
+    assert result == {'G01': {'status': 'OBSERVED'},
+                      'stdio_shutdown_warning': 'BROKEN_RESOURCE_AFTER_GATE_COLLECTION'}
 
 
 # ============================================================================ WI-18 — probe G08 opt-in (403 / 429)

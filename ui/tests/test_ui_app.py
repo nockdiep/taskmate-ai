@@ -8,11 +8,13 @@ from __future__ import annotations
 import re
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip('streamlit', reason='Cần streamlit (pip install -r ui/requirements.txt) để test UI')
 
+import streamlit as st  # noqa: E402
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
 from shared.models import (  # noqa: E402
@@ -23,14 +25,15 @@ from shared.models import (  # noqa: E402
     ReviewDecisionItem,
 )
 from ui.demo_backend import BackendError  # noqa: E402
-from ui.views import common, layout  # noqa: E402
+from ui.views import common, layout, reports  # noqa: E402
+from ui.views.ui_kit import esc as ui_esc  # noqa: E402
 
 APP = str(Path(__file__).resolve().parents[1] / 'app.py')
 P, MKT = 'proj-taskmate-demo', 'proj-marketing-demo'
 OWNER, MEMBER = 'demo-user-an', 'demo-user-binh'
 TIMEOUT = 30
-DASHBOARD_TITLE = 'Chào mừng đến với TaskMate AI 👋'
-PAGE_KEYS = {'dashboard', 'chat', 'review', 'work_items', 'trace', 'settings', 'proposal'}
+DASHBOARD_TITLE = 'Tổng quan dự án'
+PAGE_KEYS = {'dashboard', 'chat', 'review', 'work_items', 'reports', 'trace', 'settings', 'proposal', 'project', 'history'}
 
 
 @pytest.fixture
@@ -54,11 +57,15 @@ def _select(at: AppTest, label: str, value: str) -> None:
 
 
 def _login(at: AppTest, actor_id: str, project_id: str = P) -> AppTest:
-    _select(at, 'Project', project_id)
-    at.run()
+    """Đăng nhập chỉ chọn tài khoản; dự án khác dự án mặc định → đổi bằng bộ chọn ở header."""
+    assert not any(s.label == 'Project' for s in at.selectbox)          # màn hình đăng nhập không chọn dự án
     _select(at, 'Đăng nhập với vai trò', actor_id)
     next(b for b in at.button if b.label == 'Vào sandbox').click()
-    return at.run()
+    at.run()
+    if common.get_backend().whoami(at.session_state[common.TOKEN_KEY]).project_id != project_id:
+        # Bộ chọn dự án ở sidebar: chọn dự án khác từ Tổng quan → đổi phiên rồi mở trang chi tiết dự án.
+        next(s for s in at.selectbox if s.key == common.PROJECT_SELECTOR_KEY).set_value(project_id).run()
+    return at
 
 
 def _app() -> AppTest:
@@ -68,6 +75,20 @@ def _app() -> AppTest:
 def _render_view(name: str) -> None:
     import importlib
     importlib.import_module(f'ui.views.{name}').render()
+
+
+def _render_report_cleanup_probe() -> None:
+    import streamlit as st
+    from types import SimpleNamespace
+
+    from ui.views import reports
+
+    actor = SimpleNamespace(project_id='report-project', actor_id='report-owner')
+    if st.session_state.get('tm_report_cleanup_probe_started'):
+        reports._cleanup_draft_widgets(actor)
+    else:
+        reports._clear_draft(actor)
+        st.session_state['tm_report_cleanup_probe_started'] = True
 
 
 def _view(name: str, token: str) -> AppTest:
@@ -90,12 +111,14 @@ def test_login_opens_dashboard_and_ui_keeps_only_opaque_token(backend):
     at = _login(_app(), MEMBER)
     assert not at.exception
     assert _texts(at.title) == [DASHBOARD_TITLE]
-    # UI chỉ giữ token opaque; danh tính hiển thị lấy từ backend.
-    assert _ui_keys(at) == {common.TOKEN_KEY}
+    # UI giữ token opaque và trạng thái chọn project; actor vẫn do backend tra từ token.
+    assert common.TOKEN_KEY in _ui_keys(at)
+    assert at.session_state[common.PROJECT_SELECTOR_KEY] == '__all__'       # Tổng quan = tất cả dự án
     token = at.session_state[common.TOKEN_KEY]
     assert MEMBER not in token and P not in token
     assert backend.whoami(token).actor_id == MEMBER
-    assert any(MEMBER in m for m in _texts(at.sidebar.markdown))
+    name = backend.whoami(token).display_name
+    assert any(ui_esc(name) in m for m in _texts(at.markdown))           # tài khoản ở góc phải
 
 
 def test_chat_input_returns_mock_reply(backend):
@@ -106,14 +129,41 @@ def test_chat_input_returns_mock_reply(backend):
     assert any(common.md('PENDING_REVIEW') in m and common.md('[Agent mock]') in m for m in _texts(at.markdown))
 
 
+def test_reports_page_refuses_to_present_mock_data_as_a_live_report(backend):
+    token = backend.login_sandbox(MEMBER, P)
+    at = _view('reports', token)
+    assert not at.exception
+    assert _texts(at.title) == ['Báo cáo & Biên bản']
+    assert any('khởi chạy Agent UI live' in text for text in _texts(at.info))
+
+
+def test_report_draft_widget_state_is_cleared_on_the_next_rerun():
+    actor = SimpleNamespace(project_id='report-project', actor_id='report-owner')
+    draft_key = reports._draft_key(actor)
+    widget_key = f'{draft_key}_draft-1_body'
+    at = AppTest.from_function(_render_report_cleanup_probe, default_timeout=TIMEOUT)
+    at.session_state[draft_key] = 'draft'
+    at.session_state[widget_key] = 'meeting content'
+
+    at.run()
+    assert not at.exception
+    assert widget_key in at.session_state
+
+    at.run()
+    assert not at.exception
+    assert widget_key not in at.session_state
+
+
 # ------------------------------------------------------------------ review / result
 
 def test_review_member_sees_pending_and_cannot_decide(backend):
-    at = _view('review', backend.login_sandbox(MEMBER, P))
+    token = backend.login_sandbox(MEMBER, P)
+    at = _view('review', token)
     assert not at.exception
-    assert any('PENDING_REVIEW' in w for w in _texts(at.warning))
-    submit = next(b for b in at.button if b.label == 'Gửi quyết định')
-    assert submit.disabled
+    assert any('Cần quyền' in text and 'bạn không có quyền này' in text
+               for text in [*_texts(at.caption), *_texts(at.markdown)])
+    restricted = next(av for av in backend.get_review_view(token).actions if not av.can_decide)
+    assert not any(b.key.startswith(f'tm_approve_{restricted.action.action_id}_') for b in at.button)
     assert backend.get_review_view(at.session_state[common.TOKEN_KEY]).actions[0].action.status \
         == ActionStatus.PENDING_REVIEW
 
@@ -121,7 +171,7 @@ def test_review_member_sees_pending_and_cannot_decide(backend):
 def test_review_owner_approves_then_executor_mock_runs(backend):
     token = backend.login_sandbox(OWNER, P)
     at = _view('review', token)
-    submit = next(b for b in at.button if b.label == 'Gửi quyết định')     # form đầu tiên = act-demo-0001
+    submit = next(b for b in at.button if b.key == 'tm_approve_act-demo-0001_1')
     assert not submit.disabled
     submit.click().run()
     assert not at.exception
@@ -138,11 +188,16 @@ def test_review_owner_approves_then_executor_mock_runs(backend):
 
 def test_spoof_button_is_rejected_by_backend(backend):
     token = backend.login_sandbox(MEMBER, P)
-    at = _view('review', token)
-    next(b for b in at.button if b.label == 'Gửi request giả mạo').click().run()
-    assert not at.exception
-    assert any('VALIDATION_FAILED' in e for e in _texts(at.error))
-    assert not any('chấp nhận request giả mạo' in e for e in _texts(at.error))
+    av = backend.get_review_view(token).actions[0]
+    request = {
+        'review_request_id': backend.get_review_view(token).review.review_request_id,
+        'submission_id': 'forged-actor-test',
+        'actor_id': OWNER,
+        'decisions': [{'action_id': av.action.action_id, 'decision': 'APPROVE',
+                       'revision': av.action.revision, 'reviewed_payload_hash': av.action.payload_hash}],
+    }
+    with pytest.raises(BackendError):
+        backend.submit_review_decisions(token, request)
     assert backend.get_review_view(token).actions[0].action.status == ActionStatus.PENDING_REVIEW
 
 
@@ -178,7 +233,23 @@ def test_switch_project_isolates_proposals(backend):
     token = at.session_state[common.TOKEN_KEY]
     assert backend.whoami(token).project_id == MKT
     rv = _view('review', token)
-    assert any('không có đề xuất' in i for i in _texts(rv.info))
+    assert not rv.exception
+    assert any('Không còn đề xuất nào chờ duyệt' in m for m in _texts(rv.markdown))
+    assert any(b.label == 'Mở AI Workspace' for b in rv.button)
+
+
+def test_header_project_selector_switches_within_actor_memberships(backend):
+    at = _login(_app(), MEMBER)
+    old_token = at.session_state[common.TOKEN_KEY]
+    projects = backend.list_accessible_projects(old_token)
+    target = next(project.project_id for project in projects if project.project_id != P)
+
+    next(select for select in at.selectbox if select.key == common.PROJECT_SELECTOR_KEY).set_value(target).run()
+    assert not at.exception
+    new_token = at.session_state[common.TOKEN_KEY]
+    assert backend.whoami(new_token).project_id == target
+    with pytest.raises(BackendError):
+        backend.whoami(old_token)
 
 
 # ------------------------------------------------------------------ regression
@@ -333,18 +404,48 @@ def test_unassigned_proposal_shows_f03_top3(backend):
     rv = _view('review', token)
     assert not rv.exception
     assert any('Phù hợp cao' in m for m in _texts(rv.markdown))
-    assert any(e.label.startswith(common.F03_EXPANDER_PREFIX) for e in rv.expander)
+    assert any('tm-cand-list' in m for m in _texts(rv.markdown))
 
 
 def test_batch_approve_button_only_approves_allowed_actions(backend):
     token = backend.login_sandbox(MEMBER, P)
     at = _view('review', token)
-    _batch_confirm(at).check()
-    next(b for b in at.button if b.label == '✅ Duyệt tất cả (1)').click().run()
+    _batch_confirm(at).check().run()
+    next(b for b in at.button if b.label == 'Duyệt 1 mục đã chọn').click().run()
     assert not at.exception
     res = backend.get_result_view(token)
     assert res.find('act-demo-0002').action.status == ActionStatus.SUCCESS
     assert res.find('act-demo-0003').action.status == ActionStatus.PENDING_REVIEW   # cần Owner, vẫn chờ
+
+
+def test_review_redesign_keeps_approval_guidance_and_batch_actions(backend):
+    at = _view('review', backend.login_sandbox(OWNER, P))
+    assert not at.exception
+    assert _texts(at.title) == ['Phê duyệt']
+    assert [option.split(' (')[0] for option in at.radio(key='tm_review_filter').options] == [
+        'Chờ duyệt', 'Đã xử lý'
+    ]
+    text = ' '.join([*_texts(at.markdown), *_texts(at.caption)])
+    assert 'AI chỉ đề xuất' in text and 'kiểm tra lại' in text and 'Trace & Audit' in text
+    assert {'Lô đề xuất', 'Trước khi duyệt'} <= set(_texts(at.subheader))
+    assert 'F06 — duyệt / từ chối / sửa từng action' not in text
+    assert next(b for b in at.button if b.key == 'tm_review_approve_selected').disabled
+
+
+def test_batch_reject_selected_actions_uses_backend(backend):
+    token = backend.login_sandbox(OWNER, P)
+    at = _view('review', token)
+    at.checkbox(key='tm_review_selected_act-demo-0001').check()
+    at.checkbox(key='tm_review_selected_act-demo-0002').check()
+    at.run()
+    reject = next(b for b in at.button if b.key == 'tm_review_reject_selected')
+    assert not reject.disabled
+    reject.click().run()
+    assert not at.exception
+    result = backend.get_result_view(token)
+    assert result.find('act-demo-0001').action.status == ActionStatus.REJECTED
+    assert result.find('act-demo-0002').action.status == ActionStatus.REJECTED
+    assert backend._state[P].svc.store.write_calls == []
 
 
 def _edit_in_other_session(backend, token: str, action_id: str, **changes) -> None:
@@ -361,20 +462,20 @@ def _edit_in_other_session(backend, token: str, action_id: str, **changes) -> No
 
 
 def _batch_confirm(at: AppTest):
-    return next(c for c in at.checkbox if c.label == 'Tôi đã xem nội dung từng action')
+    return next(c for c in at.checkbox if c.label == 'Chọn tất cả')
 
 
 def _batch_button(at: AppTest):
-    return next(b for b in at.button if b.label.startswith('✅ Duyệt tất cả'))
+    return next(b for b in at.button if b.key == 'tm_review_approve_selected')
 
 
 def test_batch_approve_refuses_revision_changed_after_user_viewed(backend):
     """Regression P2-1 (Codex, ce41033): phiên A xem lô, phiên B sửa act-demo-0002 → rev 2; A bấm
-    "Duyệt tất cả" trước đây gửi APPROVE cho rev 2 (lấy lại view mới khi submit) — duyệt nội dung chưa xem."""
+    duyệt theo lô — nội dung mới không được áp dụng trước khi người dùng xem lại."""
     a_tok = backend.login_sandbox(OWNER, P)
     b_tok = backend.login_sandbox(OWNER, P)
     at = _view('review', a_tok)
-    _batch_confirm(at).check()
+    _batch_confirm(at).check().run()
     _edit_in_other_session(backend, b_tok, 'act-demo-0002', priority=Priority.MEDIUM)
     _batch_button(at).click().run()
     assert not at.exception
@@ -386,9 +487,7 @@ def test_batch_approve_refuses_revision_changed_after_user_viewed(backend):
     assert all(res.find(x).action.status == ActionStatus.PENDING_REVIEW               # không gửi phần nào của lô
                for x in backend._state[P].reviews['rr-demo-0002'].action_ids)
     assert backend._state[P].svc.store.write_calls == []
-    # Xác nhận phải tick lại cho nội dung mới; sau khi xem lại rồi duyệt → duyệt đúng rev 2 đang hiển thị.
-    assert _batch_confirm(at).value is False
-    _batch_confirm(at).check()
+    # Bản mới đã được render; quyết định tiếp theo chỉ áp dụng revision 2 đang hiển thị.
     _batch_button(at).click().run()
     assert not at.exception
     a2 = backend.get_result_view(a_tok).find('act-demo-0002')
@@ -397,15 +496,16 @@ def test_batch_approve_refuses_revision_changed_after_user_viewed(backend):
 
 
 def test_single_approve_not_applied_to_revision_changed_after_user_viewed(backend):
-    """P2-1 (duyệt đơn lẻ): form gắn khóa action_id+revision — bấm "Gửi quyết định" trên rev 1 sau khi phiên
-    khác đã sửa thành rev 2 không được duyệt rev 2."""
+    """Không cho duyệt ngay khi nội dung thay đổi giữa lần xem trước và lần gửi."""
     a_tok = backend.login_sandbox(OWNER, P)
     b_tok = backend.login_sandbox(OWNER, P)
     at = _view('review', a_tok)
-    submit = next(b for b in at.button if b.label == 'Gửi quyết định')     # act-demo-0001 rev 1
     _edit_in_other_session(backend, b_tok, 'act-demo-0001', priority=Priority.MEDIUM)
-    submit.click().run()
+    at.run()
     assert not at.exception
+    submit = next(b for b in at.button if b.key.startswith('tm_approve_act-demo-0001_'))
+    assert submit.disabled
+    assert any('Nội dung đề xuất đã thay đổi' in m for m in _texts(at.warning))
     a1 = backend.get_result_view(a_tok).find('act-demo-0001')
     assert a1.action.status == ActionStatus.PENDING_REVIEW and a1.action.revision == 2
     assert all(x.decision != ReviewDecision.APPROVE for x in a1.approvals)
@@ -415,8 +515,9 @@ def test_single_approve_not_applied_to_revision_changed_after_user_viewed(backen
 def test_edit_form_creates_new_revision(backend):
     token = backend.login_sandbox(OWNER, P)
     at = _view('review', token)
-    at.selectbox(key='tm_edit_act-demo-0001_1_prio').set_value('medium')
-    next(b for b in at.button if b.label == 'Lưu bản sửa (EDIT)').click().run()   # form sửa đầu tiên = act-demo-0001
+    next(b for b in at.button if b.key == 'tm_edit_toggle_act-demo-0001_1').click().run()
+    at.selectbox(key='tm_review_edit_act-demo-0001_1_priority').set_value('medium')
+    next(b for b in at.button if b.label == 'Lưu & kiểm tra lại').click().run()
     assert not at.exception
     a = backend.get_review_view(token).find('act-demo-0001').action
     assert a.revision == 2 and a.payload.priority.value == 'medium' and a.status == ActionStatus.PENDING_REVIEW
@@ -425,12 +526,10 @@ def test_edit_form_creates_new_revision(backend):
 def test_batch_submit_widget_changes_with_displayed_payload(backend):
     token = backend.login_sandbox(OWNER, P)
     at = _view('review', token)
-    original_button = _batch_button(at).id
     _edit_in_other_session(backend, token, 'act-demo-0003', description='Nội dung mới')
     at.run()
     assert not at.exception
-    assert _batch_button(at).id != original_button
-    assert not _batch_confirm(at).value
+    assert any('Nội dung đề xuất đã thay đổi' in m for m in _texts(at.warning))
 
 
 # ------------------------------------------------------------------ Trace Viewer + dữ liệu MiniShop
@@ -440,7 +539,8 @@ MS = 'proj-minishop'
 
 def test_login_defaults_to_minishop_demo_project(backend):
     at = _app()
-    assert next(s for s in at.selectbox if s.label == 'Project').value == MS
+    next(b for b in at.button if b.label == 'Vào sandbox').click().run()     # tài khoản mặc định
+    assert backend.whoami(at.session_state[common.TOKEN_KEY]).project_id == MS
 
 
 def test_trace_viewer_shows_f07_block_for_chat_request(backend):
@@ -472,3 +572,15 @@ def test_trace_viewer_escapes_untrusted_title(backend):
     sources = _md_sources(at)
     assert any('attacker' in s for s in sources)
     assert [s for s in sources if _UNESCAPED.search(s)] == []
+
+
+def test_dashboard_open_other_project_switches_session_and_shows_detail(backend):
+    at = _login(_app(), MEMBER)                                 # MEMBER thuộc cả P và MKT
+    old_token = at.session_state[common.TOKEN_KEY]
+    next(b for b in at.button if b.key == f'tm_proj_open_{MKT.replace("-", "-")}').click().run()
+    assert not at.exception
+    new_token = at.session_state[common.TOKEN_KEY]
+    assert backend.whoami(new_token).project_id == MKT
+    with pytest.raises(BackendError):
+        backend.whoami(old_token)
+    assert any('Marketing Demo Sandbox' in t.value for t in at.title)    # đang ở trang chi tiết dự án

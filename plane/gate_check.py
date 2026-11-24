@@ -289,13 +289,30 @@ async def _main_async(args: argparse.Namespace) -> dict[str, Any]:
     server_info: dict[str, Any] = {}
     factory = stdio_session_factory(server_info=server_info)
     bad_factory = None if args.skip_invalid_token else stdio_session_factory(api_key=INVALID_TOKEN)
-    async with factory() as raw:
-        guard = AllowlistedSession(raw, allowlist=GATE_READ_TOOLS)
-        return await collect(guard, list_tools=raw.list_tools, project_identifier=args.project_identifier,
-                             server_info=server_info, invalid_token_session=bad_factory,
-                             max_details=args.max_details, expect_projects=args.expect_projects,
-                             expect_members=args.expect_members, forbidden_project_id=args.forbidden_project_id,
-                             rate_limit_probe=args.rate_limit_probe)
+    result: dict[str, Any] | None = None
+    try:
+        async with factory() as raw:
+            guard = AllowlistedSession(raw, allowlist=GATE_READ_TOOLS)
+            result = await collect(guard, list_tools=raw.list_tools, project_identifier=args.project_identifier,
+                                   server_info=server_info, invalid_token_session=bad_factory,
+                                   max_details=args.max_details, expect_projects=args.expect_projects,
+                                   expect_members=args.expect_members, forbidden_project_id=args.forbidden_project_id,
+                                   rate_limit_probe=args.rate_limit_probe)
+    except BaseExceptionGroup as exc:
+        if result is None or not _only_broken_resource_errors(exc):
+            raise
+        result['stdio_shutdown_warning'] = 'BROKEN_RESOURCE_AFTER_GATE_COLLECTION'
+    assert result is not None
+    return result
+
+
+def _only_broken_resource_errors(exc: BaseException) -> bool:
+    from anyio import BrokenResourceError
+
+    if isinstance(exc, BrokenResourceError):
+        return True
+    return isinstance(exc, BaseExceptionGroup) and bool(exc.exceptions) and all(
+        _only_broken_resource_errors(child) for child in exc.exceptions)
 
 
 def _probe_arg(raw: str) -> int:

@@ -102,6 +102,14 @@ class BackendError(Exception):
         super().__init__(f'{code.value}: {safe_message}')
 
 
+def _title_from_chat(chat: list[dict], limit: int = 48) -> str:
+    """Tiêu đề phiên = tin nhắn đầu tiên của người dùng (rút gọn)."""
+    first = next((' '.join(str(m.get('content') or '').split()) for m in chat if m.get('role') == 'USER'), '')
+    if not first:
+        return 'Phiên làm việc mới'
+    return first if len(first) <= limit else first[:limit - 1].rstrip() + '…'
+
+
 def request_fingerprint(inp: ReviewDecisionInput) -> str:
     """Vân tay NỘI DUNG của một lần gửi quyết định (dùng cho idempotency D25).
 
@@ -213,6 +221,34 @@ class ClarificationView:
     question: str
     options: list[tuple[str, str]]      # (value, label)
     kind: str
+
+
+@dataclass(frozen=True)
+class WorkspaceSessionSummary:
+    """Một phiên AI Workspace (hội thoại) trong phiên đăng nhập — chỉ để hiển thị danh sách."""
+    session_id: str
+    title: str
+    created_at: datetime
+    updated_at: datetime
+    is_active: bool
+
+
+@dataclass
+class _DemoWorkspace:
+    workspace_id: str
+    title: str
+    created_at: datetime
+    updated_at: datetime
+    chat: list[dict] = field(default_factory=list)
+    pending_clarification: Any = None
+    pending_trace_id: str | None = None
+    action_ids: list[str] = field(default_factory=list)   # đề xuất tạo trong phiên này (mới nhất trước)
+
+
+@dataclass
+class _DemoWorkspaces:
+    items: dict[str, _DemoWorkspace] = field(default_factory=dict)
+    current: str | None = None
 
 
 @dataclass(frozen=True)
@@ -339,6 +375,9 @@ class DemoBackend:
         self._traces = SqliteTraceStore(os.environ.get('TASKMATE_UI_TRACE_DB', ':memory:'))
         self._submissions: dict[str, _Submission] = {}
         self._state: dict[str, _ProjectState] = {pid: self._fresh_state(pid) for pid in self._projects}
+        # Phiên AI Workspace theo phiên đăng nhập (SessionRecord.session_id). Chat/câu hỏi chờ của phiên ĐANG MỞ nằm
+        # trực tiếp trên SessionRecord (như trước); đổi phiên = cất trạng thái hiện tại và nạp phiên được chọn.
+        self._workspaces: dict[str, _DemoWorkspaces] = {}
 
     @classmethod
     def from_fixture(cls, path=None) -> 'DemoBackend':
@@ -519,6 +558,25 @@ class DemoBackend:
             self._audit(project_id, ctx, 'session.login', 'SIMULATED_LOGIN')
         return token
 
+    def list_accessible_projects(self, token: str | None) -> list[ProjectSummary]:
+        actor, _ = self._ctx(token)
+        configured_actor = self._actors.get(actor.actor_id)
+        if configured_actor is None:
+            return []
+        projects = []
+        for project_id, project in self._projects.items():
+            membership = configured_actor.membership(project_id)
+            member = self._members.get((project_id, membership.member_id)) if membership else None
+            if membership and member and member.status == 'active':
+                projects.append(project)
+        return projects
+
+    def switch_project(self, token: str | None, project_id: str) -> str:
+        actor, _ = self._ctx(token)
+        new_token = self.login_sandbox(actor.actor_id, project_id)
+        self.logout(token)
+        return new_token
+
     # ------------------------------------------------------------------ sau đăng nhập: chung
 
     def whoami(self, token: str | None) -> ActorContext:
@@ -537,6 +595,99 @@ class DemoBackend:
 
     # ------------------------------------------------------------------ Chat → Agent → Proposal
 
+    # ------------------------------------------------------------------ phiên AI Workspace
+
+    def _ws(self, rec: SessionRecord) -> tuple[_DemoWorkspaces, _DemoWorkspace]:
+        with self._lock:
+            ws = self._workspaces.setdefault(rec.session_id, _DemoWorkspaces())
+            if ws.current is None or ws.current not in ws.items:
+                now = _now()
+                wid = _id('ws')
+                ws.items[wid] = _DemoWorkspace(wid, _title_from_chat(rec.chat), now, now)
+                ws.current = wid
+            return ws, ws.items[ws.current]
+
+    @staticmethod
+    def _stash(rec: SessionRecord, cur: _DemoWorkspace) -> None:
+        cur.chat = rec.chat
+        cur.pending_clarification, cur.pending_trace_id = rec.pending_clarification, rec.pending_trace_id
+
+    @staticmethod
+    def _load(rec: SessionRecord, ws: _DemoWorkspaces, target: _DemoWorkspace) -> None:
+        rec.chat = target.chat
+        rec.pending_clarification, rec.pending_trace_id = target.pending_clarification, target.pending_trace_id
+        ws.current = target.workspace_id
+
+    def list_workspace_sessions(self, token: str | None) -> list[WorkspaceSessionSummary]:
+        _, rec = self._ctx(token)
+        ws, _ = self._ws(rec)
+        with self._lock:
+            items = sorted(ws.items.values(), key=lambda w: w.updated_at, reverse=True)
+            return [WorkspaceSessionSummary(w.workspace_id, w.title, w.created_at, w.updated_at,
+                                            w.workspace_id == ws.current) for w in items]
+
+    def create_workspace_session(self, token: str | None) -> str:
+        _, rec = self._ctx(token)
+        ws, cur = self._ws(rec)
+        with self._lock:
+            self._stash(rec, cur)
+            now = _now()
+            new = _DemoWorkspace(_id('ws'), 'Phiên làm việc mới', now, now)
+            ws.items[new.workspace_id] = new
+            self._load(rec, ws, new)
+            return new.workspace_id
+
+    def select_workspace_session(self, token: str | None, session_id: str) -> None:
+        _, rec = self._ctx(token)
+        ws, cur = self._ws(rec)
+        with self._lock:
+            target = ws.items.get(session_id)
+            if target is None:
+                raise BackendError(ErrorCode.NOT_FOUND, 'Không tìm thấy phiên AI Workspace trong phiên đăng nhập này.')
+            if target is not cur:
+                self._stash(rec, cur)
+                self._load(rec, ws, target)
+
+    def session_proposal_ids(self, token: str | None) -> list[str]:
+        """action_id do hội thoại của phiên AI Workspace đang mở tạo ra (mới nhất trước)."""
+        _, rec = self._ctx(token)
+        _, cur = self._ws(rec)
+        return list(cur.action_ids)
+
+    def _track(self, token: str | None, fn, *args) -> str:
+        actor, rec = self._ctx(token)
+        _, cur = self._ws(rec)
+        with self._lock:
+            before = set(self._state[actor.project_id].actions)
+        try:
+            return fn(token, *args)
+        finally:
+            with self._lock:
+                st = self._state[actor.project_id]
+                new = sorted((a for aid, a in st.actions.items() if aid not in before), key=lambda a: a.created_at)
+                for a in new:
+                    if a.action_id not in cur.action_ids:
+                        cur.action_ids.insert(0, a.action_id)
+                cur.updated_at = _now()
+                if cur.title == 'Phiên làm việc mới':
+                    cur.title = _title_from_chat(rec.chat)
+
+    def send_chat(self, token: str | None, text: str) -> str:
+        """Gửi tin nhắn cho Agent F05 mock. Nếu đang chờ trả lời câu hỏi lại, tin nhắn được hiểu là câu trả lời
+        (trừ khi đó rõ ràng là một yêu cầu mới). Đề xuất tạo ra được gắn với phiên AI Workspace đang mở."""
+        return self._track(token, self._send_chat, text)
+
+    def answer_clarification(self, token: str | None, value: str) -> str:
+        """Người dùng bấm một lựa chọn của câu hỏi lại (value lấy từ get_pending_clarification)."""
+        return self._track(token, self._answer_clarification, value)
+
+    def pending_review_count(self, token: str | None) -> int:
+        """READ-ONLY (badge sidebar): số đề xuất PENDING_REVIEW của project trong phiên. Không đổi trạng thái."""
+        actor, _ = self._ctx(token)
+        with self._lock:
+            return sum(1 for a in self._state[actor.project_id].actions.values()
+                       if a.status == ActionStatus.PENDING_REVIEW)
+
     def get_chat(self, token: str | None) -> list[dict]:
         _, rec = self._ctx(token)
         return [dict(m) for m in rec.chat]
@@ -548,7 +699,7 @@ class DemoBackend:
             return None
         return ClarificationView(question=p.question, options=[(o.value, o.label) for o in p.options], kind=p.kind)
 
-    def send_chat(self, token: str | None, text: str) -> str:
+    def _send_chat(self, token: str | None, text: str) -> str:
         """Gửi tin nhắn cho Agent F05 mock. Nếu đang chờ trả lời câu hỏi lại, tin nhắn được hiểu là câu trả lời
         (trừ khi đó rõ ràng là một yêu cầu mới)."""
         actor, rec = self._ctx(token)
@@ -569,7 +720,7 @@ class DemoBackend:
         rec.chat.append({'role': 'ASSISTANT', 'content': reply})
         return reply
 
-    def answer_clarification(self, token: str | None, value: str) -> str:
+    def _answer_clarification(self, token: str | None, value: str) -> str:
         """Người dùng bấm một lựa chọn của câu hỏi lại (value lấy từ get_pending_clarification)."""
         actor, rec = self._ctx(token)
         p: PendingClarification | None = rec.pending_clarification
@@ -1015,6 +1166,9 @@ class DemoBackend:
         Chỉ đọc: không có đường ghi nào ở đây. Mọi thay đổi Work Item phải là ProposedAction đi qua
         F07 → F06 → F07 → F08 (UI không gọi writer)."""
         actor, _ = self._ctx(token)
+        return self._work_items_view(actor)
+
+    def _work_items_view(self, actor: ActorContext) -> WorkItemsView:
         pid = actor.project_id
         with self._lock:
             store = self._state[pid].svc.store
@@ -1035,6 +1189,29 @@ class DemoBackend:
             cycles=[(c.id, c.name) for c in cycles.items], labels={x.id: x.name for x in labels.items},
             read_complete=all(p.complete for p in pages), provenance=items.provenance or '—',
             fetched_at=items.fetched_at, created_by_action=created)
+
+    def project_overview_views(self, token: str | None, *,
+                               current_view: WorkItemsView | None = None) -> list[WorkItemsView]:
+        current_actor, _ = self._ctx(token)
+        configured_actor = self._actors.get(current_actor.actor_id)
+        if configured_actor is None:
+            return []
+        views = []
+        for project_id in self._projects:
+            if project_id == current_actor.project_id and current_view is not None:
+                views.append(current_view)
+                continue
+            membership = configured_actor.membership(project_id)
+            member = self._members.get((project_id, membership.member_id)) if membership else None
+            if membership is None or member is None or member.status != 'active':
+               continue
+            project = self._projects[project_id]
+            actor = ActorContext(actor_id=configured_actor.actor_id, display_name=configured_actor.display_name,
+                                project_id=project_id, project_name=project.name,
+                                plane_member_id=member.member_id, taskmate_role=membership.taskmate_role,
+                                plane_role=member.role)
+            views.append(self._work_items_view(actor))
+        return views
 
     # ------------------------------------------------------------------ Trace Viewer
 

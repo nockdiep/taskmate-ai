@@ -22,7 +22,7 @@ TIMEOUT = 30
 P, MS = 'proj-taskmate-demo', 'proj-minishop'
 OWNER, MEMBER = 'demo-user-an', 'demo-user-binh'
 MS_OWNER, MS_MEMBER = 'ms-user-hung', 'ms-user-ha'
-PAGES = ['dashboard', 'chat', 'review', 'work_items', 'trace', 'settings', 'result', 'proposal']
+PAGES = ['dashboard', 'chat', 'review', 'work_items', 'trace', 'settings', 'result', 'proposal', 'project', 'history']
 EVIL = '<img src=x onerror=alert(1)> ![p](http://attacker.example/x.png) [link](http://attacker.example)'
 # Thẻ/ảnh/link CHƯA escape (md() escape bằng `\`, ui.esc() bằng entity → cả hai đều không khớp).
 _UNESCAPED = re.compile(r'(?<!\\)!\[|(?<!\\)\]\(|(?<!\\)<img|(?<!\\)<script')
@@ -67,40 +67,37 @@ def test_every_page_renders_without_exception(backend, page, actor, project):
 
 def test_app_sidebar_has_shared_navigation(backend):
     at = AppTest.from_file(APP, default_timeout=TIMEOUT).run()
-    next(s for s in at.selectbox if s.label == 'Project').set_value(P)
-    at.run()
     next(s for s in at.selectbox if s.label == 'Đăng nhập với vai trò').set_value(OWNER)
     next(b for b in at.button if b.label == 'Vào sandbox').click()
     at.run()
     assert not at.exception
     side = ' '.join(_texts(at.sidebar.markdown))
-    assert 'TaskMate AI' in side and 'Chế độ: Demo (Mock)' in side
-    assert 'aria-current="page"' in side and 'Dashboard' in side          # mục đang chọn
+    assert 'TaskMate AI' in side
+    assert 'aria-current="page"' in side and 'Tổng quan' in side          # mục đang chọn
+    assert 'tm-sb-user' in side                                          # thẻ người dùng ở đáy sidebar
     assert any(b.label == layout.LOGOUT_LABEL for b in at.sidebar.button)
 
 
 # ------------------------------------------------------------------ Dashboard: số liệu từ mock, không hardcode
 
 def test_dashboard_kpis_are_computed_from_mock(backend):
+    from ui.project_overview import build_overview, portfolio_counts
     token = backend.login_sandbox(MS_OWNER, MS)
-    wi = backend.get_work_items_view(token)
-    res = backend.get_result_view(token)
-    now = datetime.now(timezone.utc)
-    open_items = [w for w in wi.items if w.state_id not in wi.done_state_ids]
-    unassigned = sum(1 for w in open_items if not w.assignee_ids)
-    pending = sum(1 for av in res.actions if av.action.status == ActionStatus.PENDING_REVIEW)
-    overdue = sum(1 for w in open_items if w.due_date and is_due_date_in_past(w.due_date, now=now))
+    views = backend.project_overview_views(token)
+    overviews = [build_overview(v) for v in views]
+    counts = portfolio_counts(overviews)
 
     at = _view('dashboard', token)
     assert not at.exception
-    kpis = [m for m in _texts(at.markdown) if 'tm-kpi__value' in m]
-    values = [re.search(r'tm-kpi__value">([^<]*)<', k).group(1) for k in kpis]
-    assert values == [str(len(wi.items)), str(unassigned), str(pending), str(overdue)]   # chưa có action lỗi
-    assert len(wi.items) == 40 and unassigned == 5                                    # khớp seed MiniShop WI-03
+    kpis = [m for m in _texts(at.markdown) if 'tm-stat__value' in m]
+    values = [re.search(r'tm-stat__value">([^<]*)<', k).group(1) for k in kpis]
+    assert values[:4] == [str(len(overviews)), str(counts['in_progress']), str(counts['done']), str(counts['paused'])]
     joined = ' '.join(_texts(at.markdown))
-    kpi_text = re.sub(r'width:[\d.]+%', '', ' '.join(kpis))                           # bỏ style thanh tỉ lệ
-    assert 'ngày trước' not in kpi_text and '%' not in kpi_text                       # không có xu hướng 7 ngày
-    assert 'tm-donut' in joined and 'Hoạt động gần đây' in joined and 'Đề xuất chờ phê duyệt' in joined
+    for o in overviews:                                                  # mỗi project một dòng trong bảng
+        assert ui.esc(o.name) in joined
+    assert 'tm-donut' in joined and 'Đề xuất chờ phê duyệt' in joined and 'Dự án sắp tới cần chú ý' in joined
+    assert 'Đang thu thập dữ liệu' in joined                              # chưa có lịch sử → không vẽ đường giả
+    assert any(b.label == 'Xem chi tiết' for b in at.button)
 
 
 def test_dashboard_pending_count_follows_backend_state(backend):
@@ -197,15 +194,16 @@ def test_structured_edit_path_preserves_description_and_criteria_to_readback(bac
     read-back sau khi duyệt và Executor MOCK ghi."""
     token = backend.login_sandbox(OWNER, P)
     at = _view('review', token)
-    k = 'tm_edit_act-demo-0001_1'
-    at.text_area(key=f'{k}_desc').set_value(DESC)
-    at.text_area(key=f'{k}_ac').set_value('\n'.join(AC))
-    next(b for b in at.button if b.label == 'Lưu bản sửa (EDIT)').click().run()
+    next(b for b in at.button if b.key == 'tm_edit_toggle_act-demo-0001_1').click().run()
+    k = 'tm_review_edit_act-demo-0001_1'
+    at.text_area(key=f'{k}_description').set_value(DESC)
+    at.text_area(key=f'{k}_criteria').set_value('\n'.join(AC))
+    next(b for b in at.button if b.label == 'Lưu & kiểm tra lại').click().run()
     assert not at.exception
     a = backend.get_review_view(token).find('act-demo-0001').action
     assert a.revision == 2 and a.payload.description == DESC and a.payload.acceptance_criteria == AC
     at = _view('review', token)
-    next(b for b in at.button if b.label == 'Gửi quyết định').click().run()   # duyệt rev 2
+    next(b for b in at.button if b.key == 'tm_approve_act-demo-0001_2').click().run()
     av = backend.get_result_view(token).find('act-demo-0001')
     assert av.action.status == ActionStatus.SUCCESS and av.execution.readback.confirmed is True
     store = backend._state[P].svc.store
@@ -253,7 +251,7 @@ def test_pipeline_steps_reflect_real_state(backend):
     steps = dict(common.pipeline_steps(av))
     assert steps['F06 phê duyệt'] == 'wait' and steps['F08 Executor'] == 'todo' and steps['Read-back'] == 'todo'
     at = _view('review', token)
-    next(b for b in at.button if b.label == 'Gửi quyết định').click().run()
+    next(b for b in at.button if b.key == 'tm_approve_act-demo-0001_1').click().run()
     av = backend.get_result_view(token).find('act-demo-0001')
     steps = dict(common.pipeline_steps(av))
     assert av.action.status == ActionStatus.SUCCESS
@@ -263,8 +261,7 @@ def test_pipeline_steps_reflect_real_state(backend):
 def test_reject_shows_no_execution(backend):
     token = backend.login_sandbox(OWNER, P)
     at = _view('review', token)
-    at.radio(key='tm_decision_act-demo-0001_1').set_value(at.radio(key='tm_decision_act-demo-0001_1').options[1])
-    next(b for b in at.button if b.label == 'Gửi quyết định').click().run()
+    next(b for b in at.button if b.key == 'tm_reject_submit_act-demo-0001_1').click().run()
     av = backend.get_result_view(token).find('act-demo-0001')
     assert av.action.status == ActionStatus.REJECTED and av.execution is None
     steps = dict(common.pipeline_steps(av))
@@ -296,7 +293,7 @@ def test_member_cannot_reset_in_settings(backend):
 from streamlit.navigation.page import calc_hash  # noqa: E402
 
 from ui.views import proposal as proposal_view  # noqa: E402
-from ui.views.chat import LONG_REPLY, VIEW_LABEL  # noqa: E402
+from ui.views.chat import APPROVE_LABEL, LONG_REPLY, VIEW_LABEL  # noqa: E402
 
 UNASSIGNED_REQ = 'Tạo task viết API xuất báo cáo eval, ưu tiên thấp'
 
@@ -307,11 +304,12 @@ def _summary_titles(at: AppTest) -> list[str]:
 
 def _app_logged_in(actor: str, project: str = P) -> AppTest:
     at = AppTest.from_file(APP, default_timeout=TIMEOUT).run()
-    next(s for s in at.selectbox if s.label == 'Project').set_value(project)
-    at.run()
     next(s for s in at.selectbox if s.label == 'Đăng nhập với vai trò').set_value(actor)
     next(b for b in at.button if b.label == 'Vào sandbox').click()
-    return at.run()
+    at.run()
+    if common.get_backend().whoami(at.session_state[common.TOKEN_KEY]).project_id != project:
+        next(s for s in at.selectbox if s.key == common.PROJECT_SELECTOR_KEY).set_value(project).run()
+    return at
 
 
 def _goto(at: AppTest, url_path: str) -> AppTest:
@@ -334,11 +332,12 @@ def test_summary_card_is_built_from_structured_data_not_agent_text(backend):
     card = cards[0]
     assert ui.esc(av.action.payload.title) in card
     assert 'Tạo Work Item mới' in card and 'Đang chờ phê duyệt' in card
-    # Không có pipeline kỹ thuật / F03 / nút duyệt trong khu vực chat.
+    # Không nhúng pipeline kỹ thuật vào chat; bản nháp và nút duyệt nằm ở cột riêng.
     joined = ' '.join(_texts(at.markdown))
     assert 'tm-steps' not in joined and 'tm-cand' not in joined
     assert any(b.label == VIEW_LABEL for b in at.button)
-    assert not any(b.label in ('Gửi quyết định', 'Duyệt', 'Phê duyệt') for b in at.button)
+    assert 'Bản nháp đề xuất' in joined
+    assert any(b.label == APPROVE_LABEL for b in at.button)
     assert backend.get_result_view(token).find(av.action.action_id).action.status == ActionStatus.PENDING_REVIEW
 
 
@@ -466,7 +465,7 @@ def test_proposal_detail_shows_approval_status_and_history(backend):
     assert 'Trạng thái phê duyệt' in joined and 'Bạn có quyền duyệt' in joined
     assert any('Chưa có quyết định' in c for c in _texts(at.caption))
     rv = _view('review', token)
-    next(b for b in rv.button if b.label == 'Gửi quyết định').click().run()          # Owner duyệt ở trang Phê duyệt
+    next(b for b in rv.button if b.key == 'tm_approve_act-demo-0001_1').click().run()
     at = _proposal_view(token, 'act-demo-0001')
     assert not at.exception
     tech = next(e for e in at.expander if e.label == proposal_view.TECH_LABEL)
@@ -476,3 +475,35 @@ def test_proposal_detail_shows_approval_status_and_history(backend):
     assert 'Lịch sử quyết định' in joined and '>Đã duyệt<' in joined and 'đã dùng để thực thi' in joined
     assert 'Đã tạo trên Plane' in joined                                     # SUCCESS sau Executor + read-back
     assert OWNER not in joined and any(OWNER in m for m in tech_md)           # actor_id chỉ ở mục kỹ thuật
+
+def test_decided_draft_leaves_workspace_and_is_recorded_in_history(backend):
+    from shared.models import ReviewDecisionInput, ReviewDecisionItem
+    token = backend.login_sandbox(OWNER, P)
+    backend.send_chat(token, 'Tạo task chuẩn bị slide demo, giao cho Chi, ưu tiên cao, hạn 28/11')
+    [aid] = backend.session_proposal_ids(token)
+    before = _view('chat', token)
+    assert 'Bản nháp đề xuất' in ' '.join(_texts(before.markdown)) and _summary_titles(before)
+
+    rv = backend.get_review_view(token)
+    av = rv.find(aid)
+    group = next(g for g in rv.groups if aid in g.review.action_ids)
+    backend.submit_review_decisions(token, ReviewDecisionInput(
+        review_request_id=group.review.review_request_id, submission_id='sub-hist-1',
+        decisions=[ReviewDecisionItem(action_id=aid, decision='APPROVE', revision=av.action.revision,
+                                      reviewed_payload_hash=av.action.payload_hash)]))
+
+    after = _view('chat', token)                                   # bản nháp + thẻ đề xuất rời Workspace
+    assert not after.exception
+    assert 'Bản nháp đề xuất' not in ' '.join(_texts(after.markdown)) and _summary_titles(after) == []
+    assert len(after.chat_input) == 1
+
+    hist = _view('history', token)                                 # ...và được ghi vào Lịch sử
+    assert not hist.exception
+    joined = ' '.join(_texts(hist.markdown))
+    assert ui.esc('Chuẩn bị slide demo') in joined and 'quyết định bởi bạn' in joined
+    assert any(b.key == f'tm_hist_open_{aid}' for b in hist.button)
+
+
+def test_sidebar_theo_doi_group_order():
+    from ui.components.sidebar import GROUPS
+    assert [k for k, *_ in dict(GROUPS)['Theo dõi']] == ['dashboard', 'reports', 'history', 'trace']

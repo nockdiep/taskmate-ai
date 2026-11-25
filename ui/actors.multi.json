@@ -1,0 +1,95 @@
+{
+  "format": "taskmate-actors-v2",
+  "project_names": {
+    "e809eefd-f2c2-40cc-b43c-bb49fc2f6a26": "MiniShop – ứng dụng bán hàng online",
+    "a8c49e38-042c-4585-a5f8-ea9a67f38b66": "chuyen de thuc te",
+    "9157857c-39e9-443f-ac09-e0b3d03ca9b3": "TechNova – E-Commerce Platform",
+    "8e609f62-a4ab-4945-b48b-02440cfa0145": "Development",
+    "5f803f0f-2d49-42da-910d-388e0787484f": "Helpdesk Ticketing System",
+    "dfda48d4-ab08-4d0d-b803-2eef6c332fad": "Internal Developer Platform"
+  },
+  "actors": [
+    {
+      "actor_id": "ms-chuyendethuctemis",
+      "display_name": "chuyendethuctemis",
+      "plane_member_id": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+      "taskmate_role": "OWNER",
+      "projects": [
+        "e809eefd-f2c2-40cc-b43c-bb49fc2f6a26",
+        "a8c49e38-042c-4585-a5f8-ea9a67f38b66",
+        "9157857c-39e9-443f-ac09-e0b3d03ca9b3",
+        "8e609f62-a4ab-4945-b48b-02440cfa0145",
+        "5f803f0f-2d49-42da-910d-388e0787484f",
+        "dfda48d4-ab08-4d0d-b803-2eef6c332fad"
+      ]
+    },
+    {
+      "actor_id": "ms-tranthimylinhhanoipx",
+      "display_name": "tranthimylinhhanoipx",
+      "plane_member_id": "fb735a63-d889-45e2-a3ae-ac8c320e728e",
+      "taskmate_role": "MEMBER",
+      "projects": [
+        "e809eefd-f2c2-40cc-b43c-bb49fc2f6a26",
+        "9157857c-39e9-443f-ac09-e0b3d03ca9b3",
+        "5f803f0f-2d49-42da-910d-388e0787484f",
+        "dfda48d4-ab08-4d0d-b803-2eef6c332fad"
+      ]
+    },
+    {
+      "actor_id": "ms-ngcmnhh1011",
+      "display_name": "ngcmnhh1011",
+      "plane_member_id": "9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+      "taskmate_role": "MEMBER",
+      "projects": [
+        "e809eefd-f2c2-40cc-b43c-bb49fc2f6a26",
+        "a8c49e38-042c-4585-a5f8-ea9a67f38b66",
+        "9157857c-39e9-443f-ac09-e0b3d03ca9b3",
+        "8e609f62-a4ab-4945-b48b-02440cfa0145",
+        "5f803f0f-2d49-42da-910d-388e0787484f",
+        "dfda48d4-ab08-4d0d-b803-2eef6c332fad"
+      ]
+    },
+    {
+      "actor_id": "ms-dtct24072006",
+      "display_name": "dtct24072006",
+      "plane_member_id": "91bd58bf-8b97-4605-a335-5d66961fa3a2",
+      "taskmate_role": "MEMBER",
+      "projects": [
+        "e809eefd-f2c2-40cc-b43c-bb49fc2f6a26"
+      ]
+    },
+    {
+      "actor_id": "ms-ngantn-neco-neu",
+      "display_name": "ngantn.neco.neu",
+      "plane_member_id": "ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+      "taskmate_role": "MEMBER",
+      "projects": [
+        "e809eefd-f2c2-40cc-b43c-bb49fc2f6a26",
+        "5f803f0f-2d49-42da-910d-388e0787484f",
+        "dfda48d4-ab08-4d0d-b803-2eef6c332fad"
+      ]
+    },
+    {
+      "actor_id": "ms-nguyenngan06md",
+      "display_name": "nguyenngan06md",
+      "plane_member_id": "be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+      "taskmate_role": "MEMBER",
+      "projects": [
+        "e809eefd-f2c2-40cc-b43c-bb49fc2f6a26",
+        "5f803f0f-2d49-42da-910d-388e0787484f",
+        "dfda48d4-ab08-4d0d-b803-2eef6c332fad"
+      ]
+    },
+    {
+      "actor_id": "ms-thuyngann1001",
+      "display_name": "thuyngann1001",
+      "plane_member_id": "2404ae55-90fb-4a9d-93a9-f8b1b1cfd869",
+      "taskmate_role": "MEMBER",
+      "projects": [
+        "e809eefd-f2c2-40cc-b43c-bb49fc2f6a26",
+        "5f803f0f-2d49-42da-910d-388e0787484f",
+        "dfda48d4-ab08-4d0d-b803-2eef6c332fad"
+      ]
+    }
+  ]
+}

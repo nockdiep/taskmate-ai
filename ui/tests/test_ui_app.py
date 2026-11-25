@@ -134,7 +134,7 @@ def test_reports_page_refuses_to_present_mock_data_as_a_live_report(backend):
     token = backend.login_sandbox(MEMBER, P)
     at = _view('reports', token)
     assert not at.exception
-    assert _texts(at.title) == ['Báo cáo & Biên bản']
+    assert _texts(at.title) == ['Báo cáo']
     assert any('khởi chạy Agent UI live' in text for text in _texts(at.info))
 
 

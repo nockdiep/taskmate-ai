@@ -65,6 +65,7 @@ def _css() -> str:
   padding: {SPACE['lg']} {SPACE['lg']} 48px {SPACE['lg']} !important; }}
 .stApp p, .stApp li, .stApp [data-testid="stMarkdownContainer"] p {{ font-size: {_F['body'][0]}; color: {_C['text_body']};
   line-height: {_F['body'][1]}; }}
+.stApp :is(p, li, label, input, textarea, td, th, dt, dd, span, small, button) {{ font-size: max(13px, 1em); }}
 [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {{ font-size: {_F['caption'][0]} !important;
   color: {_C['text_muted']} !important; }}
 .stApp label p {{ font-size: 15px !important; color: {_C['text_body']} !important; font-weight: 500; }}
@@ -133,6 +134,10 @@ table.tm-table thead th {{ font-size: {_F['caption'][0]} !important; }}
 .st-key-tmcard_tm_upcoming_due [data-testid="stBaseButton-tertiary"] p {{
   font-size: 16px !important; line-height: 22px !important; font-weight: 500 !important;
   color: #334155 !important; text-align: left !important; white-space: normal !important; }}
+.tm-overdue-date {{ color: #B91C1C !important; font-weight: 600; white-space: nowrap; }}
+.tm-work-meta {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }}
+.st-key-tm_work_items_table .tm-table-wrap {{ overflow-x: auto; overscroll-behavior-x: contain; }}
+.st-key-tm_work_items_table table.tm-table {{ min-width: 920px; }}
 
 /* ---------- thanh trạng thái chồng ---------- */
 .tm-sbar {{ display: flex; height: 12px; border-radius: 999px; overflow: hidden; background: #F1F5F9; gap: 2px; }}
@@ -253,6 +258,15 @@ section[data-testid="stSidebar"] .tm-sb-user__avatar {{ color: {_C['sidebar_bg']
   color: #FFFFFF !important; }}
 .stMain .st-key-tm_menu_open [data-testid^="stBaseButton"]:hover {{ background: {_C['primary_hover']} !important; }}
 .stMain .st-key-tm_menu_open [data-testid^="stBaseButton"] p {{ color: #FFFFFF !important; font-size: 22px !important; }}
+@media (max-width: 767px) {{
+  [data-testid="stMainBlockContainer"] {{ padding: 16px 12px 32px !important; }}
+  .stMain [data-testid="stHorizontalBlock"] {{ flex-wrap: wrap !important; gap: 12px !important; }}
+  .stMain [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {{
+    flex: 1 1 100% !important; min-width: 100% !important; width: 100% !important; }}
+  .st-key-tm_header [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {{
+    flex: 1 1 100% !important; min-width: 100% !important; }}
+  .tm-table-wrap {{ overflow-x: auto !important; -webkit-overflow-scrolling: touch; }}
+}}
 """
 
 

@@ -5,9 +5,12 @@ Dữ liệu lấy từ result view của dự án đang mở (F06 approvals + Ex
 """
 from __future__ import annotations
 
+from datetime import datetime
+
 import streamlit as st
 
 from shared.models import ActionStatus
+from ui.components import ui_kit as kit
 from ui.demo_backend import ActionView, BackendError
 from ui.views import common, layout
 from ui.views import ui_kit as ui
@@ -44,19 +47,15 @@ def _bucket(av: ActionView) -> str:
 def _kpis(items: list[ActionView]) -> None:
     statuses = [av.action.status for av in items]
     cards = [
-        dict(label='Đã duyệt', value=sum(s in APPROVED for s in statuses), tone='blue', icon_name='check',
-             meta='Đề xuất được phê duyệt'),
-        dict(label='Đã tạo trên Plane', value=statuses.count(ActionStatus.SUCCESS), tone='green', icon_name='layers',
-             meta='Executor đã ghi và đọc lại'),
-        dict(label='Đã từ chối', value=statuses.count(ActionStatus.REJECTED), tone='red', icon_name='x',
-             meta='Không thực thi'),
-        dict(label='Cần kiểm tra', value=sum(s in ATTENTION for s in statuses), tone='orange', icon_name='alert',
-             meta='Lỗi / chưa rõ kết quả / vô hiệu'),
+        ('Đã duyệt', sum(s in APPROVED for s in statuses), 'success', 'Các đề xuất đã được duyệt'),
+        ('Đã tạo trên Plane', statuses.count(ActionStatus.SUCCESS), 'primary', 'Executor đã ghi và đọc lại'),
+        ('Đã từ chối', statuses.count(ActionStatus.REJECTED), 'danger', 'Không thực thi'),
+        ('Cần kiểm tra', sum(s in ATTENTION for s in statuses), 'warning', 'Lỗi hoặc kết quả chưa rõ'),
     ]
-    with st.container(key='tm_kpi_row'):
-        for col, c in zip(st.columns(4, gap='medium'), cards):
+    with st.container(key='tm_history_kpis'):
+        for col, (label, value, tone, hint) in zip(st.columns(4, gap='medium'), cards):
             with col:
-                ui.html(ui.stat_card(**c))
+                kit.kpi_card(label, value, hint=hint, tone=tone)
 
 
 def _row(av: ActionView, actor) -> None:
@@ -69,23 +68,33 @@ def _row(av: ActionView, actor) -> None:
     else:
         when = f'Tạo lúc {common.fmt_dt(a.created_at)}'
     plane_id = av.execution.plane_work_item_id if av.execution is not None else None
-    facts = [common.status_label_badge(a.status), ui.badge(common.OP_LABEL.get(a.operation.value, a.operation.value),
+    status_text = common.STATUS_LABEL.get(a.status.value, a.status.value)
+    tone = {'SUCCESS': 'success', 'REJECTED': 'danger', 'PARTIAL_SUCCESS': 'warning',
+            'FAILED': 'danger', 'PENDING_REVIEW': 'warning'}.get(a.status.value, 'neutral')
+    facts = [kit.status_badge(status_text, tone), ui.badge(common.OP_LABEL.get(a.operation.value, a.operation.value),
                                                             'blue')]
     if av.assignee_names:
         facts.append(f'<span class="tm-cell-icon">{ui.icon("user", size=15)}{ui.esc(", ".join(av.assignee_names))}</span>')
     if plane_id:
         facts.append(f'<span class="tm-cell-icon">{ui.icon("link", size=15)}Plane {ui.esc(plane_id)}</span>')
-    with ui.card(f'hist_{a.action_id}'):
-        text, btn = st.columns([5, 1.2], vertical_alignment='center')
+    trace_id = av.trace_id
+    with st.container(border=True, key=f'tm_history_row_{ui.safe_key(a.action_id)}'):
+        text, details, trace = st.columns([4, 1.1, 1.1], vertical_alignment='center')
         with text:
             ui.html(f'<div class="tm-sum"><span class="tm-sum__icon">{ui.icon("history", size=18)}</span>'
                     f'<div class="tm-sum__body"><div class="tm-hist__title">{ui.esc(common.action_title(av))}</div>'
                     f'<div class="tm-proposal__meta">{"".join(facts)}</div>'
-                    f'<div class="tm-cell-muted">{ui.esc(when)}</div></div></div>')
-        with btn:
-            if st.button('Xem chi tiết', key=f'tm_hist_open_{a.action_id}', type='tertiary',
+                    f'<div class="tm-cell-muted">TaskMate AI · Đề xuất · {ui.esc(when)}</div></div></div>')
+        with details:
+            if st.button('Xem chi tiết', key=f'tm_hist_open_{a.action_id}', type='secondary',
                          icon=':material/arrow_forward:', icon_position='right'):
                 common.open_proposal(a.action_id)
+        with trace:
+            if st.button('Mở trace', key=f'tm_hist_trace_{a.action_id}', type='tertiary',
+                         disabled=not trace_id, icon=':material/receipt_long:'):
+                from ui.views.trace import QUERY_KEY
+                st.session_state[QUERY_KEY] = trace_id
+                common.go('trace')
 
 
 def _sessions(backend) -> None:
@@ -94,12 +103,13 @@ def _sessions(backend) -> None:
         return
     try:
         sessions = list_sessions(common.token())
-    except BackendError:
+    except BackendError as exc:
+        common.handle_error(exc)
         return
-    with ui.card('hist_sessions'):
-        ui.html(ui.card_head('Phiên làm việc', 'chat', sub='Các cuộc hội thoại với AI trong phiên đăng nhập này.'))
+    with kit.section_card('Phiên làm việc', 'Các cuộc hội thoại với AI trong phiên đăng nhập này.',
+                          key='history_sessions'):
         if not sessions:
-            ui.html(ui.empty('Chưa có phiên', 'Bắt đầu ở AI Workspace.'))
+            kit.empty_state('Chưa có phiên', 'Bắt đầu ở AI Workspace.', key='history_sessions_empty')
             return
         for s in sessions:
             name, btn = st.columns([4, 1.3], vertical_alignment='center')
@@ -116,8 +126,16 @@ def _sessions(backend) -> None:
 def render() -> None:
     actor = common.require_actor()
     backend = common.get_backend()
-    layout.page_header(actor, 'Lịch sử', 'Đề xuất đã được duyệt hoặc từ chối và các phiên làm việc với AI.',
-                       icon_name='history')
+    layout.page_header(
+        actor, 'Lịch sử', 'Các đề xuất đã xử lý và phiên AI Workspace.',
+        actions=[
+            {'label': 'AI Workspace', 'key': 'tm_history_workspace', 'type': 'primary',
+             'page': 'chat', 'icon': 'chat'},
+            {'label': 'ⓘ', 'key': 'tm_history_info', 'icon': 'info',
+             'popover': 'Lịch sử chỉ hiển thị đề xuất đã được quyết định. Tên người duyệt được giới hạn theo quyền '
+                        'hiển thị; dữ liệu chi tiết của từng quyết định có thể mở trong Trace & Audit.'},
+        ],
+    )
     try:
         res = backend.get_result_view(common.token())
     except BackendError as e:
@@ -125,23 +143,27 @@ def render() -> None:
         return
     items = decided(res.actions)
     _kpis(items)
-    ui.html('<div class="tm-header-gap"></div>')
-    with st.container(key='tm_stack_hist'):
+    with st.container(key='tm_history_stack'):
         left, right = st.columns([2.3, 1], gap='medium')
         with left:
-            head, pick = st.columns([2, 1], vertical_alignment='center')
-            with head:
-                ui.html(ui.card_head(f'Đề xuất đã xử lý ({len(items)})', 'history'))
-            with pick:
-                choice = st.selectbox('Lọc', list(FILTERS), format_func=FILTERS.get, key=FILTER_KEY,
-                                      label_visibility='collapsed')
-            shown = [av for av in items if choice == 'all' or _bucket(av) == choice]
-            if not shown:
-                ui.html(ui.empty('Chưa có đề xuất nào', 'Đề xuất được duyệt hoặc từ chối trong AI Workspace / '
-                                 'Phê duyệt sẽ được ghi vào đây.'))
-            for av in shown[:SHOWN]:
-                _row(av, actor)
-            if len(shown) > SHOWN:
-                st.caption(f'Hiển thị {SHOWN}/{len(shown)} đề xuất mới nhất — xem đầy đủ ở Trace & Audit.')
+            with kit.section_card('Hoạt động theo ngày', f'{len(items)} đề xuất đã xử lý.', key='history_feed'):
+                choice = st.selectbox('Lọc hoạt động', list(FILTERS), format_func=FILTERS.get, key=FILTER_KEY)
+                shown = [av for av in items if choice == 'all' or _bucket(av) == choice]
+                if not shown:
+                    kit.empty_state('Chưa có hoạt động phù hợp', 'Thay đổi bộ lọc để xem thêm.',
+                                    key='history_filtered_empty')
+                grouped: dict[str, list[ActionView]] = {}
+                for av in shown[:SHOWN]:
+                    when = max((approval.decided_at for approval in av.approvals),
+                               default=av.action.created_at)
+                    local_date = when.astimezone(common.BUSINESS_TIMEZONE).date()
+                    grouped.setdefault(local_date.strftime('%Y-%m-%d'), []).append(av)
+                for day, day_items in grouped.items():
+                    label = datetime.strptime(day, '%Y-%m-%d').strftime('%d/%m/%Y')
+                    with kit.section_card(label, key=f'history_day_{day}'):
+                        for av in day_items:
+                            _row(av, actor)
+                if len(shown) > SHOWN:
+                    st.caption(f'Hiển thị {SHOWN}/{len(shown)} hoạt động mới nhất.')
         with right:
             _sessions(backend)

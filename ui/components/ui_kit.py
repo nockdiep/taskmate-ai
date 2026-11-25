@@ -99,7 +99,13 @@ def page_header(title: str, subtitle: str | None = None, actions: Iterable[dict]
 
 def _action_button(a: dict) -> None:
     from ui.views import common
-    kwargs = {'key': a['key'], 'type': a.get('type', 'secondary'), 'width': 'stretch'}
+    if 'popover' in a:
+        with st.popover(a['label'], key=a['key'], help=a.get('help'),
+                        icon=f':material/{a.get("icon", "info")}:'):
+            st.markdown(a['popover'])
+        return
+    kwargs = {'key': a['key'], 'type': a.get('type', 'secondary'), 'width': 'stretch',
+              'disabled': a.get('disabled', False)}
     if a.get('icon'):
         kwargs['icon'] = f':material/{a["icon"]}:'
     if a.get('on_click') is not None:

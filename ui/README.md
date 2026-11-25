@@ -75,7 +75,7 @@ nhập/đổi project; project mà actor không còn là thành viên sẽ bị 
 
 - **Dashboard**: KPI danh mục dự án, bảng dự án (tìm kiếm, phân trang, tiến độ, thời hạn, trạng thái), tiến độ chung,
   xu hướng, dự án cần chú ý, đề xuất chờ duyệt, thao tác nhanh. Trạng thái dự án suy ra từ state group của Work Item
-  (Tạm dừng = không có việc đang làm và mọi việc còn mở nằm ở Backlog); thời hạn = hạn muộn nhất của Work Item chưa hủy.
+  (Chưa bắt đầu = không có việc đang làm và mọi việc còn mở nằm ở Backlog); thời hạn = hạn muộn nhất của Work Item chưa hủy.
 - **Chi tiết dự án** (nút "Xem chi tiết"): tab Tổng quan / Công việc / Thành viên / Hoạt động. Mở project khác sẽ đổi
   phiên sang project đó trước.
 - **AI Workspace**: phiên làm việc mới và phiên gần đây ở sidebar; banner chọn dự án giao task; cột "Bản nháp đề xuất"

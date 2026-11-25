@@ -4,6 +4,7 @@ from __future__ import annotations
 import streamlit as st
 
 from ui.demo_backend import BackendError
+from ui.components import ui_kit as kit
 from ui.project_reports import (
     ProjectReportDraft,
     ReportError,
@@ -19,6 +20,11 @@ _KIND_LABELS = {
     'Báo cáo tiến độ': 'PROGRESS_REPORT',
     'Biên bản rà soát tiến độ': 'MEETING_MINUTES',
 }
+GENERATE_REQUEST_KEY = 'tm_project_report_generate_requested'
+
+
+def _request_report_generation() -> None:
+    st.session_state[GENERATE_REQUEST_KEY] = True
 
 
 def _draft_key(actor) -> str:
@@ -46,34 +52,36 @@ def _cleanup_draft_widgets(actor) -> None:
 def _render_draft(backend, actor, draft: ProjectReportDraft) -> None:
     key = _draft_key(actor)
     draft_prefix = f'{key}_{draft.draft_id}'
-    ui.html(ui.note(
-        'Đây là bản nháp tự động từ ảnh chụp Plane, chưa phải biên bản của một cuộc họp đã diễn ra. '
-        'Hãy bổ sung người tham dự, nội dung trao đổi và chỉ ghi quyết định đã được xác nhận.',
-        'warn', 'alert'))
-    if not draft.source_read_complete:
-        st.warning('Nguồn Plane chưa đọc đầy đủ. Báo cáo giữ số liệu đã đọc và cảnh báo giới hạn; không nên coi là tổng số toàn project.')
-    title = st.text_input('Tiêu đề', value=draft.title, key=f'{draft_prefix}_title', max_chars=200)
-    body = st.text_area('Nội dung (có thể chỉnh sửa trước khi lưu)', value=draft.body, key=f'{draft_prefix}_body',
-                        height=520, max_chars=200_000)
-    confirmed = st.checkbox('Tôi đã kiểm tra, duyệt nội dung và đồng ý lưu bản này.',
-                            key=f'{draft_prefix}_confirmed')
-    save_col, cancel_col = st.columns([1, 1])
-    with save_col:
-        if st.button('Xác nhận duyệt và lưu', type='primary', disabled=not confirmed,
-                     key=f'{draft_prefix}_save'):
-            try:
-                report = backend.save_project_report(common.token(), draft, title=title, body=body, confirmed=confirmed)
-            except BackendError as exc:
-                common.handle_error(exc)
-            else:
+    with kit.section_card('Bản nháp cần xem lại', 'Chỉnh sửa và xác nhận trước khi lưu.', key='report_draft'):
+        ui.html(ui.note(
+            'Bản nháp được tổng hợp từ dữ liệu Plane tại thời điểm tạo; không đại diện cho cuộc họp đã diễn ra. '
+            'Xác nhận nội dung và quyết định trước khi lưu.',
+            'warn', 'alert'))
+        if not draft.source_read_complete:
+            st.warning('Nguồn Plane chưa đọc đầy đủ. Số liệu có thể chưa bao quát toàn bộ dự án.')
+        title = st.text_input('Tiêu đề', value=draft.title, key=f'{draft_prefix}_title', max_chars=200)
+        body = st.text_area('Nội dung (có thể chỉnh sửa trước khi lưu)', value=draft.body,
+                            key=f'{draft_prefix}_body', height=520, max_chars=200_000)
+        confirmed = st.checkbox('Tôi đã kiểm tra, duyệt nội dung và đồng ý lưu bản này.',
+                                key=f'{draft_prefix}_confirmed')
+        save_col, cancel_col = st.columns([1, 1])
+        with save_col:
+            if st.button('Xác nhận duyệt và lưu', type='primary', disabled=not confirmed,
+                         key=f'{draft_prefix}_save'):
+                try:
+                    report = backend.save_project_report(common.token(), draft, title=title, body=body,
+                                                         confirmed=confirmed)
+                except BackendError as exc:
+                    common.handle_error(exc)
+                else:
+                    _clear_draft(actor)
+                    st.session_state[f'tm_project_report_flash_{actor.project_id}_{actor.actor_id}'] = (
+                        f'Đã lưu “{report.title}”. Bản đã lưu có thể tải DOCX/PDF bên dưới.')
+                    st.rerun()
+        with cancel_col:
+            if st.button('Hủy bản nháp', key=f'{draft_prefix}_cancel'):
                 _clear_draft(actor)
-                st.session_state[f'tm_project_report_flash_{actor.project_id}_{actor.actor_id}'] = (
-                    f'Đã lưu “{report.title}”. Bản đã lưu có thể tải DOCX/PDF bên dưới.')
                 st.rerun()
-    with cancel_col:
-        if st.button('Hủy bản nháp', key=f'{draft_prefix}_cancel'):
-            _clear_draft(actor)
-            st.rerun()
 
 
 def _render_saved_report(backend, token: str, report) -> None:
@@ -107,8 +115,10 @@ def _render_saved_report(backend, token: str, report) -> None:
                                    mime='application/pdf', key=f'tm_report_pdf_{report.report_id}')
 
         if report.report_kind == 'MEETING_MINUTES':
-            st.caption('F02 chỉ chuyển các đầu việc/quyết định được ghi rõ là đã thống nhất thành đề xuất; '
-                       'các gợi ý trong báo cáo không tự trở thành quyết định.')
+            st.caption('Chỉ nội dung được ghi rõ là đã thống nhất mới có thể gửi thành đề xuất; gợi ý không tự thành quyết định.')
+            with st.popover('ⓘ Gửi biên bản vào AI Workspace', icon=':material/info:'):
+                st.markdown('Nội dung đã lưu được đưa qua bước phân tích biên bản; các đề xuất mới vẫn cần được xem lại '
+                            'và phê duyệt trước khi ghi lên Plane.')
             if st.button('Gửi biên bản đã lưu vào AI Workspace (F02)',
                          key=f'tm_report_f02_{report.report_id}'):
                 try:
@@ -125,13 +135,24 @@ def _render_saved_report(backend, token: str, report) -> None:
 def render() -> None:
     actor = common.require_actor()
     _cleanup_draft_widgets(actor)
-    layout.page_header(actor, 'Báo cáo & Biên bản', 'Tạo bản nháp từ Plane, chỉnh sửa và duyệt trước khi lưu.')
+    backend = common.get_backend()
+    is_live = common.backend_mode() == 'agent' and getattr(backend, 'plane_live', False)
+    layout.page_header(
+        actor, 'Báo cáo', 'Tạo, rà soát và lưu tài liệu tiến độ.',
+        actions=[
+            {'label': 'Tạo bản nháp', 'key': 'tm_report_create_header', 'type': 'primary',
+             'icon': 'description', 'on_click': _request_report_generation,
+             'disabled': not is_live or bool(st.session_state.get(_draft_key(actor)))},
+            {'label': 'ⓘ', 'key': 'tm_report_header_info', 'icon': 'info',
+             'popover': 'Bản nháp được tạo từ dữ liệu Plane READ, cần người dùng chỉnh sửa và xác nhận trước khi lưu. '
+                        'Biên bản chưa tự biến gợi ý thành quyết định; chỉ nội dung được xác nhận mới có thể gửi qua F02.'},
+        ],
+    )
     if common.backend_mode() != 'agent':
         st.info('Trang này tạo tài liệu từ dữ liệu Plane thật; hãy khởi chạy Agent UI live để sử dụng. '
                 'Bản demo không được dùng làm báo cáo thật.')
         return
 
-    backend = common.get_backend()
     if not getattr(backend, 'plane_live', False):
         st.warning('Báo cáo từ Plane chỉ khả dụng khi kết nối READ đang ở chế độ LIVE.')
         return
@@ -141,6 +162,11 @@ def render() -> None:
     flash = st.session_state.pop(flash_key, None)
     if flash:
         st.success(flash)
+    try:
+        reports = backend.list_project_reports(token)
+    except BackendError as exc:
+        common.handle_error(exc)
+        return
     draft_key = _draft_key(actor)
     draft = st.session_state.get(draft_key)
     if draft is not None and (not isinstance(draft, ProjectReportDraft)
@@ -149,12 +175,21 @@ def render() -> None:
         _cleanup_draft_widgets(actor)
         draft = None
 
+    with st.container(key='tm_report_kpis'):
+        col1, col2 = st.columns(2, gap='medium')
+        with col1:
+            kit.kpi_card('Tài liệu đã lưu', len(reports), hint='Báo cáo và biên bản của dự án')
+        with col2:
+            kit.kpi_card('Bản nháp cần duyệt', 1 if draft is not None else 0,
+                         hint='Chưa lưu, chỉ hiển thị trong phiên hiện tại',
+                         badge=('Cần xem lại', 'warning') if draft is not None else ('Không có', 'neutral'))
+
     if draft is None:
-        with st.form('tm_project_report_generate'):
-            label = st.selectbox('Loại tài liệu', list(_KIND_LABELS))
-            st.caption('Số liệu được tổng hợp từ Plane READ. Gợi ý được đánh dấu để thảo luận, không phải quyết định đã duyệt.')
-            generate = st.form_submit_button('Tạo bản nháp từ tiến độ hiện tại', type='primary')
-        if generate:
+        with kit.section_card('Tạo tài liệu', 'Chọn định dạng nội dung trước khi tạo bản nháp.',
+                              key='report_create'):
+            label = st.selectbox('Loại tài liệu', list(_KIND_LABELS), key='tm_report_kind')
+            st.caption('Số liệu lấy từ Plane. Gợi ý cần được xác nhận, chưa phải quyết định đã duyệt.')
+        if st.session_state.pop(GENERATE_REQUEST_KEY, False):
             try:
                 draft = backend.create_project_report_draft(token, _KIND_LABELS[label])
             except BackendError as exc:
@@ -167,15 +202,10 @@ def render() -> None:
     else:
         _render_draft(backend, actor, draft)
 
-    st.divider()
-    st.subheader('Tài liệu đã lưu')
-    try:
-        reports = backend.list_project_reports(token)
-    except BackendError as exc:
-        common.handle_error(exc)
-        return
-    if not reports:
-        st.caption('Chưa có báo cáo hoặc biên bản nào được lưu cho project này.')
-        return
-    for report in reports:
-        _render_saved_report(backend, token, report)
+    with kit.section_card('Tài liệu đã lưu', f'{len(reports)} báo cáo hoặc biên bản.', key='report_saved'):
+        if not reports:
+            kit.empty_state('Chưa có tài liệu đã lưu', 'Tạo bản nháp, chỉnh sửa và xác nhận để lưu.',
+                            key='saved_reports')
+        else:
+            for report in reports:
+                _render_saved_report(backend, token, report)

@@ -26,6 +26,7 @@ from shared.models import (
     UpdateWorkItemPayload,
     is_due_date_in_past,
 )
+from ui.components import ui_kit as kit
 from ui.demo_backend import BackendError, WorkItemsView
 from ui.services.text import fold
 from ui.views import common, layout
@@ -35,11 +36,17 @@ from ui.project_overview import today_clock, upcoming_due
 ALL = '__all__'
 NONE = '__none__'
 OP_KEY = 'tm_wi_op'
+ACTIVE_TAB_KEY = 'tm_wi_active_tab'
+LIST_TAB = 'Danh sách'
+FORMS_TAB = 'Đề xuất thay đổi'
 OPS = {'CREATE': 'CREATE', 'UPDATE': 'UPDATE', 'ASSIGN': 'ASSIGN', 'ATTACH_CYCLE': 'ATTACH_CYCLE'}
+OP_LABELS = {'CREATE': 'Tạo mới', 'UPDATE': 'Cập nhật', 'ASSIGN': 'Giao người phụ trách',
+             'ATTACH_CYCLE': 'Gắn Sprint'}
+PRIORITY_LABELS = {'urgent': 'Khẩn cấp', 'high': 'Cao', 'medium': 'Trung bình', 'low': 'Thấp'}
 MAX_ROWS = 100
 CHECK_LABEL = 'Kiểm tra payload'
 # Nhãn nút gửi (luôn khóa): ghi rõ "chưa khả dụng" để không ai hiểu nhầm là đã gửi.
-SUBMIT_LABEL = {op: f'Gửi đề xuất {op} (chưa khả dụng)' for op in OPS}
+SUBMIT_LABEL = {op: f'Gửi đề xuất: {OP_LABELS[op]} (chưa khả dụng)' for op in OPS}
 # Dependency cần xử lý ở giai đoạn tích hợp (hiển thị trên UI, đồng bộ với ui/README.md).
 DEPENDENCIES = {
     'CREATE': 'Entrypoint backend có cấu trúc nhận CreateWorkItemPayload (giữ description / acceptance_criteria) '
@@ -53,21 +60,41 @@ DEPENDENCIES = {
 # ----------------------------------------------------------------------------- danh sách
 
 def _filters(wi: WorkItemsView) -> tuple[str, str, str, str, str]:
-    c1, c2, c3, c4, c5 = st.columns([2.2, 1, 1.2, 1, 1])
-    q = c1.text_input('Tìm kiếm', key=common.WORK_ITEM_SEARCH_KEY, placeholder='Tìm theo ID hoặc tiêu đề…',
-                      label_visibility='collapsed')
+    c1, c2, c3, c4, c5 = st.columns([2.4, 1.3, 1.5, 1.4, 0.9], gap='small')
+    q = c1.text_input('Tìm theo mã hoặc tên…', key=common.WORK_ITEM_SEARCH_KEY)
     states = dict(wi.states)
     state = c2.selectbox('Trạng thái', [ALL, *states], key=common.WORK_ITEM_STATE_KEY,
-                         format_func=lambda x: 'Mọi trạng thái' if x == ALL else states[x])
+                         format_func=lambda x: 'Mọi trạng thái' if x == ALL else _state_label(states[x]))
     members = {mid: name for mid, name in wi.members.items()}
-    assignee = c3.selectbox('Người được giao', [ALL, NONE, *members], key=common.WORK_ITEM_ASSIGNEE_KEY,
+    assignee = c3.selectbox('Người phụ trách', [ALL, NONE, *members], key=common.WORK_ITEM_ASSIGNEE_KEY,
                             format_func=lambda x: {ALL: 'Mọi người', NONE: 'Chưa giao'}.get(x) or members[x])
     cycles = dict(wi.cycles)
-    cycle = c4.selectbox('Cycle', [ALL, NONE, *cycles], key=common.WORK_ITEM_CYCLE_KEY,
-                         format_func=lambda x: {ALL: 'Mọi cycle', NONE: 'Không cycle'}.get(x) or cycles[x])
-    prio = c5.selectbox('Priority', [ALL, *[p.value for p in Priority]], key=common.WORK_ITEM_PRIORITY_KEY,
-                        format_func=lambda x: 'Mọi priority' if x == ALL else x)
+    cycle = c4.selectbox('Sprint', [ALL, NONE, *cycles], key=common.WORK_ITEM_CYCLE_KEY,
+                         format_func=lambda x: {ALL: 'Mọi Sprint', NONE: 'Không gắn Sprint'}.get(x) or cycles[x])
+    with c5.popover('Bộ lọc khác', icon=':material/filter_list:', use_container_width=True):
+        prio = st.selectbox('Mức ưu tiên', [ALL, *[p.value for p in Priority]], key=common.WORK_ITEM_PRIORITY_KEY,
+                            format_func=lambda x: 'Mọi mức ưu tiên' if x == ALL else _priority_label(x))
     return q, state, assignee, cycle, prio
+
+
+def _priority_label(value: object) -> str:
+    key = getattr(value, 'value', value)
+    return PRIORITY_LABELS.get(str(key), str(key))
+
+
+def _state_label(value: str) -> str:
+    folded = fold(value)
+    if 'review' in folded:
+        return 'Đang review'
+    if any(token in folded for token in ('done', 'complete', 'closed')):
+        return 'Hoàn thành'
+    if 'not started' in folded or 'backlog' in folded or 'todo' in folded or 'to do' in folded:
+        return 'Chưa bắt đầu'
+    if any(token in folded for token in ('progress', 'doing', 'started')):
+        return 'Đang làm'
+    if 'unstarted' in folded:
+        return 'Chưa bắt đầu'
+    return value
 
 
 def _list_tab(wi: WorkItemsView) -> None:
@@ -102,26 +129,46 @@ def _list_tab(wi: WorkItemsView) -> None:
             closed = w.state_id in wi.done_state_ids
             overdue = bool(w.due_date and not closed and is_due_date_in_past(w.due_date, now=now))
             st_name = states.get(w.state_id or '', w.state_id or '—')
+            group = w.state_group
+            if group is None:
+                folded_state = fold(st_name)
+                group = ('completed' if closed else 'started' if 'progress' in folded_state or 'doing' in folded_state
+                         else 'unstarted')
+            status_key = kit.work_item_status(group, st_name, w.due_date, date.today())
+            status_label, status_tone = {
+                'not_started': ('Chưa bắt đầu', 'neutral'),
+                'in_progress': ('Đang làm', 'primary'),
+                'in_review': ('Đang review', 'warning'),
+                'done': ('Hoàn thành', 'success'),
+                'overdue': ('Quá hạn', 'danger'),
+            }.get(status_key, ('Chưa xác định', 'neutral'))
             labels = ' '.join(ui.badge(wi.labels.get(lid, lid), 'gray') for lid in w.label_ids[:3])
             who = ', '.join(wi.members.get(m, m) for m in w.assignee_ids)
             due = ui.esc(common.fmt_date(w.due_date))
             if overdue:
-                due = f'<span style="color:#C93338;font-weight:600">{due} · quá hạn</span>'
-            src = (ui.badge(f'Executor MOCK · {wi.created_by_action[w.work_item_id]}', 'violet')
-                   if w.work_item_id in wi.created_by_action else '<span class="tm-cell-muted">Seed</span>')
+                due = f'<span class="tm-overdue-date">{due}</span>'
+            src = (ui.badge('Tạo từ đề xuất', 'violet')
+                   if w.work_item_id in wi.created_by_action else '<span class="tm-cell-muted">Dữ liệu ban đầu</span>')
+            priority = (ui.badge(_priority_label(w.priority), 'gray') if w.priority else '')
             rows.append([
                 f'<span class="tm-cell-muted">{ui.esc(w.work_item_id)}</span>',
-                f'<div class="tm-cell-title">{ui.esc(w.title)}</div><div style="margin-top:.25rem">{labels}</div>',
-                ui.badge(st_name, 'green' if closed else ('blue' if 'progress' in fold(st_name) else 'gray'), dot=True),
-                ui.priority_badge(w.priority),
-                ui.esc(who) if who else ui.badge('Chưa giao', 'orange'),
+                f'<div class="tm-cell-title">{ui.esc(w.title)}</div><div class="tm-work-meta">'
+                f'{priority} {labels} {src}</div>',
+                kit.status_badge(status_label, status_tone),
+                ui.esc(who) if who else ui.esc('Chưa giao'),
+                '—',
                 ui.esc(cycles.get(w.cycle_id, w.cycle_id) if w.cycle_id else '—'),
-                due, src])
+                due])
         ui.html(f'<div class="tm-status-row" style="margin:.2rem 0 .6rem"><span>Hiển thị <b>{len(rows)}</b> / '
                 f'{len(items)} khớp bộ lọc · tổng <b>{len(wi.items)}</b> Work Item</span>'
                 f'<span>Nguồn <b>{ui.esc(wi.provenance)}</b></span></div>')
-        ui.html(ui.table(['ID', 'Tiêu đề', 'Trạng thái', 'Priority', 'Người được giao', 'Cycle', 'Hạn chót', 'Nguồn'],
-                         rows, empty_text='Không có Work Item khớp bộ lọc.'))
+        if not rows:
+            kit.empty_state('Không tìm thấy Work Item', 'Thử thay đổi trạng thái, người phụ trách, Sprint hoặc từ khóa.',
+                            key='work_items_filtered')
+        else:
+            with st.container(key='tm_work_items_table'):
+                ui.html(ui.table(['Mã', 'Tên', 'Trạng thái', 'Người phụ trách', 'Điểm', 'Sprint', 'Hạn'],
+                                 rows, empty_text='Không có Work Item khớp bộ lọc.'))
         if len(items) > MAX_ROWS:
             st.caption(f'Chỉ hiển thị {MAX_ROWS} dòng đầu — thu hẹp bộ lọc để xem thêm.')
 
@@ -134,11 +181,14 @@ def _clear_due_filter() -> None:
         st.session_state[key] = ALL
 
 
+def _show_forms() -> None:
+    st.session_state[ACTIVE_TAB_KEY] = FORMS_TAB
+
+
 # ----------------------------------------------------------------------------- form đề xuất
 
 def _preview(payload) -> None:
-    st.caption('Chỉ XEM TRƯỚC — chưa gửi, chưa tạo ProposedAction, không ghi gì. Payload hợp lệ theo Schema D0 '
-               'v1.2.0 (sẽ là `ProposedAction.payload` khi có entrypoint tích hợp):')
+    st.caption('Bản xem trước hợp lệ · chưa gửi và chưa ghi dữ liệu.')
     st.json(payload.model_dump(mode='json'))
 
 
@@ -148,15 +198,12 @@ def _validation_error(e: ValidationError) -> None:
 
 
 def _blocked_note(op: str) -> None:
-    """Trạng thái chưa khả dụng — luôn hiển thị cạnh form để không ai hiểu nhầm là đã gửi."""
-    extra = ''
-    if op == 'CREATE':
-        extra = (' Muốn tạo Work Item trong demo: mô tả yêu cầu cho Agent ở <b>AI Workspace</b> (F05), rồi bổ sung '
-                 'mô tả / tiêu chí chấp nhận bằng <b>Sửa đề xuất (EDIT)</b> ở Phê duyệt — đường EDIT gửi payload có '
-                 'cấu trúc nên giữ nguyên dữ liệu.')
-    ui.html(ui.note(f'<b>{ui.esc(op)} từ form chưa khả dụng (BLOCKED — chờ tích hợp).</b> Form chỉ kiểm tra và xem '
-                    f'trước payload — không gửi, không tạo đề xuất, không ghi gì.{extra}<br>'
-                    f'<b>Dependency:</b> {ui.esc(DEPENDENCIES[op])}', 'warn', 'alert'))
+    st.info(f'{OP_LABELS[op]}: chỉ kiểm tra và xem trước, chưa gửi đề xuất hoặc ghi dữ liệu.')
+    with st.popover('ⓘ Vì sao chưa gửi?', key=f'tm_wi_dependency_{op}', icon=':material/info:'):
+        st.markdown(f'**Trạng thái:** Chưa khả dụng cho gửi từ biểu mẫu.  \n'
+                    f'**Điều kiện tích hợp:** {DEPENDENCIES[op]}')
+        if op == 'CREATE':
+            st.markdown('Trong demo, có thể yêu cầu tạo task ở AI Workspace rồi chỉnh sửa đề xuất tại Phê duyệt.')
 
 
 def _buttons(op: str) -> bool:
@@ -164,7 +211,7 @@ def _buttons(op: str) -> bool:
     b1, b2 = st.columns(2)
     check = b1.form_submit_button(CHECK_LABEL, width='stretch')
     b2.form_submit_button(SUBMIT_LABEL[op], type='primary', width='stretch', disabled=True,
-                          help='Chưa có entrypoint backend có cấu trúc — xem Dependency bên dưới.')
+                          help='Tính năng gửi đề xuất từ biểu mẫu chưa khả dụng.')
     return check
 
 
@@ -191,13 +238,13 @@ def _create_form(wi: WorkItemsView) -> None:
         desc = st.text_area('Mô tả', key='tm_wi_c_desc')
         ac = st.text_area('Tiêu chí chấp nhận (mỗi dòng một tiêu chí)', key='tm_wi_c_ac')
         c1, c2 = st.columns(2)
-        prio = c1.selectbox('Priority', [NONE, *[p.value for p in Priority]], key='tm_wi_c_prio',
-                            format_func=lambda x: '(không đặt)' if x == NONE else x)
+        prio = c1.selectbox('Mức ưu tiên', [NONE, *[p.value for p in Priority]], key='tm_wi_c_prio',
+                            format_func=lambda x: '(không đặt)' if x == NONE else _priority_label(x))
         due = c2.date_input('Hạn chót', value=None, format='DD/MM/YYYY', key='tm_wi_c_due')
         assignee = c1.selectbox('Người được giao (tối đa 1 — D17)', [NONE, *members], key='tm_wi_c_assignee',
                                 format_func=lambda x: '(chưa giao)' if x == NONE else members[x])
-        cycle = c2.selectbox('Cycle', [NONE, *cycles], key='tm_wi_c_cycle',
-                             format_func=lambda x: '(không gắn Cycle)' if x == NONE else cycles[x])
+        cycle = c2.selectbox('Sprint', [NONE, *cycles], key='tm_wi_c_cycle',
+                             format_func=lambda x: '(không gắn Sprint)' if x == NONE else cycles[x])
         check = _buttons('CREATE')
     _blocked_note('CREATE')
     if not check:
@@ -217,8 +264,9 @@ def _update_form(wi: WorkItemsView) -> None:
     label_names = dict(wi.labels)
     with st.form('tm_wi_update_form', border=False):
         wid = st.selectbox('Work Item *', ids, format_func=lambda x: labels[x], key='tm_wi_u_item')
-        st.caption('Chỉ trường được tick mới nằm trong patch (trường không tick = giữ nguyên). UPDATE không có '
-                   'người được giao / Cycle — dùng ASSIGN / ATTACH_CYCLE (D28).')
+        with st.popover('ⓘ Quy tắc cập nhật', key='tm_wi_update_rules', icon=':material/info:'):
+            st.markdown('Chỉ trường được chọn mới nằm trong bản cập nhật; trường khác được giữ nguyên. Người phụ trách '
+                        'và Sprint có thao tác riêng ở biểu mẫu tương ứng.')
         c1, c2 = st.columns([1, 3])
         use_title = c1.checkbox('Sửa tiêu đề', key='tm_wi_u_use_title')
         title = c2.text_input('Tiêu đề mới', key='tm_wi_u_title')
@@ -226,13 +274,13 @@ def _update_form(wi: WorkItemsView) -> None:
         desc = c2.text_area('Mô tả mới (để trống = xóa)', key='tm_wi_u_desc')
         use_ac = c1.checkbox('Sửa tiêu chí', key='tm_wi_u_use_ac')
         ac = c2.text_area('Tiêu chí chấp nhận (mỗi dòng một tiêu chí; để trống = xóa)', key='tm_wi_u_ac')
-        use_prio = c1.checkbox('Sửa priority', key='tm_wi_u_use_prio')
-        prio = c2.selectbox('Priority mới', [NONE, *[p.value for p in Priority]], key='tm_wi_u_prio',
-                            format_func=lambda x: '(xóa priority)' if x == NONE else x)
+        use_prio = c1.checkbox('Sửa mức ưu tiên', key='tm_wi_u_use_prio')
+        prio = c2.selectbox('Mức ưu tiên mới', [NONE, *[p.value for p in Priority]], key='tm_wi_u_prio',
+                            format_func=lambda x: '(xóa mức ưu tiên)' if x == NONE else _priority_label(x))
         use_due = c1.checkbox('Sửa hạn chót', key='tm_wi_u_use_due')
         due = c2.date_input('Hạn chót mới (để trống = xóa)', value=None, format='DD/MM/YYYY', key='tm_wi_u_due')
-        use_labels = c1.checkbox('Sửa labels', key='tm_wi_u_use_labels')
-        lbls = c2.multiselect('Labels (để trống = bỏ hết)', list(label_names), key='tm_wi_u_labels',
+        use_labels = c1.checkbox('Sửa nhãn', key='tm_wi_u_use_labels')
+        lbls = c2.multiselect('Nhãn (để trống = bỏ hết)', list(label_names), key='tm_wi_u_labels',
                               format_func=lambda x: label_names[x])
         check = _buttons('UPDATE')
     _blocked_note('UPDATE')
@@ -270,8 +318,9 @@ def _assign_form(wi: WorkItemsView) -> None:
         wid = st.selectbox('Work Item *', ids, format_func=lambda x: labels[x], key='tm_wi_a_item')
         mid = st.selectbox('Giao cho (tối đa 1 người — D17) *', list(members), format_func=lambda x: members[x],
                            key='tm_wi_a_member')
-        st.caption('Gợi ý người (F03) chỉ xuất hiện khi Agent gọi F03 cho Work Item chưa giao trong AI Workspace. '
-                   'Không tự động giao việc.')
+        with st.popover('ⓘ Về gợi ý người phụ trách', key='tm_wi_assign_info', icon=':material/info:'):
+            st.markdown('Gợi ý người chỉ xuất hiện khi Agent kiểm tra Work Item chưa giao trong AI Workspace. '
+                        'Biểu mẫu không tự động giao việc.')
         check = _buttons('ASSIGN')
     _blocked_note('ASSIGN')
     if check:
@@ -285,12 +334,13 @@ def _cycle_form(wi: WorkItemsView) -> None:
     ids, labels = _item_options(wi)
     cycles = dict(wi.cycles)
     if not ids or not cycles:
-        st.info('Không có Work Item hoặc Cycle.')
+        st.info('Không có Work Item hoặc Sprint.')
         return
     with st.form('tm_wi_cycle_form', border=False):
         wid = st.selectbox('Work Item *', ids, format_func=lambda x: labels[x], key='tm_wi_y_item')
-        cid = st.selectbox('Cycle *', list(cycles), format_func=lambda x: cycles[x], key='tm_wi_y_cycle')
-        st.caption('Gắn Cycle cần Owner/role có thẩm quyền duyệt (§6.2).')
+        cid = st.selectbox('Sprint *', list(cycles), format_func=lambda x: cycles[x], key='tm_wi_y_cycle')
+        with st.popover('ⓘ Quyền gắn Sprint', key='tm_wi_cycle_info', icon=':material/info:'):
+            st.markdown('Thay đổi Sprint cần người có vai trò được phép duyệt.')
         check = _buttons('ATTACH_CYCLE')
     _blocked_note('ATTACH_CYCLE')
     if check:
@@ -301,14 +351,16 @@ def _cycle_form(wi: WorkItemsView) -> None:
 
 
 def _forms_tab(wi: WorkItemsView) -> None:
-    with ui.card('wi_forms'):
-        ui.html(ui.card_head('Đề xuất thay đổi Work Item', 'edit',
-                             sub='Form không ghi Plane. Khi tích hợp xong, mọi thay đổi là ProposedAction và phải '
-                                 'được phê duyệt theo quy trình dưới đây. Hiện tại: chỉ kiểm tra / xem trước payload.'))
-        ui.html(ui.steps([('Form', 'done'), ('ProposedAction', 'skip'), ('F07 validate', 'skip'),
-                          ('F06 phê duyệt', 'skip'), ('F07 revalidate', 'skip'), ('F08 Executor', 'skip'),
-                          ('Read-back', 'skip')]))
-        op = st.segmented_control('Thao tác', list(OPS), default='CREATE', key=OP_KEY,
+    with kit.section_card('Đề xuất thay đổi Work Item', 'Kiểm tra biểu mẫu trước khi tích hợp gửi đề xuất.',
+                          key='wi_forms'):
+        with st.popover('ⓘ Cách xử lý biểu mẫu', icon=':material/info:'):
+            st.markdown('Biểu mẫu hiện chỉ kiểm tra và xem trước; chưa tạo đề xuất, chưa ghi Plane. Khi backend hỗ trợ, '
+                        'các thay đổi cần qua kiểm tra quyền, phê duyệt, kiểm tra lại và xác nhận sau khi ghi.')
+            ui.html(ui.steps([('Biểu mẫu', 'done'), ('Đề xuất', 'skip'), ('Kiểm tra', 'skip'),
+                              ('Phê duyệt', 'skip'), ('Kiểm tra lại', 'skip'), ('Thực thi', 'skip'),
+                              ('Xác nhận', 'skip')]))
+        op = st.segmented_control('Thao tác', list(OPS), format_func=lambda x: OP_LABELS[x],
+                                  default='CREATE', key=OP_KEY,
                                   label_visibility='collapsed') or 'CREATE'
         {'CREATE': _create_form, 'UPDATE': _update_form, 'ASSIGN': _assign_form, 'ATTACH_CYCLE': _cycle_form}[op](wi)
 
@@ -316,8 +368,16 @@ def _forms_tab(wi: WorkItemsView) -> None:
 def render() -> None:
     actor = common.require_actor()
     plane_label = 'Plane live' if common.is_live_plane() else 'Plane MOCK'
-    layout.page_header(actor, 'Work Items', f'Danh sách Work Item của dự án ({plane_label}, chỉ đọc) và đề xuất thay đổi '
-                                             'qua quy trình phê duyệt.')
+    layout.page_header(
+        actor, 'Work Items', f'Công việc trong dự án · {plane_label}.',
+        actions=[
+            {'label': 'Đề xuất thay đổi', 'key': 'tm_wi_header_propose', 'type': 'primary',
+             'on_click': _show_forms, 'icon': 'edit'},
+            {'label': 'ⓘ', 'key': 'tm_wi_header_info', 'icon': 'info',
+             'popover': 'Danh sách chỉ đọc dữ liệu từ Plane. Các biểu mẫu chỉ kiểm tra payload; gửi đề xuất từ biểu mẫu '
+                        'chưa khả dụng vì backend chưa có entrypoint phù hợp. Mọi thay đổi vẫn cần đi qua phê duyệt.'},
+        ],
+    )
     try:
         wi = common.get_backend().get_work_items_view(common.token())
     except BackendError as e:
@@ -326,8 +386,9 @@ def render() -> None:
     if not wi.read_complete:
         ui.html(ui.note('<b>Dữ liệu Plane đọc chưa đầy đủ</b> (complete=false) — không kết luận Work Item “không có”.',
                         'warn', 'alert'))
-    t_list, t_forms = st.tabs([f'Danh sách ({len(wi.items)})', 'Đề xuất thay đổi'])
-    with t_list:
+    active_tab = st.segmented_control('Nội dung', [LIST_TAB, FORMS_TAB], key=ACTIVE_TAB_KEY,
+                                     default=LIST_TAB, label_visibility='collapsed')
+    if active_tab == LIST_TAB:
         _list_tab(wi)
-    with t_forms:
+    else:
         _forms_tab(wi)

@@ -150,6 +150,10 @@ DESC = 'Mô tả chi tiết: hướng dẫn từng bước cho khách demo.'
 AC = ['Có ảnh chụp từng bước', 'Có mục xử lý lỗi thường gặp']
 
 
+def _open_work_item_forms(at: AppTest) -> AppTest:
+    return next(b for b in at.button if b.label == 'Đề xuất thay đổi').click().run()
+
+
 def test_build_create_payload_keeps_description_and_acceptance_criteria():
     from ui.views.work_items import NONE, build_create_payload
     p = build_create_payload(title=' Viết tài liệu demo ', desc=f'  {DESC} ', ac=f'{AC[0]}\n\n  {AC[1]} \n',
@@ -164,7 +168,7 @@ def test_create_form_previews_full_payload_and_never_sends(backend):
     token = backend.login_sandbox(MEMBER, P)
     actions_before = dict(backend._state[P].actions)
     chat_before = backend.get_chat(token)
-    at = _view('work_items', token)
+    at = _open_work_item_forms(_view('work_items', token))
     at.text_input(key='tm_wi_c_title').set_value('Viết tài liệu hướng dẫn demo UI')
     at.text_area(key='tm_wi_c_desc').set_value(DESC)
     at.text_area(key='tm_wi_c_ac').set_value('\n'.join(AC))
@@ -178,7 +182,7 @@ def test_create_form_previews_full_payload_and_never_sends(backend):
     assert backend._state[P].actions == actions_before                       # không tạo ProposedAction
     assert backend.get_chat(token) == chat_before                            # không gửi câu chat ngầm
     assert backend._state[P].svc.store.write_calls == []
-    assert any('chưa khả dụng' in m and 'Dependency' in m for m in _texts(at.markdown))
+    assert any('chỉ kiểm tra và xem trước' in m for m in _texts(at.markdown))
 
 
 def test_work_items_view_never_converts_payload_to_chat():
@@ -215,13 +219,13 @@ def test_update_assign_cycle_forms_follow_schema_and_cannot_submit(backend):
     from ui.views.work_items import SUBMIT_LABEL
     token = backend.login_sandbox(OWNER, P)
     actions_before = dict(backend._state[P].actions)
-    at = _view('work_items', token)
+    at = _open_work_item_forms(_view('work_items', token))
     at.button_group(key='tm_wi_op').set_value('UPDATE').run()
     assert not at.exception
     update_widgets = [w for w in [*at.text_input, *at.text_area, *at.selectbox, *at.multiselect, *at.checkbox,
                                   *at.date_input] if (w.key or '').startswith('tm_wi_u_')]
     labels = ' '.join(w.label for w in update_widgets)
-    assert 'Tiêu đề mới' in labels and 'Priority mới' in labels and 'Labels' in labels
+    assert 'Tiêu đề mới' in labels and 'Mức ưu tiên mới' in labels and 'Nhãn' in labels
     assert 'Người được giao' not in labels and 'Cycle' not in labels       # D28: UPDATE không có assignee/cycle
     assert next(b for b in at.button if b.label == SUBMIT_LABEL['UPDATE']).disabled
     at.checkbox(key='tm_wi_u_use_prio').check()
@@ -236,7 +240,7 @@ def test_update_assign_cycle_forms_follow_schema_and_cannot_submit(backend):
         at.button_group(key='tm_wi_op').set_value(op).run()
         assert not at.exception
         assert next(b for b in at.button if b.label == SUBMIT_LABEL[op]).disabled
-        assert any('chưa khả dụng' in m and 'Dependency' in m for m in _texts(at.markdown))
+        assert any('chỉ kiểm tra và xem trước' in m for m in _texts(at.markdown))
         next(b for b in at.button if b.label == 'Kiểm tra payload').click().run()
         assert not at.exception and at.json                                   # xem trước được, không gửi
     assert backend._state[P].actions == actions_before
@@ -275,7 +279,7 @@ def test_settings_shows_mock_schema_and_pending_gates(backend):
     joined = ' '.join(_texts(at.markdown))
     assert 'MOCK' in joined and '1.2.0' in joined
     from ui.views.settings import GATES
-    assert joined.count('</span>PENDING GATE</span>') == len(GATES)      # mọi Gate đều PENDING
+    assert joined.count('Chờ xác minh') == len(GATES)                    # mọi Gate đều chờ bằng chứng thật
     assert '</span>PASS</span>' not in joined                            # không tự đánh dấu Gate PASS
     assert any(b.label == 'Reset dữ liệu demo' for b in at.button)       # reset chỉ ở Cài đặt demo
 

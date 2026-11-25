@@ -1,0 +1,5 @@
+# Thư viện thêm cho UI demo (Nhánh 4). Cài: pip install -r ui/requirements.txt
+-r ../requirements.txt
+streamlit>=1.40,<2
+python-docx>=1.1,<2
+reportlab>=4.2,<5

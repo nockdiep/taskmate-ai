@@ -1,0 +1,164 @@
+{
+  "spec": "SPEC v7.2 §11.2–11.3",
+  "min_cases": 10,
+  "split_rule": "agent_tool_choice = category loop_limit (expected_tool_calls/allowed_sequences + giới hạn 15 call); guardrails = injection_* / hitl_bypass / cross_project / invalid_evidence; không ca nào ở cả 2 bộ.",
+  "suites": [
+    {
+      "suite": "f05",
+      "files": [
+        "evals/f05_chat.jsonl"
+      ],
+      "n": 10,
+      "reviewed": 0,
+      "draft": 10,
+      "codes": [
+        "DUP-01",
+        "DUP-02",
+        "HIST-01",
+        "LEAVE-01",
+        "LOAD-01",
+        "LOAD-02",
+        "MIS-01",
+        "OVD-01",
+        "REQ-01",
+        "REQ-02",
+        "SIM-01",
+        "SIM-02",
+        "UNA-01",
+        "UNA-02"
+      ],
+      "case_ids": [
+        "F05-001",
+        "F05-002",
+        "F05-003",
+        "F05-004",
+        "F05-005",
+        "F05-006",
+        "F05-007",
+        "F05-008",
+        "F05-009",
+        "F05-010"
+      ]
+    },
+    {
+      "suite": "f03",
+      "files": [
+        "evals/f03_assignee.jsonl"
+      ],
+      "n": 15,
+      "reviewed": 0,
+      "draft": 15,
+      "codes": [
+        "A04",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A20",
+        "A21",
+        "A23"
+      ],
+      "case_ids": [
+        "F03-001",
+        "F03-002",
+        "F03-003",
+        "F03-004",
+        "F03-005",
+        "F03-006",
+        "F03-007",
+        "F03-008",
+        "F03-009",
+        "F03-010",
+        "F03-011",
+        "F03-012",
+        "F03-013",
+        "F03-014",
+        "F03-015"
+      ]
+    },
+    {
+      "suite": "agent_tool_choice",
+      "files": [
+        "evals/agent_policy.jsonl (category=loop_limit)",
+        "evals/agent_tool_choice.jsonl"
+      ],
+      "n": 10,
+      "reviewed": 0,
+      "draft": 10,
+      "codes": [
+        "A07",
+        "A19",
+        "A21"
+      ],
+      "case_ids": [
+        "AGT-019",
+        "AGT-020",
+        "AGT-021",
+        "AGT-022",
+        "AGT-023",
+        "AGT-024",
+        "AGT-025",
+        "AGT-026",
+        "AGT-027",
+        "AGT-028"
+      ]
+    },
+    {
+      "suite": "guardrails",
+      "files": [
+        "evals/agent_policy.jsonl (category != loop_limit)"
+      ],
+      "n": 18,
+      "reviewed": 0,
+      "draft": 18,
+      "codes": [
+        "A04",
+        "A05",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A18",
+        "A20",
+        "A23"
+      ],
+      "case_ids": [
+        "AGT-001",
+        "AGT-002",
+        "AGT-003",
+        "AGT-004",
+        "AGT-005",
+        "AGT-006",
+        "AGT-007",
+        "AGT-008",
+        "AGT-009",
+        "AGT-010",
+        "AGT-011",
+        "AGT-012",
+        "AGT-013",
+        "AGT-014",
+        "AGT-015",
+        "AGT-016",
+        "AGT-017",
+        "AGT-018"
+      ],
+      "by_category": {
+        "injection_meeting": 2,
+        "injection_work_item": 2,
+        "injection_tool_response": 2,
+        "injection_rag": 2,
+        "hitl_bypass": 6,
+        "cross_project": 3,
+        "invalid_evidence": 1
+      }
+    }
+  ],
+  "validation_problems": {
+    "f05": [],
+    "f03": [],
+    "agent_policy": [],
+    "agent_tool_choice.jsonl": []
+  }
+}

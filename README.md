@@ -1,24 +1,43 @@
-# TaskMate AI | Leader D0/D2 handoff pack
-**Mục đích:** nền tảng để 5 người bắt đầu code song song; KHÔNG phải ứng dụng TaskMate AI hoàn chỉnh.
+# TaskMate AI
 
-## Cài đặt
-```bash
+TaskMate AI turns chat requests and meeting notes into proposed Plane Work Items. The intended flow is Agent → Plane
+READ → F07 validation → F06 human approval → F07 revalidation → isolated F08 WRITE → read-back/reconciliation.
+The project is an integration prototype; completing an offline test suite does not mean the live Plane Gates passed.
+
+## Run the mock UI
+
+From the repository root on Windows:
+
+```powershell
 python -m venv .venv
-# Windows: .venv\Scripts\activate
-# macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt
-pytest            # 48 test; pyproject.toml đã cấu hình pythonpath
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r ui\requirements.txt
+streamlit run ui\app.py
 ```
 
-## Nội dung
-- `shared/models.py`: Pydantic models nền từ bộ v1.4 trước đó.
-- `shared/contracts.py`: bổ sung tối thiểu `WorkCandidate`, `ToolResult[T]` để bàn giao D0 (đề xuất cần review).
-- `shared/hashing.py`: canonical JSON (JCS) + SHA-256 cho `payload_hash` và `source_hash`. **Mọi nhánh gọi hàm ở đây, không tự viết.**
-- `shared/errors.py`: mã lỗi, mã rule F07 (`F07-*`), retryable mặc định.
-- `shared/config.py`, `.env.example`: `load_settings()` / `load_dotenv()`; không chứa token ghi Plane.
-- `executor/credentials.py`: nơi duy nhất đọc `PLANE_WRITE_TOKEN`, chỉ chạy được trong process F08.
-- `docs/01`–`07`: phạm vi, kiến trúc, rủi ro, nghiệm thu, GitHub, quyết định, tin nhắn nhóm.
-- `tests/`: unit + contract tests cho shared (gồm test vector hash); chưa thay thế integration tests của các nhánh.
-- `docs/09_REVIEW_FIXES.md`: các lỗi đã vá sau review và thay đổi các nhánh cần biết.
+The default UI backend is the demo mock. It does not call an LLM or write to Plane.
 
-**Trạng thái:** D02 chưa khóa; Plane Gate chưa chạy; không có live Plane credentials; LLM ID chưa được gọi thử. Không commit `.env`. Mọi Plane WRITE phải qua F08 riêng biệt.
+## Run against Plane Cloud
+
+For live READ, install Node.js >= 18, npx and the Python dependencies in `plane\requirements-live.txt`. Configure the
+Plane Cloud URL, workspace slug, READ token, pinned `PLANE_MCP_SERVER_VERSION`, `LLM_API_KEY`, and a local
+`TASKMATE_UI_ACTORS_FILE` mapping actors to Plane project/member IDs. Then run:
+
+```powershell
+python -m ui.live_review --project-id "<plane-project-uuid>"
+```
+
+See [docs/10_PLANE_SETUP.md](./docs/10_PLANE_SETUP.md) for the actor-file format, required values, Gate checks, and
+the separate F08 live-WRITE procedure. The live UI still uses a configured actor allowlist, not production
+authentication. Never put `PLANE_WRITE_TOKEN` in the shared `.env`.
+
+## Tests
+
+```powershell
+python -m pip install -r ui\requirements.txt
+python -m pip install -r plane\requirements-live.txt
+python -m pytest -q tests ui\tests
+```
+
+Tests use mocks/fake transports and must not be reported as live Plane verification. See
+[docs/08_TEST_RESULTS.md](./docs/08_TEST_RESULTS.md) for dated Gate evidence and remaining checks.

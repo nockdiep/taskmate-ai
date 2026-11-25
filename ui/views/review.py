@@ -17,6 +17,7 @@ from shared.models import (
     ReviewDecisionInput,
     ReviewDecisionItem,
 )
+from ui.components.proposal_card import render_fields
 from ui.demo_backend import ActionView, BackendError, EditOptions, ReviewGroup
 from ui.views import common
 from ui.views import ui_kit as ui
@@ -230,15 +231,8 @@ def _field_rows(av: ActionView, opts: EditOptions) -> list[tuple[str, str, str]]
 
 
 def _render_field_table(av: ActionView, opts: EditOptions) -> None:
-    rows = ''.join(
-        f'<tr><td>{ui.esc(label)}</td><td class="tm-review-current">{ui.esc(current)}</td>'
-        f'<td><strong>{ui.esc(after)}</strong></td></tr>'
-        for label, current, after in _field_rows(av, opts)
-    )
-    ui.html(
-        '<table class="tm-review-fields"><thead><tr><th>Trường</th><th>Hiện tại</th>'
-        f'<th>Sau khi duyệt</th></tr></thead><tbody>{rows}</tbody></table>'
-    )
+    del opts
+    render_fields(av, comparison=True)
 
 
 def _selected_candidates(av: ActionView):

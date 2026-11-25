@@ -136,7 +136,7 @@ def test_session_proposal_views_need_no_plane_read_and_follow_durable_status(bac
     assert b.session_proposal_views(other_session) == []
 
 
-def test_chat_page_renders_workspace_draft_without_result_view_and_reads_review_options_once(agent_ui):
+def test_chat_page_renders_workspace_proposal_without_result_view(agent_ui):
     from ui.views import common
     b = common.get_backend()
     tok, _ = _propose(b)
@@ -144,8 +144,14 @@ def test_chat_page_renders_workspace_draft_without_result_view_and_reads_review_
     b.get_result_view = lambda *_a, **_k: pytest.fail('AI Workspace không được dựng result view (đọc Plane)')
     chat = _view('chat', tok)
     assert not chat.exception
-    assert any('tm-sum__title' in m.value for m in chat.markdown)           # thẻ đề xuất vẫn hiển thị
-    assert plane.calls == {'list_members': 1, 'list_cycles': 1}             # F06 panel cần roster cho quyền và form sửa
+    assert any('Tạo Work Item' in m.value for m in chat.markdown)           # thẻ đề xuất vẫn hiển thị
+    assert plane.calls == {
+        'list_members': 3,
+        'list_cycles': 3,
+        'list_labels': 1,
+        'list_states': 1,
+        'search_work_items': 1,
+    }                                                                       # panel đề xuất + ngữ cảnh người phụ trách
 
 
 def test_dashboard_page_uses_one_plane_read_per_list(agent_ui):

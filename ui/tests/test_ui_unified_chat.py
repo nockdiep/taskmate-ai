@@ -347,13 +347,14 @@ def test_workspace_has_one_chat_input_and_meeting_rerun_does_not_resubmit(agent_
     assert len(view.chat_input) == 1 and len(view.text_area) == 0 and len(view.button_group) == 0  # không mode/tab/form
     view.chat_input[0].set_value(meeting_text()).run()
     assert not view.exception
-    assert any('Đã lập 3 đề xuất' in m.value for m in view.markdown)
+    assert sum('<table class="tm-proposal-fields' in m.value for m in view.markdown) == 3
+    assert any('Chưa có gì được ghi vào Plane' in m.value for m in view.markdown)
     view.run()                                                       # rerun: không gửi lại tin nhắn
     view.run()
     assert not view.exception
     assert len(b._threads) == 1 and len(b.session_proposal_ids(tok)) == 3
     assert [m['role'] for m in b.get_chat(tok)] == ['USER', 'ASSISTANT']
-    assert sum('tm-sum__title' in m.value for m in view.markdown) == 3      # thẻ đề xuất từ dữ liệu có cấu trúc
+    assert sum('<table class="tm-proposal-fields' in m.value for m in view.markdown) == 3  # thẻ có cấu trúc
 
 
 def test_pending_question_switches_input_to_reply_mode(agent_ui):
@@ -367,10 +368,10 @@ def test_pending_question_switches_input_to_reply_mode(agent_ui):
     view = st_testing.AppTest.from_function(_render_chat, default_timeout=30)
     view.session_state[common.TOKEN_KEY] = tok
     view.run()
-    assert view.chat_input[0].placeholder == chat.PROMPT_NEW
+    assert view.chat_input[0].placeholder == 'Ví dụ: Giao MS-27 cho Tùng và đưa vào Sprint 13'
     view.chat_input[0].set_value('Làm cái đó giúp tôi').run()
     assert view.chat_input[0].placeholder == chat.PROMPT_REPLY
     assert any(btn.label == 'Hủy câu hỏi' for btn in view.button)
     view.chat_input[0].set_value(f'Tạo task "{TITLE}"').run()
-    assert not view.exception and view.chat_input[0].placeholder == chat.PROMPT_NEW
+    assert not view.exception and view.chat_input[0].placeholder == 'Ví dụ: Giao MS-27 cho Tùng và đưa vào Sprint 13'
     assert len(agent_ui['b']._threads) == 1 and len(agent_ui['b'].session_proposal_ids(tok)) == 1

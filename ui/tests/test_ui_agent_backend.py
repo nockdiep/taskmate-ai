@@ -590,13 +590,15 @@ def test_streamlit_pages_render_against_agent_backend(agent_ui):
     chat = _view('chat', tok)
     chat.chat_input[0].set_value(f'Tạo task "{TITLE}"').run()
     assert not chat.exception
-    assert any('chờ phê duyệt' in m.value for m in chat.markdown)
+    rendered = ' '.join(m.value for m in chat.markdown)
+    assert 'Chưa có gì được ghi vào Plane' in rendered
+    assert 'Kiểm tra hợp lệ' in rendered
     # Prompt hiển thị tạm trước lời gọi Agent được rerun thay bằng transcript — không nhân đôi.
     assert sum(TITLE in m.value for msg in chat.chat_message if msg.name == 'user' for m in msg.markdown) == 1
     assert [m['role'] for m in b.get_chat(tok)] == ['USER', 'ASSISTANT']
     aid = b.session_proposal_ids(tok)[0]
     chat = _view('chat', tok)
-    assert any('tm-sum__title' in m.value for m in chat.markdown)                   # thẻ đề xuất từ dữ liệu thật
+    assert any('Tạo Work Item' in m.value for m in chat.markdown)                   # thẻ đề xuất từ dữ liệu thật
 
     for page in ('dashboard', 'review', 'trace', 'work_items', 'settings'):
         v = _view(page, tok)

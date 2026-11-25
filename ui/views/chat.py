@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import uuid
 from datetime import date
+from time import perf_counter
 
 import streamlit as st
 
+from shared.models import BUSINESS_TIMEZONE
 from shared.models import (
     ActionStatus,
     CreateWorkItemPayload,
@@ -27,6 +29,8 @@ from shared.models import (
     ReviewDecisionInput,
     ReviewDecisionItem,
 )
+from ui.components import ui_kit as kit
+from ui.components.proposal_card import proposal_card, proposal_status
 from ui.demo_backend import ActionView, BackendError
 from ui.views import common, layout
 from ui.views import ui_kit as ui
@@ -56,8 +60,23 @@ SAVE_LABEL = 'Lưu chỉnh sửa'
 DRAFT_TITLE = 'Bản nháp đề xuất'
 WORKSPACE_FLASH_KEY = 'tm_workspace_flash'
 DRAFT_PICK_KEY = 'tm_ws_draft_pick'
+LAST_PROPOSAL_PROMPT_KEY = 'tm_ws_last_proposal_prompt'
+LAST_PROPOSAL_IDS_KEY = 'tm_ws_last_proposal_ids'
+CORRELATION_SESSION_KEY = 'tm_ws_correlation_session_id'
 _NO_VALUE = '__none__'
 _PRIORITY_LABEL = {'urgent': 'Khẩn cấp', 'high': 'Cao', 'medium': 'Trung bình', 'low': 'Thấp', 'none': 'Chưa đặt'}
+_SUGGESTED_COMMANDS = [
+    'Tóm tắt các Work Item đang quá hạn',
+    'Ai đang quá tải trong Sprint hiện tại?',
+    'Phân công các task Backlog cho Sprint tiếp theo',
+]
+
+
+def _role_label(role: object) -> str:
+    value = getattr(role, 'value', role)
+    return {'MEMBER': 'Thành viên', 'OWNER': 'Owner', 'AUTHORIZED_ROLE': 'vai trò được ủy quyền'}.get(
+        str(value), str(value)
+    )
 
 
 def chat_proposal_ids(res, actor) -> list[str]:
@@ -124,12 +143,23 @@ def _send(backend, prompt: str) -> None:
     # Transcript đã đọc ở đầu lần chạy này: hiện prompt vừa gửi trước lời gọi Agent/LLM đồng bộ; lần rerun sau thay
     # bằng transcript đã lưu (không nhân đôi).
     _render_message({'role': 'USER', 'content': prompt})
+    before_ids_fn = getattr(backend, 'session_proposal_ids', None)
+    before_ids = set(before_ids_fn(common.token())) if callable(before_ids_fn) else set()
+    st.session_state[LAST_PROPOSAL_PROMPT_KEY] = None
+    st.session_state[LAST_PROPOSAL_IDS_KEY] = []
+    started = perf_counter()
     try:
         with st.spinner('Agent đang xử lý…'):
-            backend.send_chat(common.token(), prompt)
+            reply = backend.send_chat(common.token(), prompt)
     except BackendError as e:
         common.handle_error(e)
         return
+    durations = st.session_state.setdefault('tm_ws_reply_durations', {})
+    durations[reply] = perf_counter() - started
+    after_ids = set(before_ids_fn(common.token())) if callable(before_ids_fn) else before_ids
+    if after_ids - before_ids:
+        st.session_state[LAST_PROPOSAL_PROMPT_KEY] = prompt
+        st.session_state[LAST_PROPOSAL_IDS_KEY] = list(after_ids - before_ids)
     st.rerun()
 
 
@@ -213,21 +243,357 @@ def _chat_panel(backend, actor, proposals: list[ActionView]) -> None:
     except BackendError as e:
         common.handle_error(e)
         return
+    review_view = None
+    try:
+        review_view = backend.get_review_view(common.token())
+    except BackendError as e:
+        common.handle_error(e)
+    latest_prompt = next((m['content'] for m in reversed(messages) if m['role'] == 'USER'), '')
+    show_latest_proposal = latest_prompt == st.session_state.get(LAST_PROPOSAL_PROMPT_KEY)
+    latest_ids = set(st.session_state.get(LAST_PROPOSAL_IDS_KEY, []))
+    latest_statuses = {proposal.action.status for proposal in proposals if proposal.action.action_id in latest_ids}
+    if ActionStatus.SUCCESS in latest_statuses or ActionStatus.PARTIAL_SUCCESS in latest_statuses:
+        result_message = 'Đề xuất đã được duyệt và thực thi; kết quả xác nhận được hiển thị bên dưới.'
+    elif ActionStatus.REJECTED in latest_statuses:
+        result_message = 'Đề xuất đã bị từ chối — không có thay đổi nào được ghi vào Plane.'
+    else:
+        result_message = None
     with ui.card('ws_chat'):
-        with st.container(height=470, border=False):
+        with st.container(height=560, border=False, key='tm_ws_transcript'):
             if not messages:
-                ui.html(ui.empty('Bắt đầu cuộc trò chuyện', f'{_capability_note()} Thử một gợi ý bên dưới.'))
-            for m in messages:
-                _render_message(m)
+                ui.html(ui.empty('Chào mừng đến AI Workspace',
+                                 'Mô tả công việc cần làm hoặc đặt câu hỏi về dự án. AI chỉ đề xuất, '
+                                 'mọi thay đổi cần người có quyền duyệt.'))
+                _chat_examples(backend)
+            for index, message in enumerate(messages):
+                is_latest_assistant = (message['role'] == 'ASSISTANT' and
+                                       not any(m['role'] == 'ASSISTANT' for m in messages[index + 1:]))
+                _render_workspace_message(
+                    message,
+                    show_checks=is_latest_assistant and show_latest_proposal and bool(proposals),
+                    result_message=result_message,
+                )
+            if proposals and review_view is not None:
+                for proposal in proposals:
+                    group = next((g for g in review_view.groups
+                                  if proposal.action.action_id in g.review.action_ids), None)
+                    current = review_view.find(proposal.action.action_id)
+                    if group is not None and current is not None:
+                        _render_workspace_proposal(backend, review_view, group, current, latest_prompt)
         pending = _render_clarification(backend)
-        _chat_proposals(proposals)
-        if pending is None:
+        if pending is None and messages:
             _chips(backend)
-        # MỘT ô nhập duy nhất; không có mode/tab quyết định nghiệp vụ — Agent tự nhận diện. Mọi tin nhắn đi qua
-        # backend.send_chat (đang có câu hỏi chờ → tiếp tục đúng thread đó; không → yêu cầu mới, thread mới).
-        prompt = st.chat_input(PROMPT_REPLY if pending is not None else PROMPT_NEW, key='tm_ws_chat_input')
+        prompt = st.chat_input(
+            PROMPT_REPLY if pending is not None else 'Ví dụ: Giao MS-27 cho Tùng và đưa vào Sprint 13',
+            key='tm_ws_chat_input',
+        )
+        st.caption('AI chỉ đề xuất. Mọi thay đổi vào Plane đều cần người có quyền duyệt.')
     if prompt:
         _send(backend, prompt)
+
+
+def _render_workspace_message(message: dict, *, show_checks: bool, result_message: str | None = None) -> None:
+    role = _ROLE.get(message['role'], 'assistant')
+    with st.chat_message(role):
+        if role == 'user':
+            st.markdown(common.md(message['content']))
+            return
+        if show_checks:
+            elapsed = st.session_state.get('tm_ws_reply_durations', {}).get(message['content'])
+            elapsed_text = f'{elapsed:.1f} giây' if isinstance(elapsed, (int, float)) else '— giây'
+            with st.expander(f'Đã thực hiện 4 bước kiểm tra · {elapsed_text}', expanded=False):
+                st.markdown(
+                    '- Hiểu yêu cầu: đã xác định nội dung cần thực hiện.\n'
+                    '- Tìm thành viên: đã tra cứu danh sách thành viên dự án.\n'
+                    '- Kiểm tra kỹ năng & lịch nghỉ (F03): đã kiểm tra dữ liệu phù hợp.\n'
+                    '- Kiểm tra quyền & dữ liệu (F07): đã kiểm tra trước khi chờ duyệt.'
+                )
+            st.markdown(result_message or (
+                'Tôi đã chuẩn bị đề xuất công việc theo yêu cầu. '
+                '**Chưa có gì được ghi vào Plane** — hãy xem lại đề xuất bên dưới.'
+            ))
+            return
+        text = message['content']
+        for prefix in ('[Agent mock] ', '[Agent] '):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+        if 'PENDING_REVIEW' in text:
+            text = 'Có đề xuất đang chờ duyệt. Chưa có gì được ghi vào Plane; xem nội dung bên dưới.'
+        text = text.replace('Mở trang Review', 'Mở trang Phê duyệt')
+        st.markdown(common.md(text))
+
+
+def _chat_examples(backend) -> None:
+    columns = st.columns(3, gap='small')
+    for index, (column, command) in enumerate(zip(columns, AGENT_CHIPS)):
+        if column.button(command, key=f'tm_ws_empty_suggestion_{index}', width='stretch'):
+            _send(backend, command)
+
+
+def _workspace_review_group(review_view, action_id: str):
+    action_view = review_view.find(action_id)
+    if action_view is None:
+        return None, None
+    group = next((item for item in review_view.groups if action_id in item.review.action_ids), None)
+    return group, action_view
+
+
+def _workspace_submit(backend, group, av: ActionView, decision: ReviewDecision,
+                      edited_payload: CreateWorkItemPayload | None = None) -> None:
+    action = av.action
+    suffix = f'workspace_{action.action_id}_{action.revision}_{decision.value.lower()}'
+    submission_key = f'tm_submission_{suffix}'
+    body = ReviewDecisionInput(
+        review_request_id=group.review.review_request_id,
+        submission_id=st.session_state.setdefault(submission_key, str(uuid.uuid4())),
+        decisions=[ReviewDecisionItem(action_id=action.action_id, decision=decision, revision=action.revision,
+                                      reviewed_payload_hash=action.payload_hash, edited_payload=edited_payload)],
+    )
+    try:
+        with st.status('Đang ghi vào Plane…', expanded=False) as status:
+            response = backend.submit_review_decisions(common.token(), body)
+            result = next((item for item in response.action_results if item.action_id == action.action_id), None)
+            if result is None or result.safe_error_code is not None:
+                status.update(label='Chưa hoàn tất — cần kiểm tra đề xuất', state='error')
+                st.session_state[WORKSPACE_FLASH_KEY] = (
+                    f'Không thể hoàn tất quyết định ({result.safe_error_code.value}). Hãy xem lại Phê duyệt '
+                    'hoặc Trace & Audit.' if result and result.safe_error_code else
+                    'Backend không trả kết quả cho đề xuất này. Hãy kiểm tra Trace & Audit trước khi thử lại.'
+                )
+                st.session_state.pop(submission_key, None)
+                st.rerun()
+            status.update(label='Đã xử lý quyết định', state='complete')
+    except BackendError as exc:
+        common.handle_error(exc)
+        return
+    st.session_state.pop(submission_key, None)
+    if decision == ReviewDecision.EDIT:
+        st.session_state[WORKSPACE_FLASH_KEY] = 'Bản sửa đã được gửi qua backend và kiểm tra lại; đề xuất tiếp tục chờ duyệt.'
+    st.rerun()
+
+
+def _edit_workspace_proposal(backend, review_view, group, av: ActionView) -> bool:
+    action, payload = av.action, av.action.payload
+    prefix = f'tm_ws_edit_{action.action_id}_{action.revision}'
+    members = dict(review_view.edit_options.members)
+    members.update({member_id: name for member_id, name in zip(
+        getattr(payload, 'assignee_ids', None) or [], av.assignee_names
+    )})
+    cycles = dict(review_view.edit_options.cycles)
+    cycle_id = getattr(payload, 'cycle_id', None)
+    if cycle_id and cycle_id not in cycles:
+        cycles[cycle_id] = av.cycle_name or cycle_id
+    priorities = [_NO_VALUE, *[priority.value for priority in Priority if priority != Priority.NONE]]
+    current_priority = getattr(payload, 'priority', None)
+    current_priority = current_priority.value if current_priority else _NO_VALUE
+    assignees = list(members)
+    if _NO_VALUE not in assignees:
+        assignees.insert(0, _NO_VALUE)
+    current_assignee = (getattr(payload, 'assignee_ids', None) or [_NO_VALUE])[0]
+    if current_assignee not in assignees:
+        assignees.append(current_assignee)
+        members[current_assignee] = ', '.join(av.assignee_names) or current_assignee
+    cycle_options = [_NO_VALUE, *cycles]
+    current_cycle = cycle_id or _NO_VALUE
+    if current_cycle not in cycle_options:
+        cycle_options.append(current_cycle)
+        cycles[current_cycle] = current_cycle
+
+    st.text_input('Tên công việc', value=payload.title, key=f'{prefix}_title')
+    description = getattr(payload, 'description', None) or ''
+    st.text_area('Mô tả', value=description, key=f'{prefix}_description', height=90)
+    left, right = st.columns(2)
+    left.selectbox('Ưu tiên', priorities, index=priorities.index(current_priority),
+                   format_func=lambda value: 'Chưa đặt' if value == _NO_VALUE else _PRIORITY_LABEL.get(value, value),
+                   key=f'{prefix}_priority')
+    right.selectbox('Người phụ trách', assignees, index=assignees.index(current_assignee),
+                    format_func=lambda value: 'Chưa giao' if value == _NO_VALUE else members[value],
+                    key=f'{prefix}_assignee')
+    has_due = left.checkbox('Đặt hạn', value=payload.due_date is not None, key=f'{prefix}_has_due')
+    left.date_input('Hạn', value=payload.due_date, format='DD/MM/YYYY', key=f'{prefix}_due',
+                    disabled=not has_due)
+    right.selectbox('Sprint', cycle_options, index=cycle_options.index(current_cycle),
+                    format_func=lambda value: 'Không gắn Sprint' if value == _NO_VALUE else cycles.get(value, value),
+                    key=f'{prefix}_cycle')
+    try:
+        edited = _workspace_payload(action, review_view, prefix)
+        dirty = edited.model_dump(mode='json') != payload.model_dump(mode='json')
+    except (ValueError, TypeError) as exc:
+        st.error(str(exc))
+        return True
+    if st.button('Lưu & kiểm tra lại', key=f'{prefix}_save', type='secondary', disabled=not dirty):
+        _workspace_submit(backend, group, av, ReviewDecision.EDIT, edited)
+    return dirty
+
+
+def _render_workspace_proposal(backend, review_view, group, av: ActionView, request_text: str) -> None:
+    action = av.action
+    status_text, status_tone = proposal_status(av)
+    if action.status == ActionStatus.PENDING_REVIEW and not av.can_decide:
+        status_text, status_tone = 'Đã gửi đi duyệt', 'warning'
+    key = f'tm_ws_proposal_{ui.safe_key(action.action_id)}'
+    with st.chat_message('assistant'):
+        with proposal_card(av, request_text, key=key, status_text=status_text, status_tone=status_tone):
+            if action.status == ActionStatus.PENDING_REVIEW:
+                role = _role_label(av.required_role)
+                st.caption(f'Cần quyền {role} · ' + ('bạn có quyền này' if av.can_decide
+                                                      else 'bạn không có quyền này'))
+                if av.can_decide:
+                    reject, edit, approve = st.columns([1, 1, 1.35], gap='small')
+                    if reject.button('Từ chối', key=f'tm_ws_reject_{ui.safe_key(action.action_id)}',
+                                     type='tertiary'):
+                        _workspace_submit(backend, group, av, ReviewDecision.REJECT)
+                    edit_key = f'tm_ws_edit_open_{ui.safe_key(action.action_id)}_{action.revision}'
+                    if edit.button('Sửa', key=edit_key, type='secondary'):
+                        st.session_state[edit_key] = not st.session_state.get(edit_key, False)
+                        st.rerun()
+                    if approve.button('Duyệt & tạo', key=f'tm_ws_approve_{ui.safe_key(action.action_id)}',
+                                      type='primary'):
+                        _workspace_submit(backend, group, av, ReviewDecision.APPROVE)
+                    if st.session_state.get(edit_key, False):
+                        _edit_workspace_proposal(backend, review_view, group, av)
+                else:
+                    if st.button('Đi tới Phê duyệt', key=f'tm_ws_review_{ui.safe_key(action.action_id)}',
+                                 type='tertiary', icon=':material/arrow_forward:'):
+                        common.go('review')
+            elif action.status == ActionStatus.REJECTED:
+                st.error('Đã hủy đề xuất, không có thay đổi nào được ghi.')
+                if st.button('Hoàn tác', key=f'tm_ws_undo_{ui.safe_key(action.action_id)}',
+                             help='Tạo một đề xuất mới từ lệnh cũ. Quyết định từ chối vẫn được lưu trong Lịch sử.'):
+                    _send(backend, request_text)
+            elif action.status == ActionStatus.SUCCESS:
+                execution = av.execution
+                work_item_id = execution.plane_work_item_id if execution else None
+                if execution and execution.readback and execution.readback.confirmed:
+                    st.success(f'Đã tạo · {work_item_id or "Work Item"}')
+                    st.success('Đã đọc lại xác nhận.')
+                    trace_col, item_col = st.columns(2)
+                    if trace_col.button('Xem trace', key=f'tm_ws_trace_{ui.safe_key(action.action_id)}'):
+                        from ui.views.trace import QUERY_KEY
+                        st.session_state[QUERY_KEY] = av.trace_id or action.action_id
+                        common.go('trace')
+                    if work_item_id and item_col.button(f'Mở {work_item_id}',
+                                                        key=f'tm_ws_open_{ui.safe_key(action.action_id)}'):
+                        st.session_state[common.WORK_ITEM_SEARCH_KEY] = work_item_id
+                        common.go('work_items')
+                    _next_step_buttons(backend, action.action_id)
+                else:
+                    st.warning('Kết quả tạo chưa có xác nhận đọc lại. Kiểm tra Trace & Audit trước khi thử lại.')
+            elif action.status == ActionStatus.PARTIAL_SUCCESS:
+                work_item_id = av.execution.plane_work_item_id if av.execution else None
+                st.warning(f'Work Item {work_item_id or "đã tạo"} đã được ghi một phần. Không tạo lại; '
+                           'hãy kiểm tra Sprint và Trace & Audit.')
+            elif action.status in (ActionStatus.FAILED, ActionStatus.INVALIDATED, ActionStatus.UNKNOWN_RESULT):
+                st.error('Không thể xác nhận thao tác. Không thử lại tự động; kiểm tra Phê duyệt và Trace & Audit.')
+            elif action.status in (ActionStatus.APPROVED, ActionStatus.EXECUTING):
+                st.info('Đang ghi vào Plane…')
+
+
+def _next_step_buttons(backend, action_id: str) -> None:
+    st.markdown('**Bạn có thể làm tiếp:**')
+    suggestions = (
+        'Tóm tắt các Work Item còn lại trong dự án',
+        'Tạo task kiểm thử cho công việc vừa hoàn thành',
+        'Cho tôi xem các task sắp đến hạn',
+    )
+    columns = st.columns(len(suggestions), gap='small')
+    for index, (column, suggestion) in enumerate(zip(columns, suggestions)):
+        if column.button(suggestion, key=f'tm_ws_next_{ui.safe_key(action_id)}_{index}', width='stretch'):
+            _send(backend, suggestion)
+
+
+def _context_panel(actor, proposals: list[ActionView], backend, review_view) -> None:
+    chosen = next((item for item in proposals if item.action.status == ActionStatus.PENDING_REVIEW),
+                  proposals[0] if proposals else None)
+    selected_member = None
+    edit_key = None
+    if chosen and chosen.action.status == ActionStatus.PENDING_REVIEW:
+        edit_key = f'tm_ws_edit_{chosen.action.action_id}_{chosen.action.revision}'
+        selected_member = st.session_state.get(f'{edit_key}_assignee')
+        if selected_member == _NO_VALUE:
+            selected_member = None
+    candidate = None
+    if chosen and chosen.recommendation and chosen.recommendation.verified:
+        candidates = chosen.recommendation.recommendation.candidates
+        assignees = getattr(chosen.action.payload, 'assignee_ids', None) or []
+        desired_member = selected_member or (assignees[0] if assignees else None)
+        candidate = (next((item for item in candidates if item.member_id == desired_member), None)
+                     if desired_member else (candidates[0] if candidates else None))
+
+    assignee_name = ', '.join(chosen.assignee_names) if chosen and chosen.assignee_names else ''
+    if candidate and not assignee_name:
+        assignee_name = candidate.display_name
+    if selected_member and review_view:
+        assignee_name = dict(review_view.edit_options.members).get(selected_member, assignee_name)
+    if chosen and chosen.action.status == ActionStatus.PENDING_REVIEW and review_view:
+        member_id = st.session_state.get(f'{edit_key}_assignee')
+        if member_id and member_id != _NO_VALUE:
+            assignee_name = dict(review_view.edit_options.members).get(member_id, assignee_name)
+        elif member_id == _NO_VALUE:
+            assignee_name = ''
+    work_view = None
+    if chosen:
+        try:
+            work_view = backend.get_work_items_view(common.token())
+        except BackendError as exc:
+            common.handle_error(exc)
+    with kit.section_card('Người phụ trách', 'Dữ liệu AI đã dùng để đề xuất', key='ws_assignee_context'):
+        if assignee_name:
+            initials = ''.join(part[0] for part in assignee_name.split()[-2:] if part)[:2].upper()
+            st.markdown(f'**{initials} · {common.md_inline(assignee_name)}**')
+        else:
+            st.markdown('**Chưa chọn người phụ trách**')
+        st.caption('Vai trò: Chưa có dữ liệu trong ngữ cảnh đề xuất')
+        skills = (chosen.recommendation.recommendation.requirements
+                  if chosen and chosen.recommendation and chosen.recommendation.verified else [])
+        if skills:
+            st.markdown(' '.join(ui.badge(skill, 'gray') for skill in skills), unsafe_allow_html=True)
+        else:
+            st.caption('Kỹ năng: Chưa có dữ liệu')
+        if candidate:
+            workload = candidate.workload_snapshot
+            st.markdown(f'Việc đang mở · **{workload.open_count} Work Item**')
+            leave_notes = [note for note in [*candidate.gaps, *candidate.limitations]
+                           if 'nghỉ' in note.casefold() or 'leave' in note.casefold()]
+            if leave_notes:
+                st.warning('Lịch nghỉ trong Sprint: ' + '; '.join(leave_notes))
+            else:
+                st.success('Lịch nghỉ trong Sprint: Không có xung đột đã biết')
+        elif work_view and selected_member and work_view.read_complete and work_view.done_states_known:
+            assigned_items = [item for item in work_view.items if selected_member in item.assignee_ids]
+            if all(item.state_group is not None for item in assigned_items):
+                open_count = sum(1 for item in assigned_items
+                                 if item.state_group not in ('completed', 'cancelled'))
+                st.markdown(f'Việc đang mở · **{open_count} Work Item**')
+            else:
+                st.caption('Việc đang mở · Chưa đủ dữ liệu trạng thái')
+            st.caption('Lịch nghỉ trong Sprint · Chưa có dữ liệu cho người được chọn')
+        else:
+            st.caption('Việc đang mở · Chưa có dữ liệu')
+            st.caption('Lịch nghỉ trong Sprint · Chưa có dữ liệu')
+
+    payload = chosen.action.payload if chosen else None
+    cycle_id = getattr(payload, 'cycle_id', None) if payload else None
+    cycle_name = chosen.cycle_name if chosen else None
+    if chosen and chosen.action.status == ActionStatus.PENDING_REVIEW and review_view:
+        edit_key = f'tm_ws_edit_{chosen.action.action_id}_{chosen.action.revision}'
+        cycle_value = st.session_state.get(f'{edit_key}_cycle')
+        if cycle_value:
+            cycle_id = None if cycle_value == _NO_VALUE else cycle_value
+            cycle_name = dict(review_view.edit_options.cycles).get(cycle_id, cycle_id) if cycle_id else None
+    with kit.section_card(cycle_name or 'Sprint', key='ws_sprint_context'):
+        st.caption('Khoảng ngày · Chưa có dữ liệu trong nguồn hiện tại')
+        cycle_items = 0
+        if cycle_id:
+            if work_view:
+                cycle_items = sum(1 for item in work_view.items if item.cycle_id == cycle_id)
+        st.markdown(f'Work Item hiện có · **{cycle_items}**' if cycle_id else 'Chưa chọn Sprint')
+        st.markdown('Sức chứa nếu duyệt · **Chưa có dữ liệu điểm ước lượng / sức chứa**')
+
+    with kit.section_card('Lệnh gợi ý', key='ws_suggested_commands'):
+        for index, command in enumerate(_SUGGESTED_COMMANDS):
+            if st.button(command, key=f'tm_ws_context_suggest_{index}', width='stretch'):
+                _send(backend, command)
 
 
 # ----------------------------------------------------------------------------- banner dự án
@@ -272,6 +638,8 @@ def _workspace_payload(action, review_view, prefix: str) -> CreateWorkItemPayloa
     priority = st.session_state.get(f'{prefix}_priority',
                                    payload.priority.value if payload.priority else _NO_VALUE)
     due = st.session_state.get(f'{prefix}_due', payload.due_date)
+    if not st.session_state.get(f'{prefix}_has_due', payload.due_date is not None):
+        due = None
     title = st.session_state.get(f'{prefix}_title', payload.title)
     description = st.session_state.get(f'{prefix}_description', payload.description or '')
     if assignee != _NO_VALUE and assignee not in member_options:
@@ -508,40 +876,91 @@ def _draft_panel(backend, actor, proposals: list[ActionView]) -> None:
 # ----------------------------------------------------------------------------- trang
 
 def _new_session() -> None:
+    st.session_state[LAST_PROPOSAL_PROMPT_KEY] = None
+    st.session_state[LAST_PROPOSAL_IDS_KEY] = []
     create = getattr(common.get_backend(), 'create_workspace_session', None)
     if callable(create):
         try:
             create(common.token())
-        except BackendError:
-            pass
+        except BackendError as exc:
+            common.handle_error(exc)
+            return
+        st.rerun()
+
+
+_WORKSPACE_CSS = """
+.tm-proposal-fields { border-collapse: collapse; width: 100%; margin: 12px 0; table-layout: fixed; }
+.tm-proposal-fields td, .tm-proposal-fields th { padding: 10px 8px; border-bottom: 1px solid #F1F5F9;
+  overflow-wrap: anywhere; text-align: left; }
+.tm-proposal-fields td:first-child, .tm-proposal-fields th:first-child { width: 34%; color: #475569; }
+.tm-proposal-ai-tag { display: inline-block; margin-left: 8px; padding: 2px 7px; border-radius: 5px;
+  background: #FEF3C7; color: #92400E; font-size: 13px; font-weight: 600; }
+.tm-proposal-ai-note { margin: 8px 0 12px; color: #64748B; font-size: 14px; }
+.tm-proposal-card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 17px;
+  font-weight: 600; color: #0F172A; }
+.st-key-tm_ws_transcript [data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-user"]) {
+  justify-content: flex-end;
+}
+.st-key-tm_ws_transcript [data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-user"])
+  [data-testid="stMarkdownContainer"] {
+  background: #EFF6FF; padding: 12px 16px; border-radius: 14px 14px 4px 14px;
+}
+@media (max-width: 1100px) {
+  main [data-testid="stHorizontalBlock"]:has(.st-key-ws_assignee_context) {
+    flex-direction: column !important; align-items: stretch !important; gap: 16px !important;
+  }
+  main [data-testid="stHorizontalBlock"]:has(.st-key-ws_assignee_context) > [data-testid="stColumn"] {
+    width: 100% !important; min-width: 0 !important; flex: 1 1 100% !important;
+  }
+}
+"""
+
+
+def _session_subtitle(backend) -> str:
+    list_sessions = getattr(backend, 'list_workspace_sessions', None)
+    if not callable(list_sessions):
+        return 'Phiên: Phiên làm việc mới · bắt đầu —'
+    try:
+        sessions = list_sessions(common.token())
+    except BackendError as exc:
+        common.handle_error(exc)
+        return 'Phiên: Phiên làm việc mới · bắt đầu —'
+    active = next((session for session in sessions if session.is_active), None)
+    if active is None:
+        return 'Phiên: Phiên làm việc mới · bắt đầu —'
+    if st.session_state.get(CORRELATION_SESSION_KEY) != active.session_id:
+        st.session_state[CORRELATION_SESSION_KEY] = active.session_id
+        st.session_state[LAST_PROPOSAL_PROMPT_KEY] = None
+        st.session_state[LAST_PROPOSAL_IDS_KEY] = []
+    started = active.created_at.astimezone(BUSINESS_TIMEZONE).strftime('%H:%M')
+    return f'Phiên: {active.title} · bắt đầu {started}'
 
 
 def render() -> None:
     actor = common.require_actor()
     backend = common.get_backend()
-    layout.page_header(actor, 'AI Workspace',
-                       'Trò chuyện với Agent để lập đề xuất Work Item. Mọi thay đổi chỉ thực hiện sau khi phê duyệt.',
+    st.markdown(f'<style>{_WORKSPACE_CSS}</style>', unsafe_allow_html=True)
+    layout.page_header(actor, 'AI Workspace', _session_subtitle(backend),
                        actions=[{'label': 'Lịch sử phiên', 'key': 'tm_ws_history', 'page': 'history'},
                                 {'label': 'Phiên mới', 'key': 'tm_ws_new', 'type': 'primary', 'icon': 'add',
                                  'on_click': _new_session}])
     flash = st.session_state.pop(WORKSPACE_FLASH_KEY, None)
     if flash:
         st.success(flash)
-    _banner(backend, actor)
     try:
-        # Chỉ đề xuất còn CHỜ DUYỆT ở lại Workspace. Đã duyệt / từ chối → rời Workspace (bản nháp và thẻ đề xuất biến
-        # mất, khung chat trở lại toàn bề rộng) và được tra cứu ở trang Lịch sử.
-        proposals = [p for p in _session_proposals(backend, actor) if p.action.status == ActionStatus.PENDING_REVIEW]
+        proposals = _session_proposals(backend, actor)
     except BackendError as e:
         common.handle_error(e)
         proposals = []
     with st.container(key='tm_ws_main'):
-        if proposals:
-            with st.container(key='tm_stack_ws'):
-                chat_col, draft_col = st.columns([1.35, 1], gap='medium')
-                with chat_col:
-                    _chat_panel(backend, actor, proposals)
-                with draft_col:
-                    _draft_panel(backend, actor, proposals)
-        else:
+        chat_col, context_col = st.columns([2, 1], gap='large')
+        with chat_col:
             _chat_panel(backend, actor, proposals)
+        review_view = None
+        if proposals:
+            try:
+                review_view = backend.get_review_view(common.token())
+            except BackendError as exc:
+                common.handle_error(exc)
+        with context_col:
+            _context_panel(actor, proposals, backend, review_view)

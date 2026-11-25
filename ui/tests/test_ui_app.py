@@ -126,7 +126,8 @@ def test_chat_input_returns_mock_reply(backend):
     at.chat_input[0].set_value('Tình hình?').run()
     assert not at.exception
     # Nội dung chat được escape Markdown (hiển thị y nguyên chữ) → so với dạng đã escape.
-    assert any(common.md('PENDING_REVIEW') in m and common.md('[Agent mock]') in m for m in _texts(at.markdown))
+    assert any('đang chờ duyệt' in m for m in _texts(at.markdown))
+    assert not any('[Agent mock]' in m or 'PENDING_REVIEW' in m for m in _texts(at.markdown))
 
 
 def test_reports_page_refuses_to_present_mock_data_as_a_live_report(backend):
@@ -378,7 +379,9 @@ def test_chat_request_creates_proposal_shown_on_review(backend):
     at = _view('chat', token)
     at.chat_input[0].set_value('Tạo task kiểm thử màn hình Result, giao cho tôi').run()
     assert not at.exception
-    assert any(common.md('PENDING_REVIEW') in m and common.md('[Agent mock]') in m for m in _texts(at.markdown))
+    joined = ' '.join(_texts(at.markdown))
+    assert 'Kiểm tra hợp lệ' in joined and 'Chưa có gì được ghi vào Plane' in joined
+    assert not any('[Agent mock]' in m or 'PENDING_REVIEW' in m for m in _texts(at.markdown))
     rv = _view('review', token)
     assert not rv.exception
     assert any('Kiểm thử màn hình Result' in m for m in _texts(rv.markdown))

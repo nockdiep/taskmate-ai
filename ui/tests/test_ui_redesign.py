@@ -319,7 +319,7 @@ def _goto(at: AppTest, url_path: str) -> AppTest:
 
 
 def test_summary_card_is_built_from_structured_data_not_agent_text(backend):
-    """Summary Card lấy từ ActionView: phá nội dung chat thì card vẫn đúng tên, loại thao tác, trạng thái."""
+    """Proposal card lấy từ ActionView, không đọc nội dung trả lời của Agent để tạo trường."""
     token = backend.login_sandbox(MEMBER, P)
     backend.send_chat(token, 'Tạo task kiểm thử màn hình Result, giao cho tôi, ưu tiên thấp')
     av = max(backend.get_result_view(token).actions, key=lambda v: v.action.created_at)
@@ -327,18 +327,47 @@ def test_summary_card_is_built_from_structured_data_not_agent_text(backend):
         m['content'] = 'xyz'
     at = _view('chat', token)
     assert not at.exception
-    cards = _summary_titles(at)
-    assert len(cards) == 1
-    card = cards[0]
-    assert ui.esc(av.action.payload.title) in card
-    assert 'Tạo Work Item mới' in card and 'Đang chờ phê duyệt' in card
-    # Không nhúng pipeline kỹ thuật vào chat; bản nháp và nút duyệt nằm ở cột riêng.
-    joined = ' '.join(_texts(at.markdown))
+    sources = _html_sources(at)
+    joined = ' '.join(sources)
+    assert ui.esc(av.action.payload.title) in joined
+    assert 'Tạo Work Item' in joined and 'Kiểm tra hợp lệ' in joined
+    assert 'tm-proposal-fields' in joined
     assert 'tm-steps' not in joined and 'tm-cand' not in joined
-    assert any(b.label == VIEW_LABEL for b in at.button)
-    assert 'Bản nháp đề xuất' in joined
-    assert any(b.label == APPROVE_LABEL for b in at.button)
+    assert not any(b.label == VIEW_LABEL for b in at.button)
+    assert any(b.label == 'Duyệt & tạo' for b in at.button)
+    assert 'Người phụ trách' in joined and 'Lệnh gợi ý' in joined
     assert backend.get_result_view(token).find(av.action.action_id).action.status == ActionStatus.PENDING_REVIEW
+
+
+def test_workspace_approve_shows_verified_mock_creation(backend):
+    token = backend.login_sandbox(OWNER, P)
+    at = _view('chat', token)
+    at.chat_input[0].set_value('Tạo task "Kiểm tra hoàn tất AI Workspace", giao cho tôi, ưu tiên thấp').run()
+    assert not at.exception
+    [action_id] = backend.session_proposal_ids(token)
+
+    joined = ' '.join(_html_sources(at))
+    assert 'Chưa có gì được ghi vào Plane' in joined
+    assert any('Đã thực hiện 4 bước kiểm tra' in item.label for item in at.expander)
+    assert any(button.label == 'Duyệt & tạo' for button in at.button)
+    next(button for button in at.button if button.label == 'Duyệt & tạo').click().run()
+    assert not at.exception
+
+    action = backend.get_result_view(token).find(action_id)
+    assert action.action.status == ActionStatus.SUCCESS
+    assert action.execution is not None and action.execution.readback.confirmed is True
+    joined = ' '.join([*_html_sources(at), *_texts(at.success)])
+    assert 'Đã tạo ·' in joined and 'Đã đọc lại xác nhận' in joined
+
+
+def test_workspace_non_owner_cannot_approve_owner_only_proposal(backend):
+    token = backend.login_sandbox(MEMBER, P)
+    backend.send_chat(token, 'Tạo task chuẩn bị slide demo, giao cho Chi, ưu tiên cao, hạn 28/11')
+    at = _view('chat', token)
+    assert not at.exception
+    joined = ' '.join(_html_sources(at))
+    assert 'Đã gửi đi duyệt' in joined
+    assert not any(button.label == 'Duyệt & tạo' for button in at.button)
 
 
 def test_summary_cards_are_scoped_to_actor_and_not_fabricated(backend):
@@ -352,43 +381,33 @@ def test_summary_cards_are_scoped_to_actor_and_not_fabricated(backend):
     assert _summary_titles(_view('chat', ms)) == []
 
 
-def test_long_agent_reply_is_collapsed_without_losing_text(backend):
+def test_long_agent_reply_is_summarized_without_internal_status_codes(backend):
     token = backend.login_sandbox(MEMBER, P)
     reply = backend.send_chat(token, UNASSIGNED_REQ)
     assert len(reply) > LONG_REPLY
     at = _view('chat', token)
-    assert any(e.label == 'Nguyên văn phản hồi của Agent' for e in at.expander)
-    assert any(common.md(reply) == m for m in _texts(at.markdown))
+    joined = ' '.join(_texts(at.markdown))
+    assert 'Có đề xuất đang chờ duyệt' in joined
+    assert 'Tạo Work Item' in joined
+    assert 'PENDING_REVIEW' not in joined and '[Agent mock]' not in joined
 
 
-def test_view_proposal_navigates_to_detail_page_and_back(backend):
-    """Nút “Xem đề xuất” điều hướng THẬT sang trang chi tiết (query param action), giữ phiên; “Quay lại” và
-    “Đi tới Phê duyệt” cũng điều hướng thật. Không đổi trạng thái action."""
+def test_view_proposal_detail_remains_accessible(backend):
+    """Chi tiết đề xuất vẫn mở được theo action query param và điều hướng sang Phê duyệt."""
     at = _app_logged_in(MEMBER)
     token = at.session_state[common.TOKEN_KEY]
     backend.send_chat(token, UNASSIGNED_REQ)
     aid = max(backend.get_result_view(token).actions, key=lambda v: v.action.created_at).action.action_id
     _goto(at, 'chat')
     assert [t.value for t in at.title] == ['AI Workspace']
-    next(b for b in at.button if b.label == VIEW_LABEL).click().run()
-    assert not at.exception
-    assert [t.value for t in at.title] == ['Chi tiết đề xuất']
-    assert at.query_params[common.PROPOSAL_PARAM] in (aid, [aid])
-    assert at.session_state[common.TOKEN_KEY] == token and backend.whoami(token).actor_id == MEMBER
-    joined = ' '.join(_texts(at.markdown))
+    assert not any(b.label == VIEW_LABEL for b in at.button)
+    detail = _proposal_view(token, aid)
+    assert not detail.exception and [t.value for t in detail.title] == ['Chi tiết đề xuất']
+    assert detail.query_params[common.PROPOSAL_PARAM] in (aid, [aid])
+    assert detail.session_state[common.TOKEN_KEY] == token and backend.whoami(token).actor_id == MEMBER
+    joined = ' '.join(_texts(detail.markdown))
     assert ui.esc(backend.get_result_view(token).find(aid).action.payload.title) in joined
-
-    # AppTest không tự cập nhật trang hiện tại sau st.switch_page như trình duyệt cập nhật URL → đồng bộ thủ công.
-    _goto(at, 'proposal')
-    next(b for b in at.button if b.label == proposal_view.REVIEW_LABEL).click().run()
-    assert not at.exception and [t.value for t in at.title] == ['Phê duyệt']
-
-    at.query_params.clear()                                 # mất query param → action vẫn giữ trong session
-    _goto(at, 'proposal')
-    assert [t.value for t in at.title] == ['Chi tiết đề xuất']
-    assert ui.esc(backend.get_result_view(token).find(aid).action.payload.title) in ' '.join(_texts(at.markdown))
-    next(b for b in at.button if b.label == proposal_view.BACK_LABEL).click().run()
-    assert not at.exception and [t.value for t in at.title] == ['AI Workspace']
+    assert any(b.label == proposal_view.REVIEW_LABEL for b in detail.button)
 
     av = backend.get_result_view(token).find(aid)
     assert av.action.status == ActionStatus.PENDING_REVIEW and av.approvals == [] and av.execution is None
@@ -477,24 +496,18 @@ def test_proposal_detail_shows_approval_status_and_history(backend):
     assert OWNER not in joined and any(OWNER in m for m in tech_md)           # actor_id chỉ ở mục kỹ thuật
 
 def test_decided_draft_leaves_workspace_and_is_recorded_in_history(backend):
-    from shared.models import ReviewDecisionInput, ReviewDecisionItem
     token = backend.login_sandbox(OWNER, P)
     backend.send_chat(token, 'Tạo task chuẩn bị slide demo, giao cho Chi, ưu tiên cao, hạn 28/11')
     [aid] = backend.session_proposal_ids(token)
     before = _view('chat', token)
-    assert 'Bản nháp đề xuất' in ' '.join(_texts(before.markdown)) and _summary_titles(before)
+    assert 'Chuẩn bị slide demo' in ' '.join(_texts(before.markdown))
+    assert any(b.label == 'Duyệt & tạo' for b in before.button)
+    next(b for b in before.button if b.label == 'Duyệt & tạo').click().run()
 
-    rv = backend.get_review_view(token)
-    av = rv.find(aid)
-    group = next(g for g in rv.groups if aid in g.review.action_ids)
-    backend.submit_review_decisions(token, ReviewDecisionInput(
-        review_request_id=group.review.review_request_id, submission_id='sub-hist-1',
-        decisions=[ReviewDecisionItem(action_id=aid, decision='APPROVE', revision=av.action.revision,
-                                      reviewed_payload_hash=av.action.payload_hash)]))
-
-    after = _view('chat', token)                                   # bản nháp + thẻ đề xuất rời Workspace
+    after = _view('chat', token)                                   # thẻ hội thoại giữ trạng thái kết quả
     assert not after.exception
-    assert 'Bản nháp đề xuất' not in ' '.join(_texts(after.markdown)) and _summary_titles(after) == []
+    after_text = ' '.join([*_texts(after.markdown), *_html_sources(after), *_texts(after.success)])
+    assert 'Đã tạo ·' in after_text and 'Đã đọc lại xác nhận' in after_text
     assert len(after.chat_input) == 1
 
     hist = _view('history', token)                                 # ...và được ghi vào Lịch sử

@@ -181,6 +181,7 @@ def test_pick_save_and_decision_buttons_live_in_separate_forms(ui):
     assert forms[PICK_BUTTON] == f'tm_pick_{a.action_id}_{a.revision}'
     assert forms['Gửi quyết định'] == f'tm_decide_{a.action_id}_{a.revision}'
     assert forms['Lưu bản sửa (EDIT)'] == f'tm_edit_{a.action_id}_{a.revision}_form'
-    assert len(set(forms.values())) == 3
+    assert forms['Lưu Cycle'] == f'tm_cycle_{a.action_id}_{a.revision}'
+    assert len(set(forms.values())) == 4
     pick = next(x for x in page.button if x.label == PICK_BUTTON)
     assert pick.proto.type != 'primary'                      # chỉ nút gửi quyết định là nút chính

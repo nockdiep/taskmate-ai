@@ -467,7 +467,24 @@ class Runtime:
 
         snapshot: CHỈ dùng khi dựng màn hình — tái dùng bản đọc Plane của CÙNG lần dựng trang (không phải cache theo
         thời gian). Đường POST quyết định không truyền tham số này → luôn đọc lại Plane."""
-        role = self.sessions.taskmate_role(session_user_id=session_user_id, project_id=project_id)
+        role_from_snapshot = getattr(
+            self.sessions, 'taskmate_role_from_snapshot', None
+        )
+
+        if snapshot is not None and callable(role_from_snapshot):
+            if snapshot.project_id != project_id:
+                raise ValueError('Snapshot thuộc project khác')
+
+            role = role_from_snapshot(
+                session_user_id=session_user_id,
+                project_id=project_id,
+                snapshot=snapshot,
+            )
+        else:
+            role = self.sessions.taskmate_role(
+                session_user_id=session_user_id,
+                project_id=project_id,
+            )
         if role is None:
             raise PermissionError('tài khoản không có vai trò trong project (server session)')
         if snapshot is None:

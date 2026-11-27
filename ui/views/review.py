@@ -74,6 +74,7 @@ def _submit(rr_id: str, items: list[ReviewDecisionItem], key_suffix: str) -> Non
     st.session_state[LAST_RESPONSE_KEY] = {**resp.model_dump(mode='json'),
                                            'sent': {item.action_id: item.decision.value for item in items}}
     st.session_state.pop(f'tm_submission_{key_suffix}', None)
+    st.session_state.pop('tm_sidebar_pending_cache', None)
     st.rerun()
 
 
@@ -520,7 +521,7 @@ def render() -> None:
                       format_func=filters.__getitem__, horizontal=True, key=f'tm_review_filter_{scope}')
     if chosen != scope:
         st.query_params['scope'] = chosen
-        st.rerun()
+        scope = chosen
     groups = [g for g in view.groups if scope == 'all'
               or (scope == 'pending' and g.review.status == 'PENDING')
               or (scope == 'completed' and g.review.status == 'COMPLETED')

@@ -11,6 +11,7 @@ Chế độ một project / demo: không có bộ chọn (phiên gắn một d�
 from __future__ import annotations
 
 import streamlit as st
+import time
 
 from ui.demo_backend import ActorContext, BackendError
 from ui.views import common
@@ -49,15 +50,36 @@ def active_key(current_page: str | None) -> str | None:
 
 
 def pending_count(backend, token: str | None) -> int | None:
-    """Số đề xuất đang chờ quyết định (badge). Không có helper chỉ đọc / không có dự án / lỗi → None (không đoán 0)."""
+    """Cache ngắn hạn cho badge hiển thị số đề xuất chờ duyệt."""
     helper = getattr(backend, 'pending_review_count', None)
+
     if not callable(helper) or not token:
         return None
+
+    cache_key = 'tm_sidebar_pending_cache'
+    cache = st.session_state.get(cache_key)
+    now = time.monotonic()
+
+    if (
+        isinstance(cache, dict)
+        and cache.get('token') == token
+        and now - cache.get('at', 0) < 10
+    ):
+        return cache['count']
+
     try:
-        return int(helper(token))
+        count = int(helper(token))
     except BackendError:
+        st.session_state.pop(cache_key, None)
         return None
 
+    st.session_state[cache_key] = {
+        'token': token,
+        'at': time.monotonic(),
+        'count': count,
+    }
+
+    return count
 
 def _on_scope_change() -> None:
     st.session_state['tm_scope_request'] = st.session_state.get(common.PROJECT_SELECTOR_KEY)

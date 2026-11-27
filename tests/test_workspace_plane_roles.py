@@ -288,7 +288,7 @@ def test_incomplete_discovery_or_roster_fails_closed(env):
     assert view.projects == [] and view.directory_error
     with pytest.raises(BackendError) as e:
         b.select_project(m, SBX)
-    assert e.value.error.code == ErrorCode.FORBIDDEN
+    assert e.value.error.code == ErrorCode.PAGINATION_INCOMPLETE
     assert env.directory.taskmate_role(session_user_id=plane_actor_id(OWNER_M), project_id=SBX) is None
 
 
@@ -409,3 +409,23 @@ def test_scope_cache_ttl_and_retry(env):
     assert d.project_ids() == frozenset()                                # chờ RETRY_S
     clock['t'] += PlaneRoleDirectory.RETRY_S + 1
     assert NEW_P in d.project_ids() and d.error is None
+def test_review_page_reuses_workspace_roster(env):
+    b = env.backend
+    tok = b.select_project(b.login_member(OWNER_M), SBX)
+    b.send_chat(tok, f'Tạo task "{TITLE}"')
+
+    expected_pages = len(env.state.roles[SBX])
+
+    # First render
+    env.state.requests.clear()
+    view = b.get_review_view(tok)
+
+    assert len(env.state.requests) == expected_pages
+    assert view.groups[0].actions[0].can_decide
+
+    # Second render must read fresh data
+    env.state.requests.clear()
+    view = b.get_review_view(tok)
+
+    assert len(env.state.requests) == expected_pages
+    assert view.groups[0].actions[0].can_decide

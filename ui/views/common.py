@@ -340,8 +340,19 @@ OVERVIEW_TTL_S = 60.0
 
 
 def my_projects_view():
-    """'Dự án của tôi' đã đọc (cache tới khi bấm Làm mới). Chỉ để HIỂN THỊ bộ chọn — mở dự án luôn qua select_project
-    (backend kiểm tra lại quyền)."""
+    """Danh sách dự án hiển thị cho sidebar."""
+    if is_all_scope():
+        from ui.agent_backend import MyProjectsView
+
+        data = workspace_overview()
+        return MyProjectsView(
+            member=data.member,
+            projects=[entry.project for entry in data.entries],
+            unverified=data.unverified,
+            names_complete=data.names_complete,
+            directory_error=data.directory_error,
+        )
+
     view = st.session_state.get(PROJECTS_VIEW_KEY)
     if view is None:
         view = get_backend().list_my_projects(member_token())

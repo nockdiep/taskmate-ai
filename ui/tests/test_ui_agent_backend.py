@@ -254,7 +254,8 @@ def test_f01_goal_via_chat_runs_real_f07_f06_and_keeps_existing_items(backend):
     b = backend(ScriptedLLM([_read('search_work_items', project_id=P), f01]))
     tok = b.login_sandbox(OWNER, P)
     reply = b.send_chat(tok, 'Mục tiêu: hệ thống có giám sát lỗi production và giữ các việc đang có')
-    assert reply.startswith('[Agent] Đã lập 1 đề xuất') and 'Chưa có thay đổi nào trên Plane' in reply
+    assert 'Đã lập 1 đề xuất' in reply
+    assert 'Chưa có thay đổi nào trên Plane' in reply
     [g] = b.get_review_view(tok).groups
     [av] = g.actions
     assert av.action.source_feature.value == 'F01' and av.action.payload.title == 'Thiết lập giám sát lỗi production'

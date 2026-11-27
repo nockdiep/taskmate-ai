@@ -494,9 +494,20 @@ class AgentBackend:
         vai trò đổi trên Plane → cập nhật vai trò hiển thị của phiên, F07/F08 luôn tự đọc lại vai trò hiện hành."""
         directory = self._require_workspace()
         rec = self._member(member_token)
-        if not project_id or project_id not in directory.candidate_projects(rec.member_id):
-            raise BackendError(ErrorCode.FORBIDDEN, 'Bạn không có quyền truy cập dự án này.',
-                               policy_rule_id='F07-SCOPE-001')
+        candidates = directory.candidate_projects(rec.member_id)
+
+        if directory.error is not None:
+            raise BackendError(
+                ErrorCode.PAGINATION_INCOMPLETE,
+                'Tạm thời chưa xác minh được danh sách dự án từ Plane. Vui lòng thử lại.'
+            )
+
+        if not project_id or project_id not in candidates:
+            raise BackendError(
+                ErrorCode.FORBIDDEN,
+                'Bạn không có quyền truy cập dự án này.',
+                policy_rule_id='F07-SCOPE-001'
+            )
         status, entry, member = self._access(rec.member_id, project_id)
         if status == 'UNVERIFIED':
             raise BackendError(ErrorCode.PAGINATION_INCOMPLETE,
@@ -634,22 +645,41 @@ class AgentBackend:
     def _project_threads(self, project_id: str) -> list[tuple[_Thread, AgentGraphState]]:
         with self._lock:
             threads = [t for t in self._threads.values() if t.project_id == project_id]
+
         known = {t.thread_id for t in threads}
+        restored_states = {}
+
         durable_ids = getattr(self.runtime.review, 'review_thread_ids', None)
+
         if durable_ids:
             for thread_id in sorted(durable_ids(project_id) - known):
                 st = self._state(thread_id)
+
                 if st is not None and st.project_id == project_id and st.draft_actions:
-                    # Restored review threads have no current browser session.
-                    threads.append(_Thread(thread_id, project_id, st.session_user_id, '',
-                                           min(action.created_at for action in st.draft_actions)))
+                    restored_states[thread_id] = st
+
+                    threads.append(_Thread(
+                        thread_id,
+                        project_id,
+                        st.session_user_id,
+                        '',
+                        min(action.created_at for action in st.draft_actions)
+                    ))
+
         out = []
+
         for t in sorted(threads, key=lambda t: t.created_at):
-            st = self._state(t.thread_id)
+            st = restored_states.get(t.thread_id)
+
+            if st is None:
+                st = self._state(t.thread_id)
+
             if st is not None:
                 if st.trace_id not in t.trace_ids:
                     t.trace_ids.append(st.trace_id)
+
                 out.append((t, st))
+
         return out
 
     # ------------------------------------------------------------------ chat → Agent
@@ -906,15 +936,7 @@ class AgentBackend:
                             and decision is not None and decision.decision.value == 'APPROVE'
                             and decision.consumed_at is None and req.payload_hashes.get(a.action_id) == a.payload_hash
                             and not getattr(self.runtime.review, 'is_claimed', lambda *_: True)(a.action_id, a.revision))
-            print(
-                "[REVIEW CHECK]",
-                "status:", a.status,
-                "reviewer_exists:", reviewer is not None,
-                "role_ok:", ok,
-                "pending:", pending,
-                "reason:", why,
-                flush=True
-            )
+            
             rejected = rejections.get(a.action_id)
             note = _status_note(a.status)
             if rejected is not None and rejected.base_revision == a.revision and rejected.base_payload_hash == a.payload_hash:
@@ -1151,9 +1173,18 @@ class AgentBackend:
         events = self.runtime.trace_store.events_by_trace(trace_id) if owned else []
         if not events:
             raise BackendError(ErrorCode.NOT_FOUND, 'Không tìm thấy trace trong project của phiên hiện tại.')
-        _, members, _, _ = self._context(actor)
-        return build_trace_view(trace_id, summarize(trace_id, events), events,
-                                member_name=lambda m: members.get(m, m) if m else '—', work_item_title=lambda _: None)
+
+        snap = self._snapshot(actor)
+        members = {
+            m.member_id: m.preferred_name
+            for m in snap.list_members().items
+        }
+
+        return build_trace_view(
+            trace_id, summarize(trace_id, events), events,
+            member_name=lambda m: members.get(m, m) if m else '—',
+            work_item_title=lambda _: None
+        )
 
     def trace_for_action(self, token: str | None, action_id: str) -> str | None:
         actor, _, _ = self._ctx(token)
@@ -1459,23 +1490,34 @@ class PlaneRoleDirectory:
             self._scope_until = float('-inf')
 
     def _projects(self) -> dict[str, str]:
-        now = self._clock()
         with self._lock:
+            now = self._clock()
+
             if now < self._scope_until:
                 return dict(self._scope)
-        try:
-            found = self._discovery()
-        except Exception:  # noqa: BLE001 — discovery lỗi = không có phạm vi
-            found = None
-        with self._lock:
-            if found is None:
-                self._scope, self._scope_until = {}, now + self.RETRY_S
-                self.error = 'Chưa đọc được đầy đủ danh sách dự án từ Plane; tạm thời không mở được dự án nào.'
-            else:
-                self._scope = {p.project_id: p.name for p in found}
-                self._scope_until, self.error = now + self.SCOPE_TTL_S, None
-            return dict(self._scope)
 
+            try:
+                found = self._discovery()
+            except Exception:
+                found = None
+
+            now = self._clock()
+
+            if found is None:
+                self._scope = {}
+                self._scope_until = now + self.RETRY_S
+                self.error = (
+                    'Chưa đọc được đầy đủ danh sách dự án từ Plane; '
+                    'tạm thời không mở được dự án nào.'
+                )
+            else:
+                self._scope = {
+                    p.project_id: p.name for p in found
+                }
+                self._scope_until = now + self.SCOPE_TTL_S
+                self.error = None
+
+            return dict(self._scope)
     def project_ids(self) -> frozenset[str]:
         return frozenset(self._projects())
 
@@ -1521,18 +1563,48 @@ class PlaneRoleDirectory:
                     out.setdefault(mid, m.full_name or m.preferred_name)
         return out
 
-    def taskmate_role(self, *, session_user_id: str, project_id: str) -> ApproverRole | None:
+    def taskmate_role(
+        self, *, session_user_id: str, project_id: str
+    ) -> ApproverRole | None:
+        return self.taskmate_role_from_snapshot(
+            session_user_id=session_user_id,
+            project_id=project_id,
+        )
+
+    def taskmate_role_from_snapshot(
+        self, *, session_user_id: str, project_id: str,
+        snapshot: PlaneReadSnapshotBridge | None = None,
+    ) -> ApproverRole | None:
         if not isinstance(session_user_id, str) or not session_user_id.startswith(PLANE_ACTOR_PREFIX):
             return None
+
         member_id = session_user_id[len(PLANE_ACTOR_PREFIX):]
         try:
             member_id = str(uuid.UUID(member_id))
         except ValueError:
             return None
-        roster = self._roster(project_id)
-        return taskmate_role_from_plane(roster.get(member_id)) if roster is not None else None
 
+        if snapshot is None:
+            roster = self._roster(project_id)
+        else:
+            if snapshot.project_id != project_id:
+                return None
+            if project_id not in self.project_ids():
+                return None
 
+            page = snapshot.list_members()
+            if not page.complete:
+                return None
+
+            roster = {
+                m.member_id: m
+                for m in page.items
+                if m.project_id == project_id
+            }
+
+        return taskmate_role_from_plane(
+            roster.get(member_id)
+        ) if roster is not None else None
 @dataclass(frozen=True)
 class MemberOption:
     member_id: str

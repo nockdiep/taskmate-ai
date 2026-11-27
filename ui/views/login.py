@@ -63,7 +63,14 @@ def render_member() -> None:
     with mid:
         layout.page_header(None, 'TaskMate AI', icon_name='user')
         try:
-            view = backend.list_login_members()
+            cache_key = "_workspace_login_members"
+            if st.button("L\u00e0m m\u1edbi danh s\u00e1ch th\u00e0nh vi\u00ean"):
+                st.session_state.pop(cache_key, None)
+            view = st.session_state.get(cache_key)
+            if view is None:
+                view = backend.list_login_members()
+                if view.members and view.names_verified:
+                    st.session_state[cache_key] = view
         except BackendError as e:
             common.handle_error(e)
             return
@@ -91,9 +98,10 @@ def render_member() -> None:
             if not view.names_verified:
                 st.caption('Một số dự án chưa đọc đủ dữ liệu thành viên trên Plane — danh sách có thể chưa đầy đủ.'
                            if plane else 'Một số tên chưa đọc được từ Plane — đang hiển thị tên trong danh bạ phiên.')
-            if st.button('Đăng nhập', type='primary', width='stretch'):
+            if st.button('\u0110\u0103ng nh\u1eadp', type='primary', width='stretch'):
                 try:
                     new_token = backend.login_member(member_id)
+                    st.session_state.pop("_workspace_login_members", None)
                     common.clear_member_session()
                     st.session_state[common.MEMBER_TOKEN_KEY] = new_token
                     st.rerun()

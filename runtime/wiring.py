@@ -200,8 +200,18 @@ class PlaneReadSnapshotBridge:
         for _ in range(MAX_PAGES):
             try:
                 res = self._read(method, deadline, page_cursor=cursor, **extra)
-            except Exception:  # noqa: BLE001 — adapter crash = chưa đọc được, không phải "rỗng"
+            except Exception as exc:
+                print("[PLANE READ]", method, type(exc).__name__, flush=True)
                 break
+
+            print(
+                "[PLANE READ]", method,
+                "status:", getattr(res, "status", None),
+                "error:", getattr(res, "error_code", None),
+                "complete:", getattr(res, "read_complete", None),
+                flush=True,
+            )
+
             page = res.data if isinstance(res, ToolResult) else None
             if not isinstance(page, PaginatedResult) or res.status == 'ERROR':
                 break
@@ -226,6 +236,7 @@ class PlaneReadSnapshotBridge:
                 self._cache[key] = result
         return result
 
+    
     def _read(self, method: str, deadline: float, **kwargs: Any) -> ToolResult[Any] | None:
         result = None
         for _ in range(2):
@@ -237,6 +248,7 @@ class PlaneReadSnapshotBridge:
                     or not default_retryable(result.error_code, is_write=False)):
                 break
         return result
+
 
     def list_members(self) -> PaginatedResult[MemberSummary]:
         return self._list('list_members')

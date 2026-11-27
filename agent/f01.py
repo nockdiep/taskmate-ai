@@ -53,11 +53,55 @@ def build_f01_result(items: 'list[F01GoalItem]', *, goal_text: str, project_id: 
 
 
 def f01_answer(result: F01Result, titles: dict[str, str]) -> str:
-    """Câu trả lời dựng TỪ kết quả có cấu trúc khi không có hạng mục CREATE (không parse văn bản LLM)."""
-    lines = [f'Đối chiếu mục tiêu với {"toàn bộ" if result.read_complete else "phần đã đọc của"} Work Item trong project:']
-    for item in result.items:
-        refs = ', '.join(f'{titles.get(w, w)} ({w})' for w in item.work_item_refs)
-        lines.append(f'- {_COVERAGE_TEXT[item.coverage]} — {item.goal_text}' + (f': {refs}' if refs else '')
-                     + f'. {item.rationale}')
-    lines.append('Không có hạng mục cần tạo mới; chưa có thay đổi nào trên Plane.')
+    """Trình bày toàn bộ kết quả đối chiếu mục tiêu F01."""
+    lines = [' Kết quả phân tích mục tiêu']
+
+    if result.read_complete:
+        lines.append('Đã đối chiếu với toàn bộ Work Item trong dự án.')
+    else:
+        lines.append('Dữ liệu chưa đầy đủ; kết quả đối chiếu còn hạn chế.')
+
+    groups = [
+        ('KEEP', 'Công việc đã có'),
+        ('PARTIAL', 'Công việc đáp ứng một phần'),
+        ('CLARIFY', 'Nội dung cần làm rõ'),
+        ('CREATE', 'Công việc đề xuất tạo mới'),
+    ]
+
+    for coverage, heading in groups:
+        items = [
+            item for item in result.items
+            if item.coverage == coverage
+        ]
+
+        if not items:
+            continue
+
+        lines.append(f'\n{heading} ({len(items)})')
+
+        for item in items:
+            refs = ', '.join(
+                f'{titles.get(w, w)} ({w})'
+                for w in item.work_item_refs
+            )
+
+            lines.append(f'- {item.goal_text}')
+
+            if refs:
+                lines.append(f'  - Công việc liên quan: {refs}')
+
+            lines.append(f'  - Lý do: {item.rationale}')
+
+    count = sum(
+        item.coverage == 'CREATE'
+        for item in result.items
+    )
+
+    if count:
+        lines.append(
+            f'\nCó {count} hạng mục được đề xuất tạo mới.'
+        )
+    else:
+        lines.append('\nKhông có hạng mục được đề xuất tạo mới.')
+
     return '\n'.join(lines)

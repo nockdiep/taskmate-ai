@@ -106,7 +106,46 @@ def _capability_note() -> None:
                     'và biên bản họp mới cần Agent thật (LangGraph). Sandbox có sẵn một lô F02 mẫu ở trang Phê duyệt.',
                     'info', 'info'))
 
+def _format_chat_markdown(content: str) -> str:
+    text = str(content or '')
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
 
+    # Tách các nhóm kết quả đối chiếu mục tiêu.
+    text = re.sub(
+        r'[ \t]+(?=- (?:Đã có|Có một phần|Chưa có|Chưa xác minh)\b)',
+        '\n\n',
+        text,
+    )
+
+    lines = []
+    source_lines = text.split('\n')
+    for index, line in enumerate(source_lines):
+        match = re.match(r'^(\s*)([-*]|\d+\.)\s+(.+)$', line)
+        if match:
+            indent, marker, body = match.groups()
+            prefix = f'{indent}{marker} '
+        else:
+            prefix = line[:len(line) - len(line.lstrip())]
+            body = line[len(prefix):]
+
+        # Only the renderer supplies emphasis. Escape the heading and its value just like ordinary text.
+        label = re.match(r'(?:\*\*.+?(?::\*\*|\*\*(?::|$))|#{1,6}[ \t]+\S.*|[^\W\d_][\w /()–-]*?:(?=\s|$))',
+                         body.rstrip())
+        following = source_lines[index + 1] if index + 1 < len(source_lines) else ''
+        starts_section = not match and (index == 0 or not source_lines[index - 1].strip())
+        has_body = following.strip() or (index + 2 < len(source_lines) and source_lines[index + 2].strip())
+        has_subitems = bool(re.match(r'^\s*([-*]|\d+\.)\s', following)) and (
+            not match or len(following) - len(following.lstrip()) > len(indent))
+        if label:
+            end = label.end()
+        elif (((starts_section and has_body) or has_subitems)
+              and re.fullmatch(r'[\w][\w ()/–-]*', body.rstrip())):
+            end = len(body.rstrip())
+        else:
+            end = 0
+        lines.append(prefix + (f'**{common.md(body[:end])}**' if end else '') + common.md(body[end:]))
+
+    return '\n'.join(lines)
 def _render_message(m: dict) -> None:
     """Hiển thị hội thoại; không cắt phản hồi nghiệp vụ theo giới hạn ký tự tùy ý.
 
@@ -116,7 +155,10 @@ def _render_message(m: dict) -> None:
     if m['role'] == 'ASSISTANT':
         content, _ = common.agent_message(content)
     with st.chat_message(_ROLE.get(m['role'], 'assistant')):
-        st.markdown(common.md(content))
+        if m['role'] == 'ASSISTANT':
+           st.markdown(_format_chat_markdown(content))
+        else:
+           st.markdown(common.md(content))
         if m.get('recommendation'):
             _render_read_only_recommendation(m['recommendation'])
 
@@ -124,7 +166,10 @@ def _render_message(m: dict) -> None:
 def _render_read_only_recommendation(view: dict) -> None:
     """Chi trinh bay du lieu F03 da validate; khong suy dien/rank lai va khong hien UUID noi bo."""
     rec = view.get('recommendation') or {}
-    st.markdown('#### Gợi ý người thực hiện')
+    st.html('<style>.st-key-tm_ws_transcript [data-testid="stChatMessage"] .tm-cand__sec-title,'
+            '.st-key-tm_ws_transcript [data-testid="stChatMessage"] [data-testid="stExpander"] summary p'
+            '{font-weight:700}</style>')
+    st.markdown('#### **Gợi ý người thực hiện**')
     for candidate in rec.get('candidates') or []:
         rank = candidate.get('rank')
         name = candidate.get('display_name') or 'Thành viên'

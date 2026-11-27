@@ -240,7 +240,66 @@ def _render_assignee_picker(rr_id: str, av: ActionView, opts: EditOptions) -> No
         return
     _submit(rr_id, [_item(av, ReviewDecision.EDIT, edited)], f'pick_{a.action_id}_{a.revision}')
 
+def _render_cycle_picker(rr_id: str, av: ActionView, opts: EditOptions) -> None:
+    a = av.action
 
+    if a.operation != Operation.CREATE_WORK_ITEM:
+        return
+
+    if not av.can_decide:
+        return
+
+    labels = {
+        NO_VALUE: 'Không gắn Cycle (Backlog)',
+        **dict(opts.cycles)
+    }
+
+    current = a.payload.cycle_id or NO_VALUE
+
+    if current not in labels:
+        st.warning('Chưa xác minh được Cycle hiện tại.')
+        return
+
+    if not opts.cycles:
+        st.caption('Chưa có danh sách Cycle khả dụng.')
+        return
+
+    order = list(labels)
+
+    with st.form(
+        key=f'tm_cycle_{a.action_id}_{a.revision}',
+        border=True
+    ):
+        choice = st.selectbox(
+            'Cycle (Sprint)',
+            order,
+            index=order.index(current),
+            format_func=lambda x: labels[x]
+        )
+
+        save = st.form_submit_button('Lưu Cycle')
+
+    if not save:
+        return
+
+    if choice == current:
+        st.info('Cycle không thay đổi.')
+        return
+
+    try:
+        edited = CreateWorkItemPayload.model_validate({
+            **a.payload.model_dump(),
+            'cycle_id': None if choice == NO_VALUE else choice
+        })
+    except ValidationError:
+        st.error('Lựa chọn Cycle không hợp lệ.')
+        return
+
+    _submit(
+        rr_id,
+        [_item(av, ReviewDecision.EDIT, edited)],
+        f'cycle_{a.action_id}_{a.revision}'
+    )
 def _render_edit_form(rr_id: str, av: ActionView, opts: EditOptions) -> None:
     a = av.action
     if a.operation != Operation.CREATE_WORK_ITEM:
@@ -358,6 +417,7 @@ def _render_work(av: ActionView, decision: ReviewDecision | None, pending_count:
         ('Người phụ trách', ui.esc(', '.join(av.assignee_names) or 'Chưa phân công')),
         ('Thời hạn', ui.esc(common.fmt_date(getattr(p, 'due_date', None)))),
         ('Ưu tiên', ui.esc(priorities.get(priority.value.lower(), 'Chưa xác định') if priority else 'Không đặt')),
+        ('Cycle', ui.esc(av.cycle_name or 'Chưa gắn Cycle')),
     ]))
     if decision is not None:
         st.caption('Đã duyệt' if decision == ReviewDecision.APPROVE else 'Đã từ chối')
@@ -421,6 +481,7 @@ def _render_group(group: ReviewGroup, opts: EditOptions) -> None:
                     st.button('Cập nhật trạng thái', key=f'tm_review_refresh_{aid}')
                 elif aid in awaiting and aid not in decisions:
                     _render_assignee_picker(rr_id, av, opts)
+                    _render_cycle_picker(rr_id, av, opts)
                     _render_decision_form(rr_id, av)
                     _render_edit_form(rr_id, av, opts)
                 elif av.can_edit:

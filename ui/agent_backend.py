@@ -70,6 +70,8 @@ from ui.demo_backend.service import (
 from ui.demo_backend.session import ActorContext, SandboxSessionStore
 from ui.demo_backend.trace_view import TraceView, build_trace_view
 from ui.services.trace_store import TraceSummary, summarize
+from agent.f01 import f01_answer
+from shared.models import SourceFeature
 
 MAX_MEETING_CHARS = 20000   # giới hạn kỹ thuật của UI (không có trong SPEC); vượt → từ chối, không cắt bằng chứng
 MAX_CHAT_CHARS = MAX_MEETING_CHARS
@@ -384,12 +386,56 @@ class AgentBackend:
                                error=directory.error)
 
     def login_member(self, member_id: str) -> str:
-        """Đăng nhập GIẢ LẬP theo member (workspace): member phải thuộc danh tính được phép. Chưa cấp quyền project nào —
-        project chỉ mở qua select_project (kiểm tra lại quyền theo project ngay lúc đó)."""
-        self._require_workspace()
-        option = next((m for m in self.list_login_members().members if m.member_id == member_id), None)             if member_id else None
+        directory = self._require_workspace()
+
+        if not member_id:
+            raise BackendError(
+                ErrorCode.NOT_FOUND,
+                'Chưa chọn thành viên.'
+            )
+
+        if isinstance(directory, PlaneRoleDirectory):
+            project_ids = directory.project_ids()
+            incomplete = directory.error is not None
+
+            for pid in sorted(project_ids):
+                roster = self._roster_or_none(pid)
+
+                if roster is None:
+                    incomplete = True
+                    continue
+
+                member = roster.get(member_id)
+
+                if taskmate_role_from_plane(member) is not None:
+                    return self._members.create(
+                        member_id,
+                        member.full_name or member.preferred_name
+                    )
+
+            if incomplete:
+                raise BackendError(
+                    ErrorCode.PAGINATION_INCOMPLETE,
+                    'Chưa xác minh được danh tính từ Plane. Vui lòng thử lại.'
+                )
+
+            raise BackendError(
+                ErrorCode.NOT_FOUND,
+                'Không tìm thấy thành viên trong danh tính được phép.'
+            )
+
+        option = next(
+            (m for m in self.list_login_members().members
+             if m.member_id == member_id),
+            None
+        )
+
         if option is None:
-            raise BackendError(ErrorCode.NOT_FOUND, 'Không tìm thấy thành viên trong danh tính được phép.')
+            raise BackendError(
+                ErrorCode.NOT_FOUND,
+                'Không tìm thấy thành viên trong danh tính được phép.'
+            )
+
         return self._members.create(member_id, option.full_name)
 
     def _access(self, member_id: str, project_id: str,
@@ -425,7 +471,7 @@ class AgentBackend:
         rec = self._member(member_token)
         refresh = getattr(directory, 'refresh', None)
         if callable(refresh):
-            refresh()                                    # "Làm mới danh sách": đọc lại discovery
+            refresh()
         plane_names, names_complete = self._plane_project_names(rec.member_id)
         ok, unverified = [], []
         for pid in sorted(directory.candidate_projects(rec.member_id)):
@@ -860,6 +906,15 @@ class AgentBackend:
                             and decision is not None and decision.decision.value == 'APPROVE'
                             and decision.consumed_at is None and req.payload_hashes.get(a.action_id) == a.payload_hash
                             and not getattr(self.runtime.review, 'is_claimed', lambda *_: True)(a.action_id, a.revision))
+            print(
+                "[REVIEW CHECK]",
+                "status:", a.status,
+                "reviewer_exists:", reviewer is not None,
+                "role_ok:", ok,
+                "pending:", pending,
+                "reason:", why,
+                flush=True
+            )
             rejected = rejections.get(a.action_id)
             note = _status_note(a.status)
             if rejected is not None and rejected.base_revision == a.revision and rejected.base_payload_hash == a.payload_hash:
@@ -934,7 +989,8 @@ class AgentBackend:
         try:
             reviewer = self.runtime.reviewer(session_user_id=actor.actor_id, project_id=actor.project_id,
                                              plane_member_id=actor.plane_member_id, snapshot=snap)
-        except PermissionError:
+        except PermissionError as exc:
+            print("[REVIEW PERMISSION]", type(exc).__name__, flush=True)
             reviewer = None
         return snap, members, cycles, reviewer
 
@@ -1185,11 +1241,39 @@ def describe_state(st: AgentGraphState) -> str:
     """Câu trả lời hiển thị dựng từ trạng thái THẬT của graph (không suy diễn thêm)."""
     if st.wait_state == WaitState.WAIT_USER and st.clarification is not None:
         return f'[Agent] {st.clarification.question}'
+
     if st.wait_state == WaitState.PENDING_REVIEW:
         pending = [a for a in st.draft_actions if a.status == ActionStatus.PENDING_REVIEW]
         titles = '; '.join(f'"{getattr(a.payload, "title", a.action_id)}"' for a in pending)
-        return (f'[Agent] Đã lập {len(pending)} đề xuất (F07 đạt), đang chờ phê duyệt: {titles}. '
-                'Chưa có thay đổi nào trên Plane.')
+
+        summary = (
+            f'Đã lập {len(pending)} đề xuất (F07 đạt), '
+            f'đang chờ phê duyệt: {titles}. '
+            'Chưa có thay đổi nào trên Plane.'
+        )
+
+        if (
+            st.f01_result is not None
+            and st.proposal_batch is not None
+            and st.proposal_batch.source_feature == SourceFeature.F01
+            and st.f01_result.batch_id == st.proposal_batch.batch_id
+            and st.f01_result.project_id == st.project_id
+            and st.f01_result.read_complete
+        ):
+            work_item_titles = {
+                r.source_id: r.name
+                for r in st.observed_records.values()
+                if r.kind == 'WORK_ITEM' and r.name
+            }
+
+            report = f01_answer(
+                st.f01_result,
+                work_item_titles
+            )
+
+            return f'[Agent] {report}\n\n{summary}'
+
+        return f'[Agent] {summary}'
     if st.answer_text:
         return f'[Agent] {st.answer_text}'
     reason = st.stop_reason.value if st.stop_reason else 'NONE'

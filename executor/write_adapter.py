@@ -524,6 +524,12 @@ def _q(value: str) -> str:
 
 
 _ERROR_FIELD = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
+_VALIDATION_HINTS = (
+    (re.compile(r'Assignees \[.*\] are not active members of this project'), 'assignees'),
+    (re.compile(r'Labels \[.*\] do not belong to this project'), 'labels'),
+    (re.compile(r'Invalid HTML passed|html content is not valid'), 'description_html'),
+    (re.compile(r'Start date cannot exceed target date'), 'target_date'),
+)
 
 
 def _error_fields(raw: bytes | None) -> list[str]:
@@ -535,13 +541,22 @@ def _error_fields(raw: bytes | None) -> list[str]:
         return []
     if not isinstance(data, dict):
         return []
-    return [k for k in data if isinstance(k, str) and _ERROR_FIELD.fullmatch(k)][:10]
+    fields = [k for k in data if isinstance(k, str) and _ERROR_FIELD.fullmatch(k)]
+    for key in ('non_field_errors', 'error'):
+        messages = data.get(key)
+        if isinstance(messages, str):
+            messages = [messages]
+        if isinstance(messages, list):
+            fields.extend(field for pattern, field in _VALIDATION_HINTS
+                          if any(isinstance(msg, str) and pattern.fullmatch(msg) for msg in messages))
+    return list(dict.fromkeys(fields))[:10]
 
 
 class PlaneWriteAdapter(_WriteFlow):
     """Ghi Plane qua REST API v1. Mỗi request đúng 1 lần; mọi kết quả mơ hồ → UNKNOWN_WRITE_RESULT."""
 
     provenance = REST_PROVENANCE
+    execution_adapter = REST_PROVENANCE
 
     def __init__(self, *, token: str, workspace_slug: str, base_url: str, transport: HttpTransport | None = None,
                  token_source: str = 'explicit'):
@@ -693,6 +708,7 @@ class MockPlaneWriteAdapter(_WriteFlow):
         self.snapshot: dict[str, Any] = copy.deepcopy(snapshot) if snapshot is not None else load_fixture(snapshot_path)
         self.unknown_applied = unknown_applied
         self.partial_error_code = partial_error_code
+        self.execution_adapter = 'mock-write'
         self.provenance = f'mock-write:{mode}:{self.snapshot.get("dataset_version", "?")}'
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         counter = itertools.count(1)

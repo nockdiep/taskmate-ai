@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 import threading
@@ -52,6 +53,7 @@ from functools import partial
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -157,6 +159,7 @@ try:
         MemberEvidence,
         MockRanker,
         RankingRequest,
+        TaskUnderstanding,
         make_ranker,
         tokenize,
         validate_ranked_candidates,
@@ -178,6 +181,7 @@ except ImportError:  # chay truc tiep: python f03/recommend.py
         MemberEvidence,
         MockRanker,
         RankingRequest,
+        TaskUnderstanding,
         make_ranker,
         tokenize,
         validate_ranked_candidates,
@@ -386,6 +390,13 @@ class F03Store:
     limitations: list = field(default_factory=list)
     # For Plane reads retain the original pages, including completeness and conflicting records.
     verification_snapshot: InMemoryPlaneSnapshot | None = None
+    # Trang thai doc nguon co cau truc (chan doan an toan, chi ma/so dem): members_complete, members_error,
+    # work_items_complete, work_items_error, members_read, work_items_read, skill_store. Rong = nguon snapshot.
+    read_status: dict = field(default_factory=dict)
+    # B2: index Live (f03.index_sync.LiveIndex) da dong bo tu CHINH lan doc Plane nay + ket qua dong bo (chan doan).
+    # None -> nhanh Live cu (FTS tai db_path neu co, khong thi fallback cau truc tren du lieu Plane).
+    live_index: Any = None
+    index_status: dict = field(default_factory=dict)
 
     def evidence_snapshot(self) -> InMemoryPlaneSnapshot:
         if self.verification_snapshot is not None:
@@ -455,9 +466,12 @@ def load_store(snapshot_path: Path | None = None,
 # Buoc 1 — phan tich draft -> requirements (deterministic)
 # ---------------------------------------------------------------------------
 
-def analyse_requirements(draft: WorkItemDraft) -> list[str]:
-    """Rut requirements tu draft (dac ta §5.4 buoc 1): nhiem vu, ky
-    nang cot loi, do uu tien, han. Deterministic — khong goi LLM."""
+def analyse_requirements(draft: WorkItemDraft, task: TaskUnderstanding | None = None) -> list[str]:
+    """Rut requirements theo SPEC v7.2 §5.4 buoc 1, khong goi them LLM.
+
+    Du kien explicit giu nguyen. Mo rong semantic chi duoc ghi la INFERENCE de retrieval/ranker doi chieu,
+    khong bien thanh ky nang bat buoc hay fact trong output §5.5.
+    """
     reqs = [f"Nhiệm vụ: {draft.title}"]
     if draft.description:
         reqs.append(f"Mô tả: {draft.description}")
@@ -471,7 +485,87 @@ def analyse_requirements(draft: WorkItemDraft) -> list[str]:
     if draft.acceptance_criteria:
         reqs.append(
             "Tiêu chí chấp nhận: " + "; ".join(draft.acceptance_criteria))
+    if task is not None:
+        nature = [x for x in task.work_nature if x != "UNKNOWN"]
+        if nature:
+            reqs.append("Bản chất công việc (INFERENCE, không phải yêu cầu bắt buộc): " + ", ".join(nature))
+        if task.inferred_concepts:
+            reqs.append("Khái niệm/kỹ năng có thể chuyển giao (INFERENCE để đối chiếu evidence): "
+                        + ", ".join(task.inferred_concepts))
+        if task.complexity == "UNKNOWN":
+            reqs.append("Độ phức tạp: UNKNOWN (người dùng chưa cung cấp đủ căn cứ)")
     return reqs
+
+
+_TASK_CONCEPTS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
+    (("đăng nhập", "xác thực", "authentication", "login", "jwt", "oauth", "phân quyền", "authorization"),
+     ("authentication", "authorization", "identity", "access control", "JWT", "OAuth"),
+     ("Rủi ro suy luận: bảo mật danh tính và kiểm soát truy cập cần được kiểm chứng bằng evidence.",)),
+    (("thanh toán", "payment", "checkout"),
+     ("payment", "checkout", "transaction", "order processing"),
+     ("Rủi ro suy luận: tính đúng đắn giao dịch và xử lý lỗi thanh toán.",)),
+    (("cơ sở dữ liệu", "database", "sql", "migration", "migrate"),
+     ("database", "SQL", "data migration", "data integrity"),
+     ("Rủi ro suy luận: toàn vẹn dữ liệu và khả năng rollback.",)),
+    (("frontend", "giao diện", "ui", "react", "vue"),
+     ("frontend", "user interface", "React", "accessibility"), ()),
+    (("kiểm thử", "testing", "test", "qa", "quality assurance"),
+     ("testing", "quality assurance", "integration testing", "automation"), ()),
+    (("triển khai", "deploy", "deployment", "devops", "ci/cd"),
+     ("deployment", "DevOps", "CI/CD", "observability"),
+     ("Rủi ro suy luận: gián đoạn dịch vụ và khả năng phục hồi khi triển khai.",)),
+)
+
+
+def understand_task(draft: WorkItemDraft) -> TaskUnderstanding:
+    """Phan tich deterministic, than trong, de retrieval va ranker dung chung.
+
+    required_skills/constraints la FACT tu draft. Concept/risk mo rong chi la INFERENCE phuc vu retrieval;
+    ranker duoc nhac khong bien chung thanh yeu cau bat buoc. Khong tu gan complexity/seniority.
+    """
+    raw = " ".join(x for x in (draft.title, draft.description or "") if x).casefold()
+    ascii_tokens = set(re.findall(r"[a-z0-9+#./-]+", raw))
+
+    def has_trigger(term: str) -> bool:
+        folded = term.casefold()
+        # Tranh substring sai: "ui" trong "build", "test" trong "contest", "qa" trong token dai.
+        return folded in ascii_tokens if folded.isascii() and " " not in folded else folded in raw
+    inferred: list[str] = []
+    risks: list[str] = []
+    nature: list[str] = []
+    for triggers, concepts, inferred_risks in _TASK_CONCEPTS:
+        if any(has_trigger(term) for term in triggers):
+            inferred.extend(concepts)
+            risks.extend(inferred_risks)
+            nature.append(concepts[0])
+    explicit = list(dict.fromkeys(s.strip() for s in (draft.required_skills or []) if s and s.strip()))
+    inferred = list(dict.fromkeys(x for x in inferred if x.casefold() not in {s.casefold() for s in explicit}))
+    unknowns: list[str] = []
+    if not explicit:
+        unknowns.append("Kỹ năng bắt buộc chưa được người dùng chỉ định rõ.")
+    if draft.due_date is None:
+        unknowns.append("Deadline chưa được cung cấp.")
+    if not draft.acceptance_criteria:
+        unknowns.append("Tiêu chí chấp nhận chưa được cung cấp.")
+    constraints = {
+        "priority_explicit": draft.priority.value if draft.priority else None,
+        "due_date_explicit": draft.due_date.isoformat() if draft.due_date else None,
+        "acceptance_criteria_explicit": list(draft.acceptance_criteria or []),
+    }
+    query_parts = [draft.title, draft.description or "", *explicit, *inferred]
+    return TaskUnderstanding(
+        business_goal=draft.title,
+        work_nature=list(dict.fromkeys(nature)) or ["UNKNOWN"],
+        explicit_required_skills=explicit,
+        inferred_concepts=inferred,
+        supporting_skills=[],
+        constraints=constraints,
+        complexity="UNKNOWN",
+        technical_risks=risks,
+        business_risks=[],
+        unknowns=unknowns,
+        retrieval_query=" ".join(x for x in query_parts if x).strip(),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -518,28 +612,111 @@ def eligible_members(store: F03Store, project_id: str,
 # Buoc 3 — du kien tung member + retrieval + fallback cau truc
 # ---------------------------------------------------------------------------
 
+HISTORY_DESCRIPTION_CHARS = 240
+
+# state_group -> trang thai hoan thanh dua cho ranker. CHI anh xa nhom trang thai do nguon cung cap (Plane: backlog/
+# unstarted/started/completed/cancelled; seed WI-08: todo/in_progress/done/cancelled); KHONG suy ra tu ten/ID state
+# hay tu due_date. Thieu/la -> UNKNOWN (ranker khong duoc khang dinh da hoan thanh).
+_COMPLETION_BY_GROUP = {
+    "completed": "COMPLETED", "done": "COMPLETED",
+    "started": "IN_PROGRESS", "in_progress": "IN_PROGRESS",
+    "backlog": "NOT_STARTED", "unstarted": "NOT_STARTED", "todo": "NOT_STARTED",
+    "cancelled": "CANCELLED",
+}
+
+
+def item_state_group(store: F03Store, item: dict) -> str | None:
+    """state_group cua Work Item: uu tien work_item_meta (seed WI-08 / Plane store), roi truong cua chinh item."""
+    group = (store.work_item_meta.get(item["work_item_id"], {}) or {}).get("state_group") or item.get("state_group")
+    return str(group).strip().lower() if group else None
+
+
+def completion_status(state_group: str | None) -> str:
+    return _COMPLETION_BY_GROUP.get(state_group or "", "UNKNOWN")
+
+
+def ranking_data_status(store: F03Store, retrieval_complete: bool) -> dict:
+    """Muc day du cua du lieu dua cho ranker (do backend xac dinh, khong suy dien):
+    - work_history: COMPLETE (doc du Work Item) | INCOMPLETE (doc thieu, van co mot phan) | UNAVAILABLE (khong doc
+      duoc gi). Nguon Plane dung read_status; nguon snapshot/fixture khong co read_status thi dung data_complete.
+    - skill_profiles: AVAILABLE | NONE; retrieval: COMPLETE | INCOMPLETE.
+    - limitations: cac gioi han doc du lieu that (rut gon) de ranker phan anh trong rationale."""
+    rs = store.read_status or {}
+    if "work_items_complete" in rs:
+        if rs.get("work_items_complete") is True:
+            history = "COMPLETE"
+        else:
+            history = "INCOMPLETE" if store.work_items else "UNAVAILABLE"
+    else:
+        history = "COMPLETE" if store.data_complete else "INCOMPLETE"
+    limits = [str(x)[:200] for x in dict.fromkeys(store.limitations or [])][:6]
+    return {
+        "work_history": history,
+        "skill_profiles": "AVAILABLE" if any(store.skill_profiles.values()) else "NONE",
+        "retrieval": "COMPLETE" if retrieval_complete else "INCOMPLETE",
+        "data_complete": bool(store.data_complete),
+        "limitations": limits,
+    }
+
+
+def _excerpt(text: str | None, limit: int = HISTORY_DESCRIPTION_CHARS) -> str:
+    flat = " ".join((text or "").split())
+    return flat if len(flat) <= limit else flat[:limit].rstrip() + "…"
+
+
+HISTORY_COMPLETED_RESERVE = 3
+
+
+def _history_row(store: F03Store, it: dict) -> dict:
+    group = item_state_group(store, it)
+    return {
+        "work_item_id": it["work_item_id"],
+        "title": it.get("title", ""),
+        "description_excerpt": _excerpt(it.get("description")),
+        "state_group": group or "",
+        "completion": completion_status(group),
+        "updated_at": it.get("updated_at") or "",
+        "due_date": it.get("due_date") or "",
+        "priority": it.get("priority") or "",
+    }
+
+
 def _member_history(store: F03Store, member_id: str,
-                    limit: int = 10) -> list[dict]:
+                    limit: int = 10, completed_reserve: int = HISTORY_COMPLETED_RESERVE) -> list[dict]:
     """Lich su Work Item cua member (khong tinh Cancelled), moi nhat
-    truoc. Dung lam 'history' cho ranker + fallback cau truc."""
+    truoc. Dung lam 'history' cho ranker + fallback cau truc.
+
+    Moi muc mang du lieu Plane da doc (khong suy dien): work_item_id, title, doan trich description, state_group +
+    completion (anh xa tu state_group, UNKNOWN khi thieu), updated_at, due_date, priority. Duoc giao mot Work Item
+    KHONG chung minh da hoan thanh hay co nang luc — completion chi COMPLETED khi state_group la completed/done."""
     items = [
         it for it in store.work_items.values()
         if member_id in (it.get("assignee_ids") or [])
-        and (store.work_item_meta.get(it["work_item_id"], {})
-             .get("state_group") != "cancelled")
+        and item_state_group(store, it) != "cancelled"
     ]
     items.sort(key=lambda it: (it.get("updated_at") or "",
                                it["work_item_id"]), reverse=True)
-    return [
-        {
-            "work_item_id": it["work_item_id"],
-            "title": it.get("title", ""),
-            "state_id": it.get("state_id", ""),
-            "due_date": it.get("due_date") or "",
-            "priority": it.get("priority") or "",
-        }
-        for it in items[:limit]
-    ]
+    window = items[:limit]
+    # Counterfactual 2026-11-24: viec moi day Work Item DA HOAN THANH (bang chung manh nhat) ra khoi cua so gan nhat.
+    # Giu them TOI DA `completed_reserve` Work Item COMPLETED gan nhat nam ngoai cua so (tran token co dinh), khong dua
+    # toan bo lich su vao prompt.
+    reserved = [it for it in items[limit:]
+                if completion_status(item_state_group(store, it)) == "COMPLETED"][:completed_reserve]
+    return [_history_row(store, it) for it in (*window, *reserved)]
+
+
+def _annotate_evidence_state(store: F03Store, member_id: str, ev: MemberEvidence) -> None:
+    """Gan trang thai cho evidence TU Work Item Plane cua store (nguon da doc), KHONG tu ket qua retrieval: evidence nam
+    ngoai cua so history van mang dung COMPLETED / IN_PROGRESS / NOT_STARTED. Item khong co trong store hoac khong con
+    giao cho member -> UNKNOWN (khong suy dien)."""
+    item = store.work_items.get(ev.work_item_id)
+    if item is None or member_id not in (item.get("assignee_ids") or []):
+        ev.completion, ev.state_group = "UNKNOWN", None
+        return
+    group = item_state_group(store, item)
+    ev.state_group = group
+    ev.completion = completion_status(group)
+    ev.updated_at = item.get("updated_at") or None
 
 
 def structured_fallback_evidence(store: F03Store, member_id: str,
@@ -594,7 +771,19 @@ def _retrieve(store: F03Store, project_id: str, member_id: str,
             wid: item_source_hash(item)
             for wid, item in store.work_items.items()
             if member_id in (item.get("assignee_ids") or [])
+            and item_state_group(store, item) != "cancelled"
         }
+        if store.live_index is not None:
+            # B2: hybrid FTS + semantic tren index dong bo tu CHINH lan doc Plane nay; moi ket qua doi chieu
+            # project/member/source_hash voi Work Item hien tai. Index loi -> limitation, van dung du lieu Plane.
+            try:
+                return store.live_index.retrieve(project_id, member_id, query_text, expected_hashes=expected,
+                                                 top_k=top_k)
+            except Exception as exc:  # noqa: BLE001
+                return {"evidence": [], "backend": "live_index_error",
+                        "completeness": {"complete": False, "reason": f"index loi ({type(exc).__name__})"},
+                        "limitations": [f"Index Live loi ({type(exc).__name__}) — dung fallback cau truc tren Work "
+                                        "Item doc tu Plane."]}
         try:
             return _fts_retrieve(project_id, member_id, query_text, top_k=top_k,
                                  db_path=store.db_path, expected_hashes=expected)
@@ -659,7 +848,9 @@ def build_member_bundle(store: F03Store, project_id: str, member: dict,
             work_item_id=e["work_item_id"],
             title=e.get("title", ""),
             excerpt=e.get("excerpt", ""),
-            source="rag",
+            # Live index: "semantic" (Chroma) / "fts" (tu khoa); nguon cu khong ghi -> "rag" nhu truoc.
+            source=e.get("source") or "rag",
+            similarity=e.get("similarity"),
         ))
     structured_used = False
     if not evidence:
@@ -670,6 +861,8 @@ def build_member_bundle(store: F03Store, project_id: str, member: dict,
         limitations.append(
             f"RAG/FTS khong tra ket qua cho {mid} — dung fallback "
             "cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.")
+    for ev in evidence:
+        _annotate_evidence_state(store, mid, ev)
 
     skill_profiles = []
     for p in profiles:
@@ -695,15 +888,20 @@ def build_member_bundle(store: F03Store, project_id: str, member: dict,
             "overdue_count": wl.get("overdue_count", 0),
             "due_soon_count": wl.get("due_soon_count", 0),
             "as_of": wl.get("as_of"),
+            # B4: chi cac truong nguon THUC SU cung cap (Plane: state_group/priority/due_date); khong bia gio/effort.
+            **{k: extra[k] for k in ("in_progress_count", "not_started_count", "unknown_state_count",
+                                     "open_priority_counts", "nearest_open_due_date") if k in extra},
         },
-        remaining_hours=float(extra.get("remaining_hours", 0) or 0),
+        # Nguon khong cung cap gio con lai (Plane) -> None, KHONG 0.0 (0 gio = "het viec" la khang dinh sai).
+        remaining_hours=(float(extra["remaining_hours"]) if extra.get("remaining_hours") is not None else None),
         completed_count=int(extra.get("completed_count", 0) or 0),
         evidence=evidence,
         retrieval_backend=result.get("backend", backend),
         structured_fallback_used=structured_used,
     )
     counts = {
-        "rag": len(evidence) if not structured_used else 0,
+        "rag": (sum(1 for e in evidence if e.source in ("rag", "semantic")) if not structured_used else 0),
+        "fts": (sum(1 for e in evidence if e.source == "fts") if not structured_used else 0),
         "structured_fallback": len(evidence) if structured_used else 0,
         "retrieval_complete": retrieval_complete,
     }
@@ -765,8 +963,19 @@ def recommend_assignees(
     budget: F03Budget | None = None,
     top_k: int = DEFAULT_TOP_K,
     fallback_to_mock: bool = False,
+    diagnostics: dict | None = None,
+    member_ids: frozenset[str] | None = None,
 ) -> Recommendation:
     """Tool tong hop F03 (dac ta §5.4). Chi de xuat — khong ghi Plane.
+
+    diagnostics (tuy chon, tham so ra): neu truyen dict, F03 ghi chan doan AN TOAN cua lan chay thanh cong
+    (ranking_status, so member xep hang / khong co can cu, metadata response ranker, trang thai doc nguon). Lan chay
+    loi mang chan doan trong exception (F03OutputRejectedError / F03RankerUnavailableError) nhu truoc.
+
+    Khong xep hang gia (A4): member khong co ho so ky nang lan lich su Work Item da doc khong duoc dua cho ranker;
+    khong ai co can cu -> khong goi ranker, candidates=[] + limitation co ma F03_NO_RANKING; ranker danh gia moi
+    ung vien INSUFFICIENT_DATA -> candidates=[] (khong trinh bay thu hang vo nghia). Nguoi duyet van chon assignee
+    hop le o F06 nhu hien tai.
 
     - Ranker LLM loi/timeout -> F03RankerUnavailableError (SPEC §0.1); KHONG tu dung MockRanker (diem trong so,
       trai §0/§5.1). fallback_to_mock=True chi danh cho offline/test (bat tuong minh); adapter Agent khong bat.
@@ -788,10 +997,14 @@ def recommend_assignees(
             f"project_id {project_id!r} khac snapshot "
             f"({store.project_id!r}) — chay seed cho dung project.")
 
-    requirements = analyse_requirements(draft)
+    task_understanding = understand_task(draft)
+    requirements = analyse_requirements(draft, task_understanding)
     eligible, limitations = eligible_members(
         store, project_id, inp.explicit_assignee)
     eligible_ids = [m["member_id"] for m in eligible]
+    if member_ids is not None and (not member_ids or not member_ids.issubset(eligible_ids)):
+        raise F03OutputRejectedError("Phạm vi so sánh chứa thành viên chưa xác minh đủ điều kiện.",
+                                     diagnostic={"stage": "roster_validation", "reason_code": "invalid_candidate_scope"})
 
     # --- Chon ranker (khong block khi thieu key) ---
     client: LLMClient
@@ -814,18 +1027,25 @@ def recommend_assignees(
             "Du lieu seed_demo (MiniShop, chua phai Plane that) — "
             "doi WI-07 Gate PASS moi co ID Plane that.")
     limitations.extend(store.limitations)  # gioi han khi doc Plane (thieu membership/trang/state_group/ho so)
+    idx = store.index_status or {}
+    if store.live_index is not None and idx.get("status") != "COMPLETE":
+        # Khong bao dong bo thanh cong khi moi cap nhat mot phan; truy xuat van doi chieu hash voi Plane hien tai.
+        limitations.append(
+            f"Index Live chua dong bo day du ({idx.get('status') or 'UNKNOWN'}: fts={idx.get('fts')}, "
+            f"chroma={idx.get('chroma')}, con cho={idx.get('pending', 0)}"
+            + (", hoan xoa vi doc Plane chua du" if idx.get("deletions_deferred") else "")
+            + (f", ly do={idx.get('reason')}" if idx.get("reason") else "") + ").")
 
     # --- Buoc 3: doc tung member trong ngan sach ---
-    query_text = " ".join([
-        draft.title or "",
-        draft.description or "",
-        " ".join(draft.required_skills or []),
-    ]).strip()
+    # C1: Task Understanding phai dan retrieval, khong chi duoc tao sau khi da lay evidence.
+    # inferred_concepts chi mo rong query; ranker van nhan ro day la inference, khong phai required skill.
+    query_text = task_understanding.retrieval_query
     bundles: list[MemberBundle] = []
     evaluated: list[str] = []
     reads_used = 0
     max_reads = budget.max_reads(len(eligible_ids))
     rag_total = 0
+    fts_total = 0
     fb_total = 0
     members_with_evidence = 0
     budget_hit = False
@@ -885,6 +1105,7 @@ def recommend_assignees(
         bundles.append(bundle)
         evaluated.append(member["member_id"])
         rag_total += counts["rag"]
+        fts_total += counts.get("fts", 0)
         fb_total += counts["structured_fallback"]
         retrieval_complete_all = (retrieval_complete_all
                                   and counts["retrieval_complete"])
@@ -893,9 +1114,35 @@ def recommend_assignees(
         limitations.extend(bundle_lim)
         retrieval_lims.extend(bundle_lim)
 
+    # --- Buoc 3b (A4): can cu toi thieu de xep hang — ho so ky nang HOAC lich su Work Item da doc ---
+    # Coverage describes retrieval for the project. Ranking answers the user's narrower comparison.
+    pool = bundles if member_ids is None else [b for b in bundles if b.member_id in member_ids]
+    ranked_bundles = [b for b in pool if b.skill_profiles or b.history]
+    no_basis = [b.member_id for b in pool if not (b.skill_profiles or b.history)]
+    ranking_status = "RANKED"
+    if not eligible_ids:
+        ranking_status = "NO_ELIGIBLE_MEMBERS"
+    elif bundles and not ranked_bundles and not timeout_hit:
+        if store.read_status.get("work_items_complete") is False and not store.work_items:
+            ranking_status = "NO_RANKING_WORK_ITEMS_UNREADABLE"
+            why = (f"khong doc duoc Work Item cua project tu Plane "
+                   f"({store.read_status.get('work_items_error') or 'INCOMPLETE'}) nen khong co lich su lam can cu")
+        elif not store.data_complete:
+            ranking_status = "NO_RANKING_DATA_INCOMPLETE"
+            why = "du lieu doc chua day du va khong thanh vien nao co ho so ky nang hay lich su Work Item"
+        else:
+            ranking_status = "NO_RANKING_NO_EVIDENCE"
+            why = "da doc du nhung khong thanh vien nao co ho so ky nang hay lich su Work Item"
+        limitations.append(f"F03_NO_RANKING:{ranking_status} — {why}; khong goi ranker, khong xep hang "
+                           "(nguoi duyet tu chon assignee hop le).")
+    elif no_basis:
+        limitations.append(f"{len(no_basis)} thanh vien khong co ho so ky nang hay lich su Work Item da doc "
+                           f"({', '.join(no_basis)}) — khong dua vao xep hang; van co the duoc chon thu cong.")
+    ranked_ids = {b.member_id for b in ranked_bundles}
+
     # --- Buoc 4: ranker so sanh (trong ngan sach con lai) ---
     ranked: list = []
-    if bundles and not timeout_hit:
+    if ranked_bundles and not timeout_hit:
         ranking_req = RankingRequest(
             requirements=requirements,
             draft_title=draft.title,
@@ -904,7 +1151,9 @@ def recommend_assignees(
             priority=draft.priority.value if draft.priority else None,
             due_date=draft.due_date.isoformat() if draft.due_date
             else None,
-            members=bundles,
+            members=ranked_bundles,
+            task_understanding=task_understanding,
+            data_status=ranking_data_status(store, retrieval_complete_all),
         )
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -996,6 +1245,8 @@ def recommend_assignees(
                                      diagnostic={**_response_diag(client), "stage": "candidate_count",
                                                  "reason_code": "too_many_candidates",
                                                  "candidate_count": len(ranked)})
+    # C4/C5 deterministic reflection khong can critic LLM. Candidate trung tiep tuc de Recommendation schema/F07
+    # bat tai boundary cu, tranh tao hai nguon diagnostic cho cung mot vi pham.
     llm_note = ([] if mock_used else [
         "Rationale/related experience do LLM tạo, không phải sự thật "
         "đã được verifier xác minh; chỉ member/evidence refs được "
@@ -1010,6 +1261,13 @@ def recommend_assignees(
                 **_response_diag(client), "stage": "roster_validation",
                 "reason_code": "member_not_in_project_roster", "field_path": f"candidates[{idx}].member_id",
                 "in_evaluated_member_ids": cand.member_id in evaluated})
+        if cand.member_id not in ranked_ids:
+            # Member thuoc project nhung KHONG nam trong du lieu gui ranker (khong co can cu) -> ranker tu them
+            # ung vien ngoai input: reject, khong sua ngam (SPEC §5.7).
+            raise F03OutputRejectedError("Ranker neu member khong co trong du lieu xep hang — reject (SPEC §5.7).",
+                                         diagnostic={**_response_diag(client), "stage": "roster_validation",
+                                                     "reason_code": "member_not_in_ranking_input",
+                                                     "field_path": f"candidates[{idx}].member_id"})
         wl = store.workload_by_member.get(cand.member_id, {})
         as_of_raw = wl.get("as_of") or store.snapshot_at
         as_of = datetime.fromisoformat(
@@ -1045,6 +1303,17 @@ def recommend_assignees(
                     "field_path": errors[0]["field_path"] if errors else f"candidates[{idx}]",
                     "schema_errors": errors}) from None
 
+    # A4: moi ung vien deu INSUFFICIENT_DATA -> thu hang khong co y nghia; khong trinh bay danh sach xep hang.
+    # Day la chinh sach hien thi tuong minh (khong doi danh gia cua ranker): ly do giu trong limitation.
+    if candidates and all(c.fit_level.value == "INSUFFICIENT_DATA" for c in candidates):
+        ranking_status = "NO_RANKING_INSUFFICIENT_EVIDENCE"
+        limitations.append(f"F03_NO_RANKING:{ranking_status} — ranker danh gia ca {len(candidates)} ung vien "
+                           "INSUFFICIENT_DATA (khong du bang chung) nen khong trinh bay thu hang; nguoi duyet "
+                           "tu chon assignee hop le.")
+        candidates = []
+    elif ranking_status == "RANKED" and not candidates:
+        ranking_status = "NOT_RANKED_TIMEOUT_OR_BUDGET" if (timeout_hit or budget_hit) else "RANKER_RETURNED_EMPTY"
+
     # --- Coverage + Recommendation ---
     all_evaluated = (not budget_hit and not timeout_hit
                      and set(evaluated) == set(eligible_ids)
@@ -1062,6 +1331,7 @@ def recommend_assignees(
         "members_with_evidence": members_with_evidence,
         "members_attempted": len(evaluated),
         "source_counts": {"rag": rag_total,
+                          **({"fts": fts_total} if fts_total else {}),
                           "structured_fallback": fb_total},
         "limitations": list(dict.fromkeys(retrieval_lims)),
     })
@@ -1097,6 +1367,15 @@ def recommend_assignees(
                             else "f07_rejected"),
             "field_path": f07_errors[0].get("field") if f07_errors else None,
             "policy_rule_ids": rules, "f07_errors": f07_errors})
+    if diagnostics is not None:
+        diagnostics.update({
+            **({} if mock_used else _response_diag(client)),
+            "stage": "completed", "ranking_status": ranking_status,
+            "members_eligible": len(eligible_ids), "members_evaluated": len(evaluated),
+            "members_ranked_input": len(ranked_bundles), "members_without_basis": len(no_basis),
+            "candidates": len(candidates), "retrieval_complete": retrieval_read_complete,
+            "data_complete": data_complete, "ranker": "mock" if mock_used else "llm",
+        })
     return recommendation
 
 

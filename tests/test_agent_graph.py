@@ -309,21 +309,21 @@ def test_tool_call_budget_15_then_limit_reached():
     assert r.state.draft_actions == []
 
 
-def test_agent_time_60s_limit_reached():
+def test_agent_time_budget_limit_reached():  # P6: 120s/run
     clock = FakeClock()
     plane = FakePlaneRead(clock)
-    plane.latency_s['search_work_items'] = 25.0
+    plane.latency_s['search_work_items'] = 50.0
     script = [T('search_work_items', project_id='proj-web', query=f'q{i}') for i in range(5)]
     r = run_agent(ScriptedLLM(script), project_id='proj-web', plane=plane, clock=clock)
     assert r.state.stop_reason == StopReason.LIMIT_REACHED and r.state.limit_kind == 'agent_time'
-    assert len(r.plane.calls) == 3 and r.state.active_elapsed_ms >= 60_000
+    assert len(r.plane.calls) == 3 and r.state.active_elapsed_ms >= 120_000
 
 
 def test_llm_think_time_counts_toward_agent_time():
     clock = FakeClock()
-    llm = ScriptedLLM([T('search_work_items', project_id='proj-web', query=f'q{i}') for i in range(5)], clock=clock, think_s=31.0)
+    llm = ScriptedLLM([T('search_work_items', project_id='proj-web', query=f'q{i}') for i in range(5)], clock=clock, think_s=61.0)
     r = run_agent(llm, project_id='proj-web', clock=clock)
-    # lượt 1: 31s → gọi tool; lượt 2: 62s ≥ 60s → execute_read_tool kiểm tra lại ngân sách và dừng trước khi gọi
+    # lượt 1: 61s → gọi tool; lượt 2: 122s ≥ 120s → execute_read_tool kiểm tra lại ngân sách và dừng trước khi gọi
     assert r.state.limit_kind == 'agent_time' and len(r.plane.calls) == 1
 
 
@@ -428,7 +428,7 @@ def test_trace_sink_failure_does_not_change_agent_result():
 
 def test_H1_terminal_decision_after_slow_llm_call_is_discarded():
     clock = FakeClock()
-    llm = ScriptedLLM([D('ANSWER_READ_ONLY', 'trả lời', answer_text='Có 2 project')], clock=clock, think_s=61.0)
+    llm = ScriptedLLM([D('ANSWER_READ_ONLY', 'trả lời', answer_text='Có 2 project')], clock=clock, think_s=121.0)
     r = run_agent(llm, clock=clock)
     assert r.state.stop_reason == StopReason.LIMIT_REACHED and r.state.limit_kind == 'agent_time'
     assert r.state.answer_text is None
@@ -439,14 +439,14 @@ def test_H1_terminal_decision_after_slow_llm_call_is_discarded():
 def test_H1_proposal_after_slow_llm_call_is_not_built():
     clock = FakeClock()
     script = [D('RUN_F05_EXTRACTION', 'trích'), T('search_work_items', project_id='proj-web', query='mật khẩu'), PROPOSE_UNASSIGNED]
-    llm = ScriptedLLM(script, [f05()], clock=clock, think_s=21.0)  # 3 lượt route = 63s
+    llm = ScriptedLLM(script, [f05()], clock=clock, think_s=41.0)  # 3 lượt route = 123s
     r = run_agent(llm, clock=clock)
     assert r.state.limit_kind == 'agent_time' and r.state.draft_actions == []
 
 
 def test_H1_f05_result_discarded_when_extraction_exceeds_limit():
     clock = FakeClock()
-    llm = ScriptedLLM([D('RUN_F05_EXTRACTION', 'trích')], [f05()], clock=clock, f05_think_s=70.0)
+    llm = ScriptedLLM([D('RUN_F05_EXTRACTION', 'trích')], [f05()], clock=clock, f05_think_s=130.0)
     r = run_agent(llm, clock=clock)
     assert r.state.limit_kind == 'agent_time' and r.state.f05_extraction is None
 
@@ -530,7 +530,7 @@ def test_B2_incomplete_pagination_cannot_be_answered_as_absence():
 def test_B2_clipped_observation_cannot_be_answered_as_absence():
     clock = FakeClock()
     data = load_fixture()
-    data['work_items']['proj-web'][2]['description'] = 'z' * 260 + ' quên mật khẩu'
+    data['work_items']['proj-web'][2]['description'] = 'z' * 4100 + ' quên mật khẩu'  # > per-field cap even in full view
     script = [T('search_work_items', project_id='proj-web', query=None),
               D('ANSWER_READ_ONLY', 'không thấy', answer_text='Chưa có task nào về quên mật khẩu.'),
               D('ANSWER_READ_ONLY', 'nêu hạn chế', answer_text='Một số mô tả bị rút gọn nên chưa thể kết luận.')]
@@ -636,7 +636,7 @@ NO_MATCH = D('ANSWER_READ_ONLY', 'không thấy', answer_text='No matching work 
 
 def _fixture_clipped():
     data = load_fixture()
-    data['work_items']['proj-web'][2]['description'] = 'z' * 260 + ' login'
+    data['work_items']['proj-web'][2]['description'] = 'z' * 4100 + ' login'  # > per-field cap even in full view
     return data
 
 
@@ -763,7 +763,7 @@ def test_A2_namesake_on_next_page_forces_read_more_then_clarify():
 def test_A3_duplicate_marker_beyond_clip_means_not_read_complete():
     clock = FakeClock()
     data = load_fixture()
-    data['work_items']['proj-web'][2]['description'] = 'y' * 260 + ' quên mật khẩu (trùng)'
+    data['work_items']['proj-web'][2]['description'] = 'y' * 4100 + ' quên mật khẩu (trùng)'  # > per-field cap
     script = [D('RUN_F05_EXTRACTION', 'trích'), T('search_work_items', project_id='proj-web', query=None), PROPOSE_UNASSIGNED]
     r = run_agent(ScriptedLLM(script, [f05()]), plane=FakePlaneRead(clock, data), clock=clock, with_f03=False)
     assert 'quên mật khẩu (trùng)' not in r.llm.contexts[-1].to_prompt_json()
@@ -774,14 +774,14 @@ def test_A5_llm_gets_remaining_agent_time_as_timeout():
     clock = FakeClock()
     llm = ScriptedLLM([T('list_projects'), D('ANSWER_READ_ONLY', 'x', answer_text='x')], clock=clock, think_s=25.0)
     run_agent(llm, clock=clock)
-    assert llm.timeouts[0] == pytest.approx(60.0) and llm.timeouts[1] == pytest.approx(35.0)
+    assert llm.timeouts[0] == pytest.approx(120.0) and llm.timeouts[1] == pytest.approx(95.0)
 
 
 def test_A5_llm_error_after_deadline_reports_limit_reached():
     clock = FakeClock()
 
     def slow_then_fail(ctx):
-        clock.advance(61)
+        clock.advance(121)
         raise LLMUnavailableError('timeout')
 
     r = run_agent(ScriptedLLM([slow_then_fail]), clock=clock)
@@ -791,7 +791,7 @@ def test_A5_llm_error_after_deadline_reports_limit_reached():
 def test_A5_tool_error_after_deadline_stops_without_another_llm_turn():
     clock = FakeClock()
     plane = FakePlaneRead(clock)
-    plane.latency_s['list_projects'] = 61.0
+    plane.latency_s['list_projects'] = 121.0
     plane.errors['list_projects'] = [ErrorCode.UPSTREAM_ERROR]
     r = run_agent(ScriptedLLM([T('list_projects')]), plane=plane, clock=clock)
     assert r.state.limit_kind == 'agent_time' and len(r.llm.contexts) == 1 and len(r.plane.calls) == 1

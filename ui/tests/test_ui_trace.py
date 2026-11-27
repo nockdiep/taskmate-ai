@@ -145,6 +145,8 @@ def test_seed_batch_trace_collects_batch_decisions(backend):
     assert tid == backend.get_review_view(hung).find('act-ms-0004').trace_id      # cùng lô F02 → cùng trace
     decide(backend, hung, 'act-ms-0003', 'REJECT')
     decide(backend, hung, 'act-ms-0004')
+    assert not backend.get_trace_view(hung, tid).f08          # cổng nhóm: act-ms-0002 chưa quyết định → chưa F08
+    decide(backend, hung, 'act-ms-0002', 'REJECT')            # quyết định cuối → nhóm hoàn tất → F08 cho 0004
     v = backend.get_trace_view(hung, tid)
     assert {h['decision'] for h in v.hitl if h['kind'] == 'DECISION'} == {'REJECT', 'APPROVE'}
     assert [x['action_id'] for x in v.f08] == ['act-ms-0004']

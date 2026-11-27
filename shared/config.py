@@ -12,6 +12,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 WRITE_TOKEN_ENV = 'PLANE_WRITE_TOKEN'
+PLANE_MCP_PIN = '0.1.5'
 _TRUE = {'1', 'true', 'yes', 'on'}
 _FALSE = {'0', 'false', 'no', 'off'}
 
@@ -83,7 +84,7 @@ def load_dotenv(path: str | Path = '.env') -> list[str]:
             continue
         key, value = line.split('=', 1)
         key, value = key.strip(), value.strip().strip('"').strip("'")
-        if key == WRITE_TOKEN_ENV or key in os.environ:
+        if key.upper() == WRITE_TOKEN_ENV or key in os.environ:
             continue
         os.environ[key] = value
         loaded.append(key)

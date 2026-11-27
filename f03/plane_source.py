@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -40,24 +41,43 @@ def _iso_z(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
 
 
-def read_all_pages(call, *, max_pages: int = MAX_PAGES) -> tuple[list[Any], bool, str | None, list[datetime]]:
+def read_all_pages(call, *, max_pages: int = MAX_PAGES,
+                   deadline: float | None = None) -> tuple[list[Any], bool, str | None, list[datetime]]:
     """Doc theo next_cursor. Tra (items, complete, error_code, observed_at[]). complete CHI khi trang cuoi
-    SUCCESS + read_complete va khong con cursor (§9.1: completeness/provenance; INCOMPLETE khong phai 'rong')."""
+    SUCCESS + read_complete va khong con cursor (§9.1: completeness/provenance; INCOMPLETE khong phai 'rong').
+
+    deadline (time.monotonic, B1): MOI trang chi duoc dung phan thoi gian CON LAI chung (call nhan timeout_s);
+    het han truoc trang tiep -> dung, INCOMPLETE/TIMEOUT (khong de tung trang tu dung het timeout rieng)."""
     items: list[Any] = []
     observed: list[datetime] = []
     cursor: str | None = None
+    cursors: set[str] = set()
+    seen: set[str] = set()
     for _ in range(max_pages):
-        res = call(cursor)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return items, False, 'TIMEOUT', observed
+            res = call(cursor, remaining)
+        else:
+            res = call(cursor)
         observed.append(res.observed_at)
         if res.status == 'ERROR' or res.data is None:
             code = res.error_code.value if res.error_code else 'UPSTREAM_ERROR'
             return items, False, code, observed
+        page_ids = [getattr(row, 'work_item_id', None) or getattr(row, 'member_id', None) for row in res.data.items]
+        if None in page_ids or seen.intersection(page_ids) or len(set(page_ids)) != len(page_ids):
+            return items, False, 'PAGINATION_INCOMPLETE', observed
+        seen.update(page_ids)
         items.extend(res.data.items)
         cursor = res.data.next_cursor
         if cursor is None:
             complete = res.status == 'SUCCESS' and res.read_complete
             code = None if complete else (res.error_code.value if res.error_code else 'PAGINATION_INCOMPLETE')
             return items, complete, code, observed
+        if cursor in cursors or not cursor:
+            return items, False, 'PAGINATION_INCOMPLETE', observed
+        cursors.add(cursor)
     return items, False, 'PAGINATION_INCOMPLETE', observed
 
 
@@ -77,8 +97,12 @@ def _load_skill_profiles(db_path: Path | None, project_id: str, member_ids: set[
     except sqlite3.Error:
         return {}, 'Khong doc duoc kho ho so ky nang (SQLite skill_profiles) — F03 chi dua tren lich su Work Item.'
     profiles: dict[str, list[dict]] = {}
+    seed_rows = 0
     for sid, mid, pid, skill, level, ev_json, prov, updated in rows:
         if mid not in member_ids:
+            continue
+        if str(prov or '').strip().lower() == 'seed_demo':
+            seed_rows += 1        # Live (nguon Plane) khong bao gio dung ho so seed/demo (B3)
             continue
         try:
             evidence = json.loads(ev_json or '[]')
@@ -87,9 +111,11 @@ def _load_skill_profiles(db_path: Path | None, project_id: str, member_ids: set[
         profiles.setdefault(mid, []).append({'skill_id': sid, 'member_id': mid, 'project_id': pid, 'skill': skill,
                                              'level': level, 'evidence': evidence if isinstance(evidence, list) else [],
                                              'provenance': prov, 'updated_at': updated})
+    seed_note = (f' Da bo {seed_rows} ban ghi provenance seed_demo (khong dung trong Live).' if seed_rows else '')
     if not profiles:
-        return {}, 'Kho ho so ky nang khong co ban ghi cho member cua project nay — F03 chi dua tren lich su Work Item.'
-    return profiles, None
+        return {}, ('Kho ho so ky nang khong co ban ghi cho member cua project nay — F03 chi dua tren lich su '
+                    'Work Item.' + seed_note)
+    return profiles, (seed_note.strip() or None)
 
 
 def load_skill_profile_models(db_path: Path | None, project_id: str) -> list:
@@ -150,25 +176,53 @@ def build_workload(members: dict[str, dict], work_items: dict[str, dict], *, now
             'due_soon_count': sum(1 for _, d in dues if d is not None and is_due_soon(d, now=now)),
             'as_of': as_of,
         }
-        extra[mid] = {'completed_count': sum(1 for it in known if it['state_group'] == 'completed')}
+        # B4: phan ra CHI tu du lieu Plane co that (state_group, priority, due_date). Khong co capacity/effort/gio
+        # con lai -> khong co truong do (khong bia). So luong viec khong phai muc qua tai.
+        priorities: dict[str, int] = {}
+        for it in open_items:
+            key = str(it.get('priority') or 'none')
+            priorities[key] = priorities.get(key, 0) + 1
+        open_dues = [d for _, d in dues if d is not None]
+        extra[mid] = {
+            'completed_count': sum(1 for it in known if it['state_group'] == 'completed'),
+            'in_progress_count': sum(1 for it in known if it['state_group'] == 'started'),
+            'not_started_count': sum(1 for it in known if it['state_group'] in ('backlog', 'unstarted')),
+            'unknown_state_count': sum(1 for it in mine if it.get('state_group') is None),
+            'open_priority_counts': dict(sorted(priorities.items())),
+            'nearest_open_due_date': min(open_dues).isoformat() if open_dues else None,
+        }
     return workload, extra, len(unknown_ids)
 
 
 def load_store_from_plane(plane, project_id: str, *, now: datetime, timeout_s: float,
-                          skill_db_path: Path | None = None, persist_dir: Path | None = None) -> F03Store:
-    """Dung F03Store cho MOT project tu PlaneReadPort. Khong nem loi khi doc thieu: ghi limitation/data_complete."""
+                          skill_db_path: Path | None = None, persist_dir: Path | None = None,
+                          deadline: float | None = None, cache_scope: str | None = None) -> F03Store:
+    """Dung F03Store cho MOT project tu PlaneReadPort. Khong nem loi khi doc thieu: ghi limitation/data_complete.
+
+    deadline (time.monotonic, B1): neu co, moi trang doc chi nhan min(timeout_s, thoi gian con lai chung) — hai luong
+    doc song song va cac trang tiep theo KHONG tu dung lai toan bo timeout_s."""
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError('now phai co mui gio')
     limitations: list[str] = []
     data_complete = True
 
+    def _t(remaining: float | None) -> float:
+        return timeout_s if remaining is None else max(0.001, min(timeout_s, remaining))
+
+    def read_items(cursor, remaining=None):
+        kwargs = dict(project_id=project_id, query=None, page_cursor=cursor, timeout_s=_t(remaining))
+        scope = getattr(plane, 'read_snapshot_scope', None)
+        if cache_scope and callable(scope):
+            with scope(cache_scope):
+                return plane.search_work_items(**kwargs)
+        return plane.search_work_items(**kwargs)
+
     # Hai lan doc Plane DOC LAP (members / Work Items) chay song song; ket qua van xu ly theo dung thu tu cu ben duoi
     # (limitation, data_complete khong doi). Loi cua mot ben van noi len nhu khi doc tuan tu.
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='f03-plane-read') as pool:
-        members_job = pool.submit(read_all_pages, lambda c: plane.list_members(
-            project_id=project_id, page_cursor=c, timeout_s=timeout_s))
-        items_job = pool.submit(read_all_pages, lambda c: plane.search_work_items(
-            project_id=project_id, query=None, page_cursor=c, timeout_s=timeout_s))
+        members_job = pool.submit(read_all_pages, lambda c, r=None: plane.list_members(
+            project_id=project_id, page_cursor=c, timeout_s=_t(r)), deadline=deadline)
+        items_job = pool.submit(read_all_pages, read_items, deadline=deadline)
         raw_members, members_complete, m_err, obs_m = members_job.result()
         raw_items, items_complete, w_err, obs_w = items_job.result()
 
@@ -180,6 +234,7 @@ def load_store_from_plane(plane, project_id: str, *, now: datetime, timeout_s: f
                            'khong thay bang workspace members, khong danh gia ung vien.')
     elif any(m.project_id != project_id for m in raw_members):
         data_complete = False
+        members_complete, m_err, raw_members = False, 'SCOPE_VIOLATION', []
         limitations.append('list_members tra member khong thuoc project — bo toan bo danh sach (fail closed).')
     else:
         members = {m.member_id: m.model_dump(mode='json') for m in raw_members}
@@ -196,6 +251,8 @@ def load_store_from_plane(plane, project_id: str, *, now: datetime, timeout_s: f
                            f'{len(work_items)} Work Item da doc.')
     if len(work_items) != len(raw_items):
         data_complete = False
+        items_complete, w_err = False, 'SCOPE_VIOLATION'
+        raw_items = [it for it in raw_items if it.project_id == project_id]
         limitations.append('search_work_items tra Work Item khong thuoc project — da loai.')
 
     # --- Workload theo state_group (§5.3) ---
@@ -212,6 +269,15 @@ def load_store_from_plane(plane, project_id: str, *, now: datetime, timeout_s: f
     if sk_lim and members:
         limitations.append(sk_lim)
         data_complete = False
+    skill_store = ('ok' if profiles else
+                   'missing' if skill_db_path is None or not Path(skill_db_path).is_file() else
+                   'error' if sk_lim and sk_lim.startswith('Khong doc duoc') else 'empty')
+    read_status = {
+        'members_complete': bool(members_complete), 'members_error': m_err,
+        'members_read': len(raw_members), 'eligible_members': sum(1 for m in members.values() if m.get('eligible')),
+        'work_items_complete': bool(items_complete), 'work_items_error': w_err,
+        'work_items_read': len(work_items), 'skill_store': skill_store,
+    }
 
     observed = [o for o in (*obs_m, *obs_w) if o is not None]
     snapshot_at = _iso_z(max(observed) if observed else now)
@@ -227,7 +293,7 @@ def load_store_from_plane(plane, project_id: str, *, now: datetime, timeout_s: f
         verification_snapshot=InMemoryPlaneSnapshot(project_id,
             members=PaginatedResult[MemberSummary](items=raw_members, complete=members_complete, fetched_at=snapshot_at),
             work_items=PaginatedResult[WorkItemSummary](items=raw_items, complete=items_complete, fetched_at=snapshot_at)),
-        limitations=list(dict.fromkeys(limitations)))
+        limitations=list(dict.fromkeys(limitations)), read_status=read_status)
 
 
 __all__ = ['load_store_from_plane', 'load_skill_profile_models', 'read_all_pages', 'build_workload', 'OPEN_GROUPS',

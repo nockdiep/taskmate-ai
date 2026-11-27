@@ -271,3 +271,90 @@ def remaining(expires_at: datetime | None, *, now: datetime | None = None) -> st
         return 'Đã hết hạn'
     h, rem = divmod(secs, 3600)
     return f'Còn {h} giờ' if h else f'Còn {max(1, rem // 60)} phút'
+
+
+# ----------------------------------------------------------------------------- redesign: thẻ / tiến độ / biểu đồ
+# Chỉ trình bày dữ liệu đã có; không vẽ xu hướng (chưa có dữ liệu lịch sử thật).
+
+def initials(name: object) -> str:
+    """Chữ cái đầu cho avatar (tối đa 2 ký tự, đã escape)."""
+    words = [w for w in str(name or '').replace('(', ' ').split() if w[:1].isalnum()]
+    if not words:
+        return '?'
+    letters = words[-1][0] if len(words) == 1 else words[0][0] + words[-1][0]
+    return esc(letters.upper()[:2])
+
+
+def stat_card(*, label: str, value: object | None, tone: str, icon_name: str, meta: str = '') -> str:
+    """Thẻ thống kê (icon tròn, số lớn, nhãn, ghi chú HTML đã escape). value=None → "—" (chưa đọc được)."""
+    fg, bg = TONE[tone]
+    shown = '—' if value is None else value
+    return (f'<div class="tm-stat tm-stat--{tone}"><span class="tm-stat__icon" style="background:{bg};color:{fg}">'
+            f'{icon(icon_name, size=26, stroke=2.1)}</span><div class="tm-stat__body">'
+            f'<div class="tm-stat__value">{esc(shown)}</div><div class="tm-stat__label">{esc(label)}</div>'
+            f'<div class="tm-stat__meta">{meta}</div></div></div>')
+
+
+def progress(ratio: float | None, *, color: str = '#2563EB', label: str | None = None) -> str:
+    """Thanh tiến độ. ratio=None (chưa xác định) → nhãn "—", thanh rỗng — không hiển thị như 0%."""
+    if ratio is None:
+        return ('<div class="tm-prog"><div class="tm-prog__pct">' + (esc(label) if label is not None else '—')
+                + '</div><div class="tm-prog__bar"></div></div>')
+    pct = max(0.0, min(1.0, ratio)) * 100
+    text = esc(label) if label is not None else f'{pct:.0f}%'
+    return (f'<div class="tm-prog"><div class="tm-prog__pct">{text}</div><div class="tm-prog__bar">'
+            f'<span style="width:{pct:.1f}%;background:{color}"></span></div></div>')
+
+
+def bar_chart(groups: list[tuple[str, int, int]], *, done_color: str = '#2563EB', rest_color: str = '#C7D9FB',
+              height: int = 210, width: int = 600) -> str:
+    """Cột chồng (hoàn thành / còn lại) theo nhóm, vd. theo Cycle. `groups`: (nhãn, hoàn thành, còn lại)."""
+    if not groups:
+        return empty('Chưa có dữ liệu Cycle', 'Work Item chưa được gắn vào Cycle nào.')
+    w, h, left, bottom, top = float(width), float(height), 34.0, 38.0, 12.0
+    ph = h - top - bottom
+    peak = max(d + r for _, d, r in groups) or 1
+    nice = max(5, -(-peak // 5) * 5)
+    slot = (w - left - 10) / len(groups)
+    bw = min(56.0, slot * 0.5)
+    parts = []
+    for k in range(4):
+        val = nice * k / 3
+        y = top + ph * (1 - k / 3)
+        parts.append(f'<line x1="{left}" y1="{y:.1f}" x2="{w - 10}" y2="{y:.1f}" stroke="#EEF2F8"/>'
+                     f'<text x="{left - 6}" y="{y + 4:.1f}" text-anchor="end" font-size="13" fill="#94A3B8">{val:.0f}</text>')
+    for i, (label, done, rest) in enumerate(groups):
+        x = left + slot * i + (slot - bw) / 2
+        hd, hr = ph * done / nice, ph * rest / nice
+        base = top + ph
+        total = done + rest
+        pct = f'{round(100 * done / total)}%' if total else '—'
+        parts.append(f'<rect x="{x:.1f}" y="{base - hd - hr:.1f}" width="{bw:.1f}" height="{hr:.1f}" rx="4" fill="{rest_color}"/>'
+                     f'<rect x="{x:.1f}" y="{base - hd:.1f}" width="{bw:.1f}" height="{hd:.1f}" rx="4" fill="{done_color}"/>'
+                     f'<text x="{x + bw / 2:.1f}" y="{h - 22:.1f}" text-anchor="middle" font-size="13" font-weight="600" '
+                     f'fill="#334155">{esc(label[:18])}</text><text x="{x + bw / 2:.1f}" y="{h - 7:.1f}" '
+                     f'text-anchor="middle" font-size="13" fill="#94A3B8">({esc(pct)})</text>')
+    return (f'<div class="tm-chart"><svg width="100%" viewBox="0 0 {w:.0f} {h:.0f}" role="img" '
+            f'aria-label="Thống kê theo Cycle">{"".join(parts)}</svg></div>')
+
+
+def chart_legend(items: list[tuple[str, str]]) -> str:
+    return ('<div class="tm-chart-legend">' + ''.join(f'<span><i style="background:{c}"></i>{esc(t)}</span>'
+                                                      for t, c in items) + '</div>')
+
+
+def milestones(items: list[tuple[str, str, str]]) -> str:
+    """Mốc ngang. items: (tiêu đề, ngày, state ∈ done|late|todo)."""
+    if not items:
+        return empty('Chưa có mốc', 'Work Item chưa có hạn hoàn thành.')
+    mark = {'done': icon('check', size=14, stroke=2.6), 'late': '!', 'todo': ''}
+    out = ''.join(f'<div class="tm-ms"><div class="tm-ms__dot tm-ms__dot--{state}">{mark.get(state, "")}</div>'
+                  f'<div class="tm-ms__title" title="{esc(title)}">{esc(title)}</div>'
+                  f'<div class="tm-ms__date">{esc(day)}</div></div>' for title, day, state in items)
+    return f'<div class="tm-milestones">{out}</div>'
+
+
+def info_row(icon_name: str, label: str, value_html: str) -> str:
+    return (f'<div class="tm-info-row"><span class="tm-info-row__icon">{icon(icon_name, size=18)}</span><div>'
+            f'<div class="tm-info-row__label">{esc(label)}</div><div class="tm-info-row__value">{value_html}</div>'
+            f'</div></div>')

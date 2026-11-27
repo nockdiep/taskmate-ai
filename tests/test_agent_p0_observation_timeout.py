@@ -198,7 +198,8 @@ def test_b_other_errors_are_not_blocked_by_repeated_timeout_guard():
 
 @pytest.mark.parametrize('order', ['members_first', 'search_first', 'filtered_per_title'])
 def test_f02_accepts_different_tool_orders_chosen_by_llm(order):
-    titles = [Q_PAY, Q_DOC]          # quy ước sẵn có của guard F02 (xem test_meeting_search_for_one_extract_...)
+    titles = [item['title'] for item in F02_GOOD['items'][:2]]
+    # Guard F02 gắn mỗi filtered search với title extraction hiện hành; thứ tự các tool vẫn hoàn toàn do LLM chọn.
     reads = {
         'members_first': [T('list_members', 'resolve', project_id=P), T('search_work_items', 'trùng', project_id=P)],
         'search_first': [T('search_work_items', 'trùng', project_id=P), T('list_members', 'resolve', project_id=P)],

@@ -16,7 +16,7 @@ from typing import Callable
 
 from pydantic import BaseModel, ValidationError
 
-from evals import agent_policy_schema, f02_schema, f03_schema, f05_schema
+from evals import agent_policy_schema, f01_schema, f02_schema, f03_schema, f05_schema
 
 MIN_CASES = 10  # §11.3 "Tối thiểu để nộp"
 
@@ -36,6 +36,8 @@ def _check_f03(cases):
 
 
 DATASETS: dict[str, DatasetSpec] = {
+    'f01': DatasetSpec('f01', f01_schema.DEFAULT_JSONL, f01_schema.F01Case,
+                       f01_schema.check_cases, 'tags'),
     'f02': DatasetSpec('f02', f02_schema.DEFAULT_JSONL, f02_schema.F02Case,
                        lambda cs: f02_schema.check_cases(cs, f02_schema.load_registry()), None),
     'f03': DatasetSpec('f03', f03_schema.DEFAULT_JSONL, f03_schema.F03Case, _check_f03, 'tags'),

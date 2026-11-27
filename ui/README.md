@@ -46,8 +46,12 @@ Chat (UI) ──► Agent F05 mock ──READ──► Plane MOCK (members, cycl
   Agent/F03/F07 chỉ nhận reader (có test kiểm tra).
 - **Duyệt theo lô (§6.3)**: "Duyệt tất cả" gửi một submission gồm nhiều quyết định APPROVE; backend xử lý từng
   action độc lập, mỗi action một `Approval` với `payload_hash` riêng; action không đủ quyền vẫn chờ.
-- **EDIT**: revision + 1, hash mới, F07 validate lại, ghi `Approval(EDIT)` với hash TRƯỚC khi sửa, vô hiệu approval
-  cũ; vai trò duyệt **không giảm** sau khi sửa (§6.2 — không hạ priority/bỏ Cycle để né duyệt).
+- **EDIT** (không phải quyết định, không tạo `Approval`): áp ngay trong review hiện tại — revision + 1, hash mới, F07
+  validate trước khi lưu (không đạt → giữ bản cũ, hiện lý do), ghi lịch sử chỉnh sửa riêng; action vẫn chờ duyệt đúng
+  revision mới; hạn review không đổi. Sửa action đã duyệt (nhóm còn chờ, chưa thực thi) vô hiệu đúng approval đó. Vai
+  trò duyệt **không giảm** sau khi sửa (§6.2 — không hạ priority/bỏ Cycle để né duyệt).
+- **Hoàn tất nhóm**: chỉ khi mọi action có APPROVE/REJECT; khi đó các action APPROVE hợp lệ mới qua F07 revalidate →
+  F08 (cùng ngữ nghĩa với Agent backend).
 - **F03 top 3** hiện ở Review (nhãn `fit_level` theo §5.5, lý do, evidence, workload, gaps, limitations — không điểm
   số); chọn ứng viên bằng ✏️ Sửa → `assignment_resolution = RECOMMENDED`.
 

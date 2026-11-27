@@ -79,7 +79,7 @@ def test_review_page_shows_dedicated_assignee_picker_defaulting_to_unassigned(ui
     cands = [c.member_id for c in av.recommendation.recommendation.candidates]
     assert picker.value == '__none__'                                    # không tự chọn top-1
     assert list(picker.options)[0] == '(chưa giao)'
-    assert all(any(o.startswith(f'⭐ F03 #{i + 1}') for o in picker.options) for i in range(len(cands)))
+    assert all(any(o.startswith(f'Gợi ý {i + 1} ·') for o in picker.options) for i in range(len(cands)))
 
 
 def test_picking_a_candidate_submits_member_id_and_requires_new_approval(ui_backend):
@@ -115,12 +115,14 @@ def test_keeping_unassigned_does_not_create_a_revision(ui_backend):
 def test_invalid_member_id_is_rejected_by_f07_and_never_approvable(ui_backend):
     b, tok = ui_backend
     a, resp = _edit(b, tok, [OUTSIDER])
-    assert resp.status == 'ACCEPTED'                                         # F06 nhận quyết định…
-    st = b._state(next(iter(b._threads)))
-    after = next(x for x in st.draft_actions if x.action_id == a.action_id)
-    assert after.status == ActionStatus.INVALIDATED                          # …nhưng F07 chặn bản sửa (fail closed)
-    assert after.payload.assignee_ids == [OUTSIDER] and st.errors
-    assert not [g for g in b.get_review_view(tok).groups if g.review.status == 'PENDING']
+    # Ngữ nghĩa mới: F07 chặn bản sửa NGAY khi sửa → F06 không nhận, bản hợp lệ trước đó giữ nguyên và vẫn chờ duyệt;
+    # bản có OUTSIDER không bao giờ được lưu nên không thể được duyệt. (Trước đây: nhận rồi INVALIDATED cả action.)
+    assert resp.status == 'REJECTED' and resp.action_results[0].safe_error_code is not None
+    g, av = _pending(b, tok)
+    assert (av.action.revision, av.action.payload_hash) == (a.revision, a.payload_hash)
+    assert av.action.status == ActionStatus.PENDING_REVIEW and av.action.payload.assignee_ids is None
+    assert av.note and 'chưa đạt kiểm tra an toàn' in av.note and av.edits == ()
+    assert b.runtime.review.approvals(g.review.review_request_id) == []
 
 
 def test_approval_after_pick_binds_revision_hash_and_f07_revalidates_assignee(ui_backend):

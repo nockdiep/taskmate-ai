@@ -28,6 +28,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -41,6 +42,7 @@ from agent.runner import AgentRunner
 from agent.state import AgentGraphState
 from observability.store import TraceStore
 from shared.contracts import ToolResult
+from shared.errors import default_retryable
 from shared.models import (
     Approval,
     ApproverRole,
@@ -188,30 +190,52 @@ class PlaneReadSnapshotBridge:
                 return self._cache[key]
         items: list[Any] = []
         cursor: str | None = None
+        cursors: set[str] = set()
+        ids: set[str] = set()
+        id_field = {'search_work_items': 'work_item_id', 'list_members': 'member_id'}.get(method, 'id')
+        deadline = time.monotonic() + self._timeout_s
         complete = False
         fetched_at = datetime.now(timezone.utc)
         provenance: str | None = None
         for _ in range(MAX_PAGES):
             try:
-                res = getattr(self._plane, method)(project_id=self._project_id, page_cursor=cursor,
-                                                   timeout_s=self._timeout_s, **extra)
+                res = self._read(method, deadline, page_cursor=cursor, **extra)
             except Exception:  # noqa: BLE001 — adapter crash = chưa đọc được, không phải "rỗng"
                 break
             page = res.data if isinstance(res, ToolResult) else None
-            if res.status == 'ERROR' or not isinstance(page, PaginatedResult):
+            if not isinstance(page, PaginatedResult) or res.status == 'ERROR':
                 break
+            page_ids = [getattr(item, id_field, None) for item in page.items]
+            if (any(getattr(item, 'project_id', None) != self._project_id for item in page.items)
+                    or None in page_ids or len(set(page_ids)) != len(page_ids) or ids.intersection(page_ids)):
+                break
+            ids.update(page_ids)
             items.extend(page.items)
             fetched_at, provenance = page.fetched_at, page.provenance or res.provenance
             if page.complete:
-                complete = True
+                complete = res.status == 'SUCCESS' and res.read_complete and page.next_cursor is None
                 break
             cursor = page.next_cursor
-            if not cursor:
+            if not cursor or cursor in cursors:
                 break
+            cursors.add(cursor)
         result = PaginatedResult[Any](items=items, complete=complete, next_cursor=None, fetched_at=fetched_at,
                                       provenance=provenance)
-        with self._lock:
-            self._cache[key] = result
+        if complete:
+            with self._lock:
+                self._cache[key] = result
+        return result
+
+    def _read(self, method: str, deadline: float, **kwargs: Any) -> ToolResult[Any] | None:
+        result = None
+        for _ in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            result = getattr(self._plane, method)(project_id=self._project_id, timeout_s=remaining, **kwargs)
+            if (not isinstance(result, ToolResult) or result.status != 'ERROR' or not result.error_code
+                    or not default_retryable(result.error_code, is_write=False)):
+                break
         return result
 
     def list_members(self) -> PaginatedResult[MemberSummary]:
@@ -230,12 +254,20 @@ class PlaneReadSnapshotBridge:
         return self._list('search_work_items', query=query)
 
     def get_work_item(self, work_item_id: str) -> WorkItemLookup:
+        with self._lock:
+            page = self._cache.get(('search_work_items', None))
+        if page is not None:
+            for item in page.items:
+                if item.work_item_id == work_item_id:
+                    return WorkItemLookup('FOUND', item)
         try:
-            res = self._plane.get_work_item(project_id=self._project_id, work_item_id=work_item_id,
-                                            timeout_s=self._timeout_s)
+            res = self._read('get_work_item', time.monotonic() + self._timeout_s, work_item_id=work_item_id)
         except Exception:  # noqa: BLE001
             return WorkItemLookup('UNKNOWN')
-        if res.status == 'SUCCESS' and isinstance(res.data, WorkItemSummary):
+        if not isinstance(res, ToolResult):
+            return WorkItemLookup('UNKNOWN')
+        if (res.status == 'SUCCESS' and isinstance(res.data, WorkItemSummary)
+                and res.data.project_id == self._project_id and res.data.work_item_id == work_item_id):
             return WorkItemLookup('FOUND', res.data)
         if res.status == 'ERROR' and res.error_code == ErrorCode.NOT_FOUND:
             return WorkItemLookup('NOT_FOUND')
@@ -246,6 +278,8 @@ class PlaneReadSnapshotBridge:
         if not member_id:
             return None
         page = self.list_members()
+        if not page.complete:
+            return None
         return next((m.role for m in page.items if m.member_id == member_id and m.project_id == self._project_id),
                     None)
 
@@ -298,12 +332,19 @@ class F07ProposalValidator:
         self._trace_store = trace_store
         self._meetings = meetings
 
+    def for_batch(self, project_id: str):
+        snapshot = PlaneReadSnapshotBridge(self._plane, project_id, timeout_s=self._timeout_s)
+        return partial(self.validate_proposal, snapshot=snapshot)
+
     def validate_proposal(self, action: ProposedAction, *, session_user_id: str, session_member_id: str | None,
-                          project_id: str, now: datetime) -> ValidationResult:
+                          project_id: str, now: datetime,
+                          snapshot: PlaneReadSnapshotBridge | None = None) -> ValidationResult:
         role = self._sessions.taskmate_role(session_user_id=session_user_id, project_id=project_id)
         if role is None or not session_member_id:
             raise PermissionError('không xác định được actor của phiên trong project (fail closed)')
-        snapshot = PlaneReadSnapshotBridge(self._plane, project_id, timeout_s=self._timeout_s)
+        snapshot = snapshot or PlaneReadSnapshotBridge(self._plane, project_id, timeout_s=self._timeout_s)
+        if snapshot.project_id != project_id:
+            raise PermissionError('snapshot ngoài project của phiên')
         actor = AuthenticatedActorContext.from_server_session(
             actor_id=session_user_id, project_id=project_id, plane_member_id=session_member_id, taskmate_role=role,
             plane_role=snapshot.plane_role_of(session_member_id), authenticated_at=now)

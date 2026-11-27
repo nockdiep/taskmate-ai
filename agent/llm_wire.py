@@ -61,7 +61,9 @@ class RouterDecisionWire(_Wire):
     intent: IntentOrEmpty = Field(description=_EMPTY)
     project_id: str = Field(description=_EMPTY)
     tool_name: str = Field(description='Tên read tool khi kind=CALL_READ_TOOL. ' + _EMPTY)
-    tool_args_json: str = Field(description='JSON object (dạng chuỗi) tham số của tool; "{}" nếu không có.')
+    tool_args_json: str = Field(description=(
+        'JSON object (dạng chuỗi) tham số của tool; "{}" nếu không có. Với F02 clarification, dùng khóa '
+        '"f02_assignee_selections" là array object extract_id/member_id/evidence_quote.'))
     clarification_question: str = Field(description='Câu hỏi khi kind=ASK_CLARIFY. ' + _EMPTY)
     missing_fields: list[str]
     answer_text: str = Field(description='Câu trả lời khi kind=ANSWER_READ_ONLY. ' + _EMPTY)
@@ -72,6 +74,10 @@ class RouterDecisionWire(_Wire):
         'priority/due_date ở cấp proposal — backend lấy từ kết quả F05/F02 đã kiểm tra. F01 (intent GOAL_TO_WORK): mỗi '
         'phần tử f01_items có coverage CREATE BẮT BUỘC có "title" (và có thể có "description", "recommendation_id") '
         'ngay trong phần tử đó. Ý nghĩa các khóa như quy tắc trong system prompt. Các kind khác: "".'))
+    working_notes: str = Field(description=(
+        'Ghi chú làm việc ngắn (≤2000 ký tự) để dùng lại ở lượt sau: các phần của mục tiêu, hạng mục đang xét với '
+        'title chính xác, việc đã xong/còn lại, vấn đề cần xử lý. Cập nhật từ working_notes_from_previous_step. '
+        + _EMPTY))
 
 
 class F05ExtractionWire(_Wire):
@@ -104,18 +110,29 @@ def router_from_wire(w: RouterDecisionWire) -> RouterDecision:
             raise ValueError(f'proposal_json không phải JSON: {exc.msg}') from exc
         if not isinstance(proposal, dict):
             raise ValueError('proposal_json phải là JSON object')
+    try:
+        wire_args = json.loads(w.tool_args_json or '{}')
+    except json.JSONDecodeError as exc:
+        raise ValueError(f'tool_args_json không phải JSON: {exc.msg}') from exc
+    if not isinstance(wire_args, dict):
+        raise ValueError('tool_args_json phải là JSON object')
+    selections = wire_args.pop('f02_assignee_selections', [])
+    if not isinstance(selections, list):
+        raise ValueError('tool_args_json.f02_assignee_selections phải là JSON array')
     return RouterDecision.model_validate({
         'kind': w.kind,
         'decision_summary': w.decision_summary,
         'intent': w.intent or None,
         'project_id': _none_if_empty(w.project_id),
         'tool_name': _none_if_empty(w.tool_name),
-        'tool_args_json': w.tool_args_json if w.tool_args_json.strip() else '{}',
+        'tool_args_json': json.dumps(wire_args, ensure_ascii=False, separators=(',', ':')),
         'clarification_question': _none_if_empty(w.clarification_question),
         'missing_fields': list(w.missing_fields),
         'answer_text': _none_if_empty(w.answer_text),
         'asserts_absence': w.asserts_absence,
         'proposal': proposal,
+        'f02_assignee_selections': selections,
+        'working_notes': w.working_notes.strip()[:2000],
     })
 
 

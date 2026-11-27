@@ -27,11 +27,22 @@ from agent import trace
 from agent.checkpoint import memory_checkpointer
 from agent.f02 import MeetingInput
 from agent.graph import AgentDeps, build_graph
-from agent.hitl import ReviewerContext, ReviewResumePayload
+from agent.hitl import PreparedEdit, ReviewerContext, ReviewResumePayload, revise_action
 from agent.ids import new_id
 from agent.ports import TraceSink, UserReply
 from agent.state import AgentGraphState
-from shared.models import MessageRef, ReviewDecisionInput, ReviewDecisionResponse, StopReason, ToolBudget, WaitState
+from shared.models import (
+    ContractError,
+    ErrorCode,
+    MessageRef,
+    ReviewDecision,
+    ReviewDecisionInput,
+    ReviewDecisionResponse,
+    StopReason,
+    ToolBudget,
+    ValidationResult,
+    WaitState,
+)
 
 log = logging.getLogger(__name__)
 
@@ -69,13 +80,15 @@ class AgentRunner:
     # ------------------------------------------------------------------ API
 
     def start_turn(self, *, thread_id: str, session_user_id: str, user_request: str,
-                   project_id: str | None = None, session_member_id: str | None = None) -> AgentGraphState:
+                   project_id: str | None = None, session_member_id: str | None = None,
+                   previous_exchange: list[dict[str, str]] | None = None) -> AgentGraphState:
         """F05/chat. session_user_id, project_id và session_member_id (nếu có) phải lấy từ phiên phía server,
         không từ LLM/client. Có project_id → phạm vi project bị khóa (LLM không đổi được project)."""
         with self._lock(thread_id):
             self._ensure_idle(thread_id)
             return self._start(thread_id, session_user_id=session_user_id, user_request=user_request,
-                               project_id=project_id, session_member_id=session_member_id)
+                               project_id=project_id, session_member_id=session_member_id,
+                               previous_exchange=previous_exchange)
 
     def start_meeting(self, *, thread_id: str, session_user_id: str, project_id: str, source_ref: str,
                       meeting_text: str, session_member_id: str | None = None) -> AgentGraphState:
@@ -109,7 +122,15 @@ class AgentRunner:
             if reviewer.project_id != state.project_id:
                 # Không gọi service với reviewer khác project; không trả state cho reviewer ngoài phạm vi.
                 return ReviewSubmitResult('REJECTED', None, None, 'reviewer khác project (SCOPE_VIOLATION)')
-            response = review.submit_decisions(decision, reviewer=reviewer, now=self.deps.clock.now())
+            now = self.deps.clock.now()
+            prepared = self._prepare_edits(state, decision, now)
+            if prepared is None:
+                response = review.submit_decisions(decision, reviewer=reviewer, now=now)
+            else:
+                # EDIT không phải quyết định cuối: service áp bản sửa ĐÃ QUA F07 ngay trong review đang mở (kiểm lại
+                # revision/hash trong transaction) và review vẫn chờ → không resume, không F08.
+                response = review.submit_decisions(decision, reviewer=reviewer, now=now, prepared_edits=prepared,
+                                                   requester_member_id=state.session_member_id)
             waiting = 'wait_review' in snapshot.next
             outcome = review.get_outcome(state.review_request_id)
             if waiting and outcome is not None:  # review đã có kết quả cuối (lần gửi này hoặc trước đó) → resume đúng 1 lần
@@ -117,6 +138,43 @@ class AgentRunner:
                     review_request_id=state.review_request_id, submission_id=decision.submission_id).model_dump()), state)
                 return ReviewSubmitResult('RESUMED', response, final)
             return ReviewSubmitResult('WAITING' if waiting else 'NOT_WAITING', response, state)
+
+    def _prepare_edits(self, state: AgentGraphState, decision: ReviewDecisionInput,
+                       now) -> dict[str, PreparedEdit] | None:
+        """Dựng revision mới cho từng EDIT từ bản HIỆN TẠI trong F06 và chạy F07 validate_proposal trên ĐÚNG bản đó
+        (ngoài khóa service). None = không có EDIT. Không có bản chuẩn bị cho một EDIT → service từ chối (fail closed).
+        Service kiểm lại trong transaction rằng bản gốc chưa đổi, nên F07 gắn chính xác payload + revision được lưu."""
+        edits = [d for d in decision.decisions if d.decision == ReviewDecision.EDIT]
+        if not edits:
+            return None
+        current_of = getattr(self.deps.review, 'current_actions', None)
+        current = current_of(decision.review_request_id) if callable(current_of) else {}
+        out: dict[str, PreparedEdit] = {}
+        for item in edits:
+            cur = current.get(item.action_id)
+            if (cur is None or item.edited_payload is None or cur.revision != item.revision
+                    or cur.payload_hash != item.reviewed_payload_hash or item.edited_payload.operation != cur.operation):
+                continue
+            try:
+                candidate = revise_action(cur, item.edited_payload)
+            except Exception:  # noqa: BLE001 — payload không tạo được revision hợp lệ → service từ chối
+                continue
+            try:
+                vr = self.deps.validator.validate_proposal(
+                    candidate, session_user_id=state.session_user_id, session_member_id=state.session_member_id,
+                    project_id=state.project_id, now=now)
+            except Exception as exc:  # noqa: BLE001 — F07 lỗi → không bao giờ coi là đạt
+                out[item.action_id] = PreparedEdit(candidate, None, (ContractError(
+                    code=ErrorCode.UPSTREAM_ERROR, retryable=False,
+                    safe_message=f'Không kiểm tra được bản sửa ({type(exc).__name__}); bản trước đó được giữ nguyên.'),))
+                continue
+            if not isinstance(vr, ValidationResult):
+                out[item.action_id] = PreparedEdit(candidate, None, (ContractError(
+                    code=ErrorCode.UPSTREAM_ERROR, retryable=False,
+                    safe_message='Kết quả kiểm tra bản sửa không hợp lệ; bản trước đó được giữ nguyên.'),))
+                continue
+            out[item.action_id] = PreparedEdit(candidate, vr, tuple(vr.errors))
+        return out
 
     def expire_review(self, *, thread_id: str) -> ReviewSubmitResult:
         """Job phía server (D20): review quá 24h → EXPIRED; graph tiếp tục, action EXPIRED (không write)."""
@@ -171,7 +229,8 @@ class AgentRunner:
             raise ThreadBusyError(f'thread {thread_id} đang chờ ở {snapshot.next}; dùng resume_user_reply/submit_review')
 
     def _start(self, thread_id: str, *, session_user_id: str, user_request: str, project_id: str | None,
-               session_member_id: str | None, meeting: MeetingInput | None = None) -> AgentGraphState:
+               session_member_id: str | None, meeting: MeetingInput | None = None,
+               previous_exchange: list[dict[str, str]] | None = None) -> AgentGraphState:
         run_id = new_id()
         now = self.deps.clock.now()
         initial = AgentGraphState(
@@ -181,6 +240,7 @@ class AgentRunner:
             project_scope_locked=project_id is not None,
             session_member_id=session_member_id,
             meeting_input=meeting,
+            previous_exchange=previous_exchange or [],
             messages=[MessageRef(message_id=new_id(), role='USER',
                                  content_ref='meeting_input' if meeting else 'user_request', created_at=now)],
             tool_budget=ToolBudget.for_run(run_id),

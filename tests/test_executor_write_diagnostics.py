@@ -40,6 +40,9 @@ def _create(transport, **payload):
     ({'external_id': [f'bad {SECRET}'], 'name': ['This field is required.']}, 'external_id, name'),
     ({'error': f'Something about {SECRET}'}, 'error'),
     ({'assignees': [f'Invalid pk "{SECRET}" - object does not exist.']}, 'assignees'),
+    ({'non_field_errors': [f"Assignees ['{SECRET}'] are not active members of this project"]},
+     'non_field_errors, assignees'),
+    ({'error': 'html content is not valid'}, 'error, description_html'),
 ])
 def test_4xx_reports_only_field_names_never_messages_values_or_token(body, fields, caplog):
     t = Transport(400, body)

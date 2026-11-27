@@ -190,3 +190,54 @@ def test_connect_attaches_rest_source_only_for_plane_cloud(monkeypatch, host, ex
                                          api_key='unit-read', api_host_url=host) as a:
         assert isinstance(a._work_item_source, CloudWorkItemList) is expect_rest
         assert (a._work_item_source is None) is (not expect_rest)
+
+
+@pytest.mark.parametrize('rest_status, rest_ids, mcp_ids, expected', [
+    (200, [SBX, DEV], [SBX, DEV], True),
+    (200, [SBX, DEV], [DEV], False),
+    (200, [DEV], [SBX], False),
+    (500, [], [SBX], False),
+])
+def test_smoke_verifies_mcp_incomplete_against_rest_discovery(monkeypatch, rest_status, rest_ids, mcp_ids, expected):
+    from plane.project_membership import CloudProjectMembership
+    from plane.workspace_discovery import CloudWorkspaceProjects
+    from scripts.smoke_live_read import run
+
+    monkeypatch.setenv('PLANE_API_HOST_URL', 'https://api.plane.so')
+    monkeypatch.setenv('PLANE_API_KEY', 'unit-read')
+    monkeypatch.setenv('PLANE_WORKSPACE_SLUG', 'unit-team')
+    monkeypatch.setenv('PLANE_MCP_SERVER_VERSION', '0.1.5')
+
+    def rest_projects(request):
+        assert request.method == 'GET' and request.url.path == '/api/v2/workspaces/unit-team/projects/'
+        return httpx.Response(rest_status, json={
+            'data': [{'id': pid, 'name': 'Project'} for pid in rest_ids], 'has_more': False, 'next_cursor': None})
+
+    member_source = CloudProjectMembership(workspace_slug='unit-team', api_key='unit-read', transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={'data': [], 'has_more': False, 'next_cursor': None})))
+
+    raw = FakeSession({'get_projects': [{'id': pid, 'name': 'Project'} for pid in mcp_ids],
+                       'get_workspace_members': []})
+
+    @asynccontextmanager
+    async def open_session():
+        yield raw
+
+    monkeypatch.setattr('plane.workspace_discovery.CloudWorkspaceProjects',
+                        lambda **kw: CloudWorkspaceProjects(**kw, transport=httpx.MockTransport(rest_projects)))
+    monkeypatch.setattr(mcp, 'CloudWorkItemList', lambda **kw: source(one_page([row(1)])))
+    monkeypatch.setattr(mcp, 'stdio_session_factory', lambda **kw: open_session)
+
+    original_connect = mcp.PlaneMCPReadAdapter.connect
+    monkeypatch.setattr(mcp.PlaneMCPReadAdapter, 'connect', lambda **kw: original_connect(
+        **kw, project_member_source=member_source))
+
+    steps = run(SBX, 5.0)['steps']
+    assert all(step['ok'] for step in steps) is expected
+    if rest_status == 200 and SBX in rest_ids:
+        assert steps[0]['ok']
+        assert steps[1]['status'] == 'INCOMPLETE' and steps[1]['complete'] is False
+        assert steps[1]['expected_incomplete'] is expected
+        assert all(step['ok'] for step in steps[2:])
+    else:
+        assert len(steps) == 1 and not raw.calls

@@ -38,6 +38,7 @@ import re
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, timezone
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Protocol
@@ -89,6 +90,8 @@ cả run của Agent."""
 
 _DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar('plane_read_deadline', default=None)
 """H-05: deadline (time.monotonic) của lời gọi logic, có hiệu lực trong task và các task con (TaskGroup)."""
+
+_SNAPSHOT_SCOPE: contextvars.ContextVar[str | None] = contextvars.ContextVar('plane_snapshot_scope', default=None)
 
 _STATUS_RE = re.compile(r'status code (\d{3})', re.IGNORECASE)
 _REQUEST_FAILED_RE = re.compile(r'^\s*(request failed|error\b)', re.IGNORECASE)
@@ -165,6 +168,78 @@ class McpSession(Protocol):
     """Phần tối thiểu của mcp.ClientSession mà adapter dùng."""
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any: ...
+
+
+class _SessionConnection:
+    """Each stdio context is entered and exited by the same task (AnyIO cancel scopes)."""
+
+    def __init__(self, factory):
+        self.factory = factory
+        self.lock = asyncio.Lock()
+        self.session = None
+        self.owner = None
+        self.release = asyncio.Event()
+
+    async def open(self):
+        async with self.lock:
+            if self.session is not None:
+                return self.session
+            await self._close()
+            ready = asyncio.get_running_loop().create_future()
+            self.release = asyncio.Event()
+
+            async def own():
+                try:
+                    async with self.factory() as session:
+                        self.session = session
+                        ready.set_result(session)
+                        await self.release.wait()
+                except Exception as exc:
+                    if not ready.done():
+                        ready.set_exception(exc)
+                finally:
+                    self.session = None
+                    if not ready.done():
+                        ready.cancel()
+
+            self.owner = asyncio.create_task(own())
+            try:
+                return await ready
+            except asyncio.CancelledError:
+                self.owner.cancel()
+                await self._close()
+                raise
+
+    async def _close(self):
+        self.release.set()
+        if self.owner is not None:
+            await asyncio.gather(self.owner, return_exceptions=True)
+            self.owner = None
+
+    async def close(self):
+        async with self.lock:
+            await self._close()
+
+    async def call_tool(self, name, arguments=None):
+        from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
+
+        for attempt in range(2):
+            session = await self.open()
+            try:
+                return await session.call_tool(name, arguments)
+            except Exception as exc:
+                disconnected = isinstance(exc, (ConnectionError, EOFError, BrokenResourceError, ClosedResourceError,
+                                                EndOfStream))
+                if not disconnected:
+                    from mcp.shared.exceptions import McpError
+                    from mcp.types import CONNECTION_CLOSED
+                    if not isinstance(exc, McpError) or exc.error.code != CONNECTION_CLOSED:
+                        raise
+                async with self.lock:
+                    if session is self.session:
+                        await self._close()
+                if attempt:
+                    raise
 
 
 class AllowlistedSession:
@@ -505,6 +580,7 @@ class PlaneMCPReadAdapter:
 
     Tham số:
     - allowed_project_ids (bắt buộc, không rỗng): phạm vi project của deployment; project khác → SCOPE_VIOLATION.
+      Có thể là callable() → tập project_id, đọc lại mỗi lời gọi (workspace mode); lỗi/rỗng → mọi project bị chặn.
     - actor_projects: actor_scope (session_user_id) → project actor được phép. Thiếu → list_projects fail-closed.
     - trusted_full_list_tools: tool trả list trần đã được Gate xác minh là trả đủ (mặc định rỗng → INCOMPLETE).
     - project_member_source: nguồn membership PROJECT đã xác minh. None (mặc định) → list_members INCOMPLETE,
@@ -525,7 +601,7 @@ class PlaneMCPReadAdapter:
         self,
         session: McpSession,
         *,
-        allowed_project_ids: Iterable[str],
+        allowed_project_ids: Iterable[str] | Callable[[], Iterable[str]],
         actor_projects: ActorProjects | None = None,
         trusted_full_list_tools: Iterable[str] = (),
         project_member_source: ProjectMemberSource | None = None,
@@ -548,9 +624,16 @@ class PlaneMCPReadAdapter:
         if isinstance(max_timeout_s, bool) or not isinstance(max_timeout_s, (int, float)) \
                 or not 0 < max_timeout_s <= threading.TIMEOUT_MAX:
             raise ValueError('max_timeout_s ngoài giới hạn')
-        allowed = frozenset(allowed_project_ids)
-        if not allowed or not all(isinstance(p, str) and p for p in allowed):
-            raise ValueError('allowed_project_ids phải là tập project_id không rỗng')
+        # Workspace mode: phạm vi là callable đọc lại MỖI lời gọi (danh bạ phiên có thể thêm/bớt project khi chạy).
+        # Callable lỗi / trả rỗng / sai kiểu → phạm vi rỗng → mọi project bị SCOPE_VIOLATION (fail closed).
+        self._allowed_source: Callable[[], Iterable[str]] | None = None
+        if callable(allowed_project_ids):
+            self._allowed_source = allowed_project_ids
+            allowed = frozenset()
+        else:
+            allowed = frozenset(allowed_project_ids)
+            if not allowed or not all(isinstance(p, str) and p for p in allowed):
+                raise ValueError('allowed_project_ids phải là tập project_id không rỗng')
         trusted = frozenset(trusted_full_list_tools)
         if not trusted <= BARE_LIST_TOOLS:
             raise ValueError(f'trusted_full_list_tools chỉ nhận {sorted(BARE_LIST_TOOLS)}')
@@ -558,7 +641,7 @@ class PlaneMCPReadAdapter:
             raise ValueError('enrich_concurrency >= 1')
         # Luôn bọc lại bằng allowlist READ, kể cả khi nhận AllowlistedSession có allowlist rộng hơn.
         self._transport = AllowlistedSession(session)
-        self._allowed = allowed
+        self._fixed_allowed = allowed
         self._actor_projects = actor_projects
         self._trusted = trusted
         self._member_source = project_member_source
@@ -582,6 +665,16 @@ class PlaneMCPReadAdapter:
         self._owns_loop = _loop is None
         self._loop = _loop or _LoopThread()
         self._identifier_cache: dict[str, str] = {}
+        self._work_item_snapshots: OrderedDict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = OrderedDict()
+
+    @contextmanager
+    def read_snapshot_scope(self, scope: str):
+        """An Agent run may reuse its own complete project read. Validation and write read-back stay fresh."""
+        token = _SNAPSHOT_SCOPE.set(scope)
+        try:
+            yield
+        finally:
+            _SNAPSHOT_SCOPE.reset(token)
 
     # ------------------------------------------------------------------ vòng đời
 
@@ -654,7 +747,7 @@ class PlaneMCPReadAdapter:
     def connect(
         cls,
         *,
-        allowed_project_ids: Iterable[str],
+        allowed_project_ids: Iterable[str] | Callable[[], Iterable[str]],
         server_version: str | None = None,
         api_key: str | None = None,
         workspace_slug: str | None = None,
@@ -689,10 +782,11 @@ class PlaneMCPReadAdapter:
         async def hold() -> None:
             stop = asyncio.Event()
             stop_holder['stop'] = stop
+            connection = _SessionConnection(session_factory)
             try:
-                async with session_factory() as session:
-                    ready.set_result(session)
-                    await stop.wait()
+                await connection.open()
+                ready.set_result(connection)
+                await stop.wait()
             except BaseException as exc:  # noqa: BLE001 — chuyển lỗi khởi động về thread gọi
                 if not ready.done():
                     ready.set_exception(PlaneReadError(ErrorCode.UPSTREAM_ERROR,
@@ -700,6 +794,7 @@ class PlaneMCPReadAdapter:
                 if not isinstance(exc, Exception):
                     raise
             finally:
+                await connection.close()
                 asyncio.get_running_loop().call_soon(asyncio.get_running_loop().stop)  # session đã đóng → dọn loop
 
         holder = loop.submit(hold())
@@ -733,6 +828,17 @@ class PlaneMCPReadAdapter:
                 logger.warning('connect: còn lời gọi chưa dừng; session/loop sẽ đóng khi chúng kết thúc')
 
     # ------------------------------------------------------------------ hạ tầng
+
+    @property
+    def _allowed(self) -> frozenset[str]:
+        """Phạm vi project hiện tại. Cố định (mặc định) hoặc đọc lại từ callable; lỗi → rỗng (fail closed)."""
+        if self._allowed_source is None:
+            return self._fixed_allowed
+        try:
+            ids = frozenset(self._allowed_source())
+        except Exception:  # noqa: BLE001 — không tra được phạm vi = không có phạm vi
+            return frozenset()
+        return ids if all(isinstance(p, str) and p for p in ids) else frozenset()
 
     def _now(self) -> datetime:
         return self._clock()
@@ -961,7 +1067,15 @@ class PlaneMCPReadAdapter:
         luôn mang `project`, khác row rút gọn của MCP list)."""
         if self._deadline_passed():
             raise PlaneReadError(ErrorCode.TIMEOUT, 'quá deadline trước khi gọi nguồn Work Item')
-        listed = await self._work_item_source(project_id)  # type: ignore[misc]
+        scope = _SNAPSHOT_SCOPE.get()
+        key = (scope, project_id) if scope else None
+        if key is not None:
+            hit = self._work_item_snapshots.get(key)
+            if hit and time.monotonic() < hit[0]:
+                return hit[1]
+            self._work_item_snapshots.pop(key, None)
+        async with self._transport_slots:
+            listed = await self._work_item_source(project_id)  # type: ignore[misc]
         if listed is None:
             raise _Incomplete()
         if not (isinstance(listed, tuple) and len(listed) == 2 and isinstance(listed[1], bool)):
@@ -972,6 +1086,12 @@ class PlaneMCPReadAdapter:
         if not all(isinstance(r, dict) for r in rows):
             raise PlaneReadError(ErrorCode.UPSTREAM_ERROR, 'row không hợp lệ')
         self._verify_ownership(rows, project_id, owner_required=True)
+        if key is not None and not self._deadline_passed():
+            for row in rows:
+                map_work_item_summary(row, project_id=project_id)
+            self._work_item_snapshots[key] = (time.monotonic() + 30.0, rows)
+            if len(self._work_item_snapshots) > 32:
+                self._work_item_snapshots.popitem(last=False)
         return rows
 
     async def _project_rows(self) -> tuple[list[dict[str, Any]], bool]:
@@ -1086,6 +1206,12 @@ class PlaneMCPReadAdapter:
                 raise PlaneReadError(ErrorCode.UPSTREAM_ERROR, 'member của project không có trong workspace')
             now = self._now()
             items = [map_member(r, project_id=project_id, fetched_at=now) for r in rows if r['id'] in member_ids]
+            if cloud_roster:
+                # F08 writes through v1. Its assignees must have an assignable project role.
+                items = [m.model_copy(update={
+                    'role': f'project:{ids_raw[m.member_id]}',
+                    'eligible': m.eligible and ids_raw[m.member_id] in ('admin', 'contributor'),
+                }) for m in items]
             # An exhausted Cloud roster is authoritative for this project. The workspace lookup only has
             # to supply every profile on that roster; its bare list remains untrusted for workspace enumeration.
             complete = membership_complete and not missing and (workspace_complete or cloud_roster)
@@ -1172,9 +1298,9 @@ class PlaneMCPReadAdapter:
             self._check_project(project_id)
 
         async def body():
-            identifier = await self._project_identifier(project_id)
             m = _READABLE_ID_RE.fullmatch(work_item_id)
             if m:
+                identifier = await self._project_identifier(project_id)
                 if m.group(1).upper() != identifier.upper():
                     raise PlaneReadError(ErrorCode.SCOPE_VIOLATION, 'readable ID không thuộc project')
                 sequence_id = int(m.group(2))
@@ -1187,6 +1313,7 @@ class PlaneMCPReadAdapter:
                 return map_work_item_detail(match, project_id=project_id,
                                             provenance=self._provenance(REST_WORK_ITEMS)), True
             if not m:
+                identifier = await self._project_identifier(project_id)
                 rows, complete = await self._rows('list_project_issues', {'project_id': project_id})
                 # Danh sách lẫn project khác không đủ tin cậy để kết luận NOT_FOUND (H-01).
                 self._verify_ownership(rows, project_id, owner_required=False)

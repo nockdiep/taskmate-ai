@@ -269,6 +269,8 @@ def tool_result(state: 'AgentGraphState', now: datetime, outcome: 'DispatchOutco
                      for a in outcome.attempts],
         # Phân loại theo metadata của ToolSpec, KHÔNG suy ra từ thời gian chạy (F03 trả tức thì vẫn là F03).
         'counts_agent_time': _counts_agent_time(outcome.tool_name),
+        # Chẩn đoán F03 (A1): đã lọc whitelist ở f03.agent_adapter — chỉ mã/số đếm/metadata, không nội dung.
+        **({'f03_diagnostic': outcome.diagnostic} if outcome.diagnostic else {}),
     }, span_id=outcome.call_id)
 
 
@@ -327,6 +329,7 @@ def f08_execution(state: 'AgentGraphState', now: datetime, operation: 'Operation
     return _event(state, EventType.F08_EXECUTION, now, {
         'action_id': ex.action_id, 'attempt_id': ex.attempt_id, 'operation': operation.value,
         'result': ex.status.value, 'plane_work_item_id': ex.plane_work_item_id,
+        'adapter': ex.adapter, 'steps': [f'{step.step}:{step.status}' for step in ex.steps],
         'readback_status': ('CONFIRMED' if rb.confirmed else 'UNCONFIRMED') if rb else None,
         'reconciliation_status': rb.reconciliation_status if rb else None,
     }, action_id=ex.action_id)

@@ -249,19 +249,44 @@ def test_recovery_with_durable_execution_record_never_rewrites(tmp_path):
     review2.close()
 
 
+def _current_body(review, state, kind="APPROVE", *, submission, edited=None):
+    """Quyết định gắn với bản HIỆN TẠI trong F06 (sau EDIT tại chỗ, checkpoint còn revision cũ tới khi nhóm hoàn tất)."""
+    [action] = review.current_actions(state.review_request_id).values()
+    item = dict(action_id=action.action_id, decision=kind, revision=action.revision,
+                reviewed_payload_hash=action.payload_hash)
+    if edited is not None:
+        item["edited_payload"] = edited
+    return ReviewDecisionInput(review_request_id=state.review_request_id, submission_id=submission,
+                               decisions=[ReviewDecisionItem(**item)])
+
+
 def test_edit_creates_new_revision_hash_and_interrupt(tmp_path):
+    # Ngữ nghĩa mới (F06 lifecycle): EDIT không phải quyết định cuối → không resume graph, không tạo Approval; bản sửa
+    # (rev 2, hash mới, F07 đạt) thay action NGAY trong review đang mở; graph vẫn dừng ở wait_review.
     _, runner, review, _, ex, _, state = start_pending(tmp_path)
     old = state.draft_actions[0]
     edited = old.payload.model_copy(update={"title": "Đã sửa"})
     first = runner.submit_review(thread_id=state.thread_id, reviewer=OWNER,
                                  decision=body(state, "EDIT", edited=edited))
-    assert first.status == "RESUMED" and first.state.wait_state.value == "PENDING_REVIEW"
-    revised = next(a for a in first.state.draft_actions if a.action_id == old.action_id)
-    assert revised.revision == 2 and revised.payload_hash != old.payload_hash and ex.calls == []
+    assert first.status == "WAITING" and first.response.resume_status == "WAITING"
+    assert first.response.action_results[0].decision_status == "PENDING_REVIEW"
     assert runner.graph.get_state(runner._config(state.thread_id)).next == ("wait_review",)
+    [revised] = review.current_actions(state.review_request_id).values()
+    assert revised.revision == 2 and revised.payload_hash != old.payload_hash and revised.hash_is_valid()
+    assert revised.status == ActionStatus.PENDING_REVIEW and ex.calls == []
+    assert review.approvals(state.review_request_id) == []                    # EDIT không tạo Approval
+    assert review.get_request(state.review_request_id).payload_hashes[old.action_id] == revised.payload_hash
+    [edit] = review.edit_history(state.review_request_id)
+    assert (edit.from_revision, edit.to_revision, edit.from_payload_hash, edit.to_payload_hash) == (
+        1, 2, old.payload_hash, revised.payload_hash) and edit.validation.passed
+    # APPROVE theo revision/hash cũ bị từ chối; chỉ APPROVE đúng bản mới mới hoàn tất và thực thi rev 2.
+    stale = runner.submit_review(thread_id=state.thread_id, reviewer=OWNER, decision=body(state, submission="stale"))
+    assert stale.status == "WAITING" and stale.response.action_results[0].safe_error_code == ErrorCode.APPROVAL_INVALID
     second = runner.submit_review(thread_id=state.thread_id, reviewer=OWNER,
-                                  decision=body(first.state, submission="sub-2"))
+                                  decision=_current_body(review, state, submission="sub-2"))
+    assert second.status == "RESUMED"
     assert second.state.draft_actions[0].status == ActionStatus.SUCCESS and ex.calls == [(old.action_id, 2)]
+    assert second.state.draft_actions[0].payload.title == "Đã sửa"
     review.close()
 
 
@@ -312,11 +337,28 @@ def test_batch_approve_reject_edit_are_isolated(tmp_path):
     result = runner.submit_review(thread_id="batch", reviewer=OWNER,
         decision=ReviewDecisionInput(review_request_id=state.review_request_id,
                                      submission_id="batch-sub", decisions=decisions))
-    by_id = {a.action_id: a for a in result.state.draft_actions}
+    # Ngữ nghĩa mới: EDIT không tính là quyết định → nhóm CHƯA hoàn tất, chưa có action nào được thực thi (kể cả
+    # action đã APPROVE); action sửa ở rev 2 trong cùng review, vẫn chờ duyệt.
+    assert result.status == "WAITING" and ex.calls == []
+    codes = {r.action_id: r.decision_status for r in result.response.action_results}
+    assert codes == {pending[0].action_id: "APPROVED", pending[1].action_id: "REJECTED",
+                     pending[2].action_id: "PENDING_REVIEW"}
+    current = review.current_actions(state.review_request_id)
+    assert current[pending[2].action_id].revision == 2
+    assert current[pending[0].action_id].revision == current[pending[1].action_id].revision == 1
+    # Quyết định cuối cho action đã sửa (đúng rev 2) → nhóm hoàn tất; chỉ action APPROVE được thực thi, cô lập.
+    edited = current[pending[2].action_id]
+    final = runner.submit_review(thread_id="batch", reviewer=OWNER, decision=ReviewDecisionInput(
+        review_request_id=state.review_request_id, submission_id="batch-sub-2",
+        decisions=[ReviewDecisionItem(action_id=edited.action_id, decision="APPROVE", revision=2,
+                                      reviewed_payload_hash=edited.payload_hash)]))
+    assert final.status == "RESUMED"
+    by_id = {a.action_id: a for a in final.state.draft_actions}
     assert by_id[pending[0].action_id].status == ActionStatus.SUCCESS
     assert by_id[pending[1].action_id].status == ActionStatus.REJECTED
-    assert by_id[pending[2].action_id].status == ActionStatus.PENDING_REVIEW
-    assert ex.calls == [(pending[0].action_id, 1)]
+    assert by_id[pending[2].action_id].status == ActionStatus.SUCCESS
+    assert by_id[pending[2].action_id].payload.title == "Kiểm thử tải đã sửa"
+    assert sorted(ex.calls) == sorted([(pending[0].action_id, 1), (pending[2].action_id, 2)])
     review.close()
 
 
@@ -605,17 +647,29 @@ def test_consume_persistence_failure_rolls_back_in_memory_approval(tmp_path, mon
     review.close()
 
 
-@pytest.mark.parametrize("kind", ["REJECT", "EDIT"])
-def test_consume_refuses_non_approve_decisions(tmp_path, kind):
-    _, _, review, _, _, clock, state = start_pending(tmp_path, f"consume-{kind.lower()}")
-    action = state.draft_actions[0]
-    edited = action.payload.model_copy(update={"title": "edited"}) if kind == "EDIT" else None
-    review.submit_decisions(body(state, kind, submission=f"sub-{kind}", edited=edited),
-                            reviewer=OWNER, now=clock.now())
+def test_consume_refuses_non_approve_decisions(tmp_path):
+    # EDIT không còn tạo Approval (xem test_edit_does_not_create_approval_or_complete_group), nên ca EDIT của test
+    # tham số hóa cũ không còn bản ghi để consume; bất biến "chỉ APPROVE được consume" giữ nguyên với REJECT.
+    _, _, review, _, _, clock, state = start_pending(tmp_path, "consume-reject")
+    review.submit_decisions(body(state, "REJECT", submission="sub-REJECT"), reviewer=OWNER, now=clock.now())
     approval = review.approvals(state.review_request_id)[0]
     with pytest.raises(ApprovalConsumptionError):
         review.consume_approval(approval.approval_id, now=clock.now())
     assert review.approvals(state.review_request_id)[0].consumed_at is None
+    review.close()
+
+
+def test_edit_does_not_create_approval_or_complete_group(tmp_path):
+    _, _, review, _, _, clock, state = start_pending(tmp_path, "consume-edit")
+    action = state.draft_actions[0]
+    edited = action.payload.model_copy(update={"title": "edited"})
+    # Gọi thẳng service không kèm bản đã qua F07 → fail closed, không đổi gì.
+    resp = review.submit_decisions(body(state, "EDIT", submission="sub-EDIT", edited=edited),
+                                   reviewer=OWNER, now=clock.now())
+    assert resp.action_results[0].safe_error_code == ErrorCode.VALIDATION_FAILED
+    assert review.approvals(state.review_request_id) == []
+    assert review.get_request(state.review_request_id).status == "PENDING"
+    assert review.current_actions(state.review_request_id)[action.action_id].revision == 1
     review.close()
 
 
@@ -706,15 +760,19 @@ def test_edit_validator_exception_fails_closed(tmp_path):
     edited = old.payload.model_copy(update={"title": "Đã sửa"})
     result = runner.submit_review(thread_id=state.thread_id, reviewer=OWNER,
                                   decision=body(state, "EDIT", edited=edited))
-    assert result.status == "RESUMED"
-    revised = result.state.draft_actions[0]
-    assert revised.status == ActionStatus.INVALIDATED
-    assert revised.revision == 2 and revised.payload.title == "Đã sửa"
-    assert revised.payload_hash != old.payload_hash and revised.hash_is_valid()
-    assert ErrorCode.UPSTREAM_ERROR in _codes(result.state)
-    assert result.state.wait_state.value == "NONE" and result.state.stop_reason.value == "COMPLETED"
-    assert runner.graph.get_state(runner._config(state.thread_id)).next == ()
+    # Ngữ nghĩa mới: F07 lỗi khi kiểm bản sửa → fail closed TẠI LÚC SỬA: bản hợp lệ trước đó giữ nguyên và vẫn chờ
+    # duyệt (không INVALIDATED cả action, không resume); lý do lưu để UI hiển thị.
+    assert result.status == "WAITING"
+    assert result.response.action_results[0].safe_error_code == ErrorCode.UPSTREAM_ERROR
+    [kept] = review.current_actions(state.review_request_id).values()
+    assert (kept.revision, kept.payload_hash) == (1, old.payload_hash)
+    assert review.get_request(state.review_request_id).payload_hashes[old.action_id] == old.payload_hash
+    assert review.edit_history(state.review_request_id) == []
+    [why] = review.edit_rejections(state.review_request_id).values()
+    assert why.base_revision == 1 and why.errors[0].code == ErrorCode.UPSTREAM_ERROR
+    assert runner.graph.get_state(runner._config(state.thread_id)).next == ("wait_review",)
     assert len(review._reviews) == 1  # no new review request
+    assert review.approvals(state.review_request_id) == []
     assert ex.calls == [] and rv.calls == []
     review.close()
 

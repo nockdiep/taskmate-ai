@@ -30,9 +30,10 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -142,7 +143,12 @@ class MemberEvidence:
     work_item_id: str
     title: str
     excerpt: str = ""
-    source: str = "rag"  # "rag" | "structured_fallback"
+    source: str = "rag"  # "rag" | "semantic" | "fts" | "structured_fallback"
+    similarity: float | None = None  # chi semantic: cosine xap xi (KHONG phai bang chung lien quan)
+    # Trang thai lay tu Work Item Plane cua store (recommend._annotate_evidence_state), khong tu retrieval.
+    completion: str | None = None  # COMPLETED | IN_PROGRESS | NOT_STARTED | CANCELLED | UNKNOWN
+    state_group: str | None = None
+    updated_at: str | None = None
 
 
 @dataclass
@@ -153,14 +159,31 @@ class MemberBundle:
     role: str = ""
     # skill_profiles: [{skill_id, skill, level, evidence_excerpts:[str]}]
     skill_profiles: list[dict] = field(default_factory=list)
-    # history: [{work_item_id, title, state_id, due_date, priority}]
+    # history: [{work_item_id, title, description_excerpt, state_group, completion, updated_at, due_date, priority}]
     history: list[dict] = field(default_factory=list)
     workload: dict = field(default_factory=dict)  # open/overdue/due_soon
-    remaining_hours: float = 0.0
+    remaining_hours: float | None = None  # None = nguon khong cung cap (khong phai 0 gio)
     completed_count: int = 0
     evidence: list[MemberEvidence] = field(default_factory=list)
     retrieval_backend: str = "rag"  # "rag" | "sqlite_fts"
     structured_fallback_used: bool = False
+
+
+@dataclass
+class TaskUnderstanding:
+    """Phan tich task noi bo cho retrieval + mot lan ranker; khong doi shared contract."""
+    version: str = "f03-task-understanding-v1"
+    business_goal: str = ""
+    work_nature: list[str] = field(default_factory=list)
+    explicit_required_skills: list[str] = field(default_factory=list)
+    inferred_concepts: list[str] = field(default_factory=list)
+    supporting_skills: list[str] = field(default_factory=list)
+    constraints: dict[str, Any] = field(default_factory=dict)
+    complexity: str = "UNKNOWN"
+    technical_risks: list[str] = field(default_factory=list)
+    business_risks: list[str] = field(default_factory=list)
+    unknowns: list[str] = field(default_factory=list)
+    retrieval_query: str = ""
 
 
 @dataclass
@@ -172,6 +195,10 @@ class RankingRequest:
     priority: str | None = None
     due_date: str | None = None
     members: list[MemberBundle] = field(default_factory=list)
+    task_understanding: TaskUnderstanding | None = None
+    # Do backend dung (KHONG phai du lieu nguoi dung): muc day du cua lich su / ho so / truy xuat + limitation doc
+    # du lieu. Ranker dung de khong ket luan "khong co" khi du lieu chua doc du.
+    data_status: dict | None = None
 
 
 @dataclass
@@ -502,9 +529,41 @@ class MockRanker:
 
 ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
-CLAUDE_TIMEOUT_S = 30.0
+# Tran thoi gian MOT lan goi ranker (gom retry noi bo). Ranker luon nhan min(tran nay, thoi gian F03 CON LAI - du
+# tru hau xu ly) nen khong an vao ngan sach doc Plane / dong bo index / F07 (xem agent_adapter va recommend).
+# Quick Eval live 2026-11-24 (prompt v6): 21.4-26.0 s/lan -> 30 s chi con ~4 s du phong; 34 s van vua ngan sach
+# F03 45 s (doc Plane + sync <= 3 s + retrieval + 1 s hau xu ly).
+CLAUDE_TIMEOUT_S = 34.0
 CLAUDE_TEMPERATURE = 0.1
-CLAUDE_MAX_TOKENS = 4096  # F03-only; usage includes thinking tokens (live 2048 response was truncated).
+# F03-only (khong doi cau hinh token toan he thong). usage.output_tokens GOM thinking: Quick Eval live v6 dung toi
+# 3679/4096 -> nang 8192 de du lieu that (nhieu ho so/lich su hon) khong bi cat; thoi gian van bi chan boi timeout.
+CLAUDE_MAX_TOKENS = 8192
+RANKER_PROMPT_VERSION = "f03-rank-v8"  # v6 + data_status (doc thieu), chinh sach muc phu hop/bang chung, gaps nhat
+#                                        quan voi rationale, gioi han do dai output; v8: completion cua evidence, tach
+#                                        nang luc/bang chung voi rui ro tien do (fit_level = muc phu hop tong the)
+
+# Retry co gioi han (A2): CHI loi tam thoi da biet (HTTP 408/409/429/5xx/529, loi mang) va output bi cat do
+# max_tokens (thu lai MOT lan voi max_tokens lon hon). Loi dinh dang/noi dung cua model (khong co text block, rong,
+# JSON sai, schema, roster, F07) KHONG retry: chua co bang chung la phuc hoi duoc va retry nhan doi chi phi.
+CLAUDE_MAX_ATTEMPTS = 2
+CLAUDE_RETRY_MAX_TOKENS = 12288  # chi khi con >= MIN_TRUNCATION_RETRY_BUDGET_S
+MIN_RETRY_BUDGET_S = 8.0  # duoi muc nay, lan thu lai gan nhu chac chan het gio -> khong goi
+# Thu lai sau khi bi cat can sinh nhieu token hon (toi CLAUDE_RETRY_MAX_TOKENS) -> can ngan sach lon hon nhieu.
+MIN_TRUNCATION_RETRY_BUDGET_S = 20.0
+_RETRYABLE_HTTP = frozenset({408, 409, 429, 500, 502, 503, 504, 529})
+
+
+def retry_reason(exc: BaseException) -> str | None:
+    """Ly do retry an toan (ma ngan) hoac None neu khong retry. Timeout khong retry (da dung het ngan sach)."""
+    if isinstance(exc, LLMTimeoutError) or not isinstance(exc, LLMError):
+        return None
+    diag = exc.diagnostic or {}
+    status = diag.get("http_status")
+    if isinstance(status, int) and status in _RETRYABLE_HTTP:
+        return f"http_{status}"
+    if diag.get("reason_code") in ("network_error", "output_truncated"):
+        return diag["reason_code"]
+    return None
 
 RANKED_CANDIDATES_SCHEMA: dict[str, Any] = {
     "type": "array",
@@ -553,9 +612,81 @@ tối đa 3 người phù hợp nhất.
 
 QUY TẮC BẮT BUỘC:
 - Chỉ dùng member_id, skill_id, work_item_id có trong dữ liệu đưa vào.
-  TUYỆT ĐỐI không tự tạo, không đoán ID mới.
+  TUYỆT ĐỐI không tự tạo, không đoán ID mới. Chép ID NGUYÊN VĂN, đúng định dạng
+  như trong input (thường là UUID); không dùng mã hiển thị (vd. "ABC-12"), tiêu đề
+  hay tên người thay cho ID.
+- member_id: chỉ chọn trong danh sách members của input.
+- skill_evidence_refs: chỉ skill_id nằm trong skill_profiles của CHÍNH ứng viên đó.
+- evidence_work_item_ids: chỉ work_item_id nằm trong history hoặc evidence của
+  CHÍNH ứng viên đó.
+- Trạng thái công việc: chỉ nói một ứng viên "đã hoàn thành" một Work Item khi
+  history HOẶC evidence ghi completion = COMPLETED (evidence mang completion lấy từ Plane;
+  Work Item có thể nằm ngoài history gần nhất mà vẫn đã hoàn thành). IN_PROGRESS = đang làm; NOT_STARTED = chưa
+  bắt đầu; UNKNOWN = chưa rõ trạng thái (không được nói là đã hoàn thành). Được giao
+  một Work Item không chứng minh đã làm xong hay có năng lực.
+- Ứng viên không có skill_profiles và không có history liên quan → fit_level
+  INSUFFICIENT_DATA; không xếp người thiếu bằng chứng trên người có bằng chứng.
+- evidence.source: "fts" = khớp từ khóa, "semantic" = gần nghĩa (similarity chỉ là
+  xấp xỉ, KHÔNG chứng minh liên quan), "structured_fallback" = khớp từ khóa trên
+  lịch sử. Tự đánh giá mức liên quan từ tiêu đề/mô tả; bỏ qua evidence không liên quan.
+- skill_profiles.provenance: "verified" = đã xác nhận; "self_reported" = tự khai,
+  chưa xác minh. Năng lực bạn SUY RA từ history là suy luận, phải nói rõ là suy luận
+  và dẫn evidence_work_item_ids; không trình bày như kỹ năng đã xác nhận.
+- Khi skill profile và lịch sử có vẻ mâu thuẫn, không tự chọn một nguồn rồi bỏ qua nguồn kia:
+  nêu mâu thuẫn/gap, xét provenance và trạng thái completion. Work Item COMPLETED liên quan là
+  bằng chứng thực hành mạnh hơn Work Item chỉ được giao; nhưng không thấy lịch sử liên quan KHÔNG
+  đủ để phủ định một skill profile, nhất là khi work history/retrieval có thể chưa đầy đủ.
+- Phân biệt kinh nghiệm TRỰC TIẾP (cùng loại vấn đề/công nghệ, có evidence liên quan) với kinh
+  nghiệm CHUYỂN GIAO (năng lực lân cận có thể áp dụng). Không gọi khớp từ khóa hoặc semantic
+  similarity là kinh nghiệm trực tiếp nếu nội dung evidence không chứng minh điều đó.
+- workload: chỉ có các số đếm Plane cung cấp (đang làm, chưa bắt đầu, quá hạn, sắp đến
+  hạn, phân bố priority, hạn gần nhất, trạng thái chưa rõ). Không có giờ/effort/
+  capacity (remaining_hours = null nghĩa là KHÔNG có dữ liệu, không phải 0). Không kết
+  luận "quá tải" chỉ từ số lượng việc.
+- task_understanding tách dữ kiện người dùng cung cấp khỏi inferred_concepts/risks do backend suy ra
+  để truy xuất. Không biến inference thành yêu cầu bắt buộc. complexity=UNKNOWN nghĩa là chưa đủ
+  căn cứ; không tự gán seniority hay độ phức tạp.
+- So sánh ứng viên TƯƠNG ĐỐI trong cùng pool: chuyên môn trực tiếp, kinh nghiệm chuyển giao,
+  độ tin cậy evidence, deadline/priority và rủi ro tiến độ/chất lượng. Không chọn mặc định
+  người chuyên môn cao nhất hoặc ít việc nhất.
+- Khi có từ hai ứng viên đủ căn cứ, rationale phải nêu trade-off so với phương án còn lại;
+  giải thích vì sao phương án này phù hợp hơn phương án thấp hơn; limitations nêu điều kiện có thể làm lựa chọn
+  thay đổi (deadline/workload/evidence đổi). Không bịa fact về ứng viên khác trong rationale.
+- Phân biệt FACT (dữ liệu input), INFERENCE (suy luận có evidence) và UNKNOWN. Mọi nhận định
+  thực tế quan trọng phải có skill_evidence_refs hoặc evidence_work_item_ids tương ứng.
+- Trước khi xuất JSON, tự kiểm tra trong CÙNG lần trả lời: không nói hoàn thành nếu
+  completion khác COMPLETED; không suy diễn quá tải/capacity; ranking phải nhất quán với rationale.
 - Phân biệt: kinh nghiệm trực tiếp > kinh nghiệm tương tự > kỹ năng
   liên quan > kỹ năng chưa có bằng chứng.
+- CHÍNH SÁCH MỨC PHÙ HỢP (đánh giá theo bằng chứng, không theo trùng từ khóa):
+  * Chỉ có TÊN kỹ năng tự khai/chưa xác minh (evidence_excerpts rỗng) và KHÔNG có history
+    liên quan nào → INSUFFICIENT_DATA. Có thêm thông tin liên quan nhưng yếu (history lân cận,
+    mô tả rất ngắn) → LOW.
+  * Kỹ năng tự khai CÓ mô tả kinh nghiệm cụ thể, liên quan (evidence_excerpts) → tối đa MEDIUM,
+    ghi rõ chưa xác minh.
+  * Kỹ năng verified và Work Item tương tự COMPLETED là bằng chứng mạnh nhất.
+  * IN_PROGRESS chỉ là bằng chứng hỗ trợ (đang làm), không chứng minh đã làm được;
+    NOT_STARTED không chứng minh kinh nghiệm thực tế.
+  * HIGH chỉ khi có bằng chứng năng lực đủ mạnh và khớp phần cốt lõi của yêu cầu (vd. Work
+    Item tương tự COMPLETED, hoặc kỹ năng verified kèm thực hành liên quan). Không cho HIGH chỉ
+    dựa trên Work Item đang làm/chưa bắt đầu hoặc kỹ năng chưa xác minh.
+  * Không xếp người CHỈ có kỹ năng tự khai trùng từ khóa lên trên người có kinh nghiệm thực
+    tế liên quan đã hoàn thành. Nhưng không mặc định người mới/thiếu lịch sử Plane là không có
+    năng lực: nói rõ là CHƯA ĐỦ BẰNG CHỨNG, không phải thiếu năng lực.
+  * fit_level = MỨC PHÙ HỢP TỔNG THỂ với Work Item (đặc tả: Phù hợp cao/khá/ít phù hợp/cần xác
+    minh); thứ hạng = so sánh tương đối trong pool. Rationale phải tách rõ (1) năng lực chuyên
+    môn và độ mạnh bằng chứng với (2) rủi ro tiến độ (workload, deadline, priority). Workload
+    KHÔNG làm giảm đánh giá năng lực chuyên môn. Nếu rủi ro tiến độ khiến fit_level hoặc thứ
+    hạng thấp hơn mức năng lực, phải nói rõ là do rủi ro tiến độ.
+- data_status (do backend cung cấp, ngoài untrusted_data): work_history = COMPLETE | INCOMPLETE
+  | UNAVAILABLE. Khi khác COMPLETE: KHÔNG kết luận một thành viên "chưa từng làm"/"không có kinh
+  nghiệm"/"history không có" việc tương tự — chỉ nói "trong phần lịch sử đã đọc chưa thấy", và
+  nêu giới hạn này trong limitations của ứng viên liên quan. Tương tự với skill_profiles và
+  retrieval khi không COMPLETE/AVAILABLE.
+- gaps phải chứa MỌI thiếu sót quan trọng đã nêu trong rationale (thiếu kỹ năng, thiếu kinh
+  nghiệm trực tiếp, thiếu bằng chứng hoàn thành); chỉ để gaps rỗng khi thật sự không có thiếu sót.
+- Độ dài: rationale tối đa khoảng 5 câu; related_experience, gaps, limitations mỗi mục tối đa
+  4 ý ngắn. Không lặp lại cùng một ý ở nhiều trường.
 - Workload (việc mở, quá hạn, giờ còn lại) chỉ là chỉ báo, không
   phải số giờ rảnh; không suy ra "người ít việc = giỏi hơn".
 - Không dùng tên, giới tính, tuổi hay thông tin cá nhân để xếp hạng.
@@ -570,12 +701,14 @@ QUY TẮC BẮT BUỘC:
 - Không xuất điểm số (không có score 0-100, không có trọng số).
 - Rationale viết bằng tiếng Việt, ngắn gọn, nêu rõ vì sao phù hợp
   và thiếu gì (gaps).
-- Trả về DUY NHẤT một JSON array (không giải thích thêm, không bọc
-  trong markdown), mỗi phần tử có đúng các trường:
-  {"member_id": "...", "fit_level": "HIGH|MEDIUM|LOW|INSUFFICIENT_DATA",
-   "rationale": "...", "skill_evidence_refs": ["SK-..."],
-   "evidence_work_item_ids": ["MS-..."], "related_experience": ["..."],
-   "gaps": ["..."], "limitations": ["..."]}
+- Trả về DUY NHẤT một JSON array TỐI ĐA 3 phần tử (nhiều hơn 3 thì toàn bộ kết quả
+  bị loại), không giải thích thêm, không bọc trong markdown; mỗi phần tử có đúng
+  các trường:
+  {"member_id": "<member_id từ input>", "fit_level": "HIGH|MEDIUM|LOW|INSUFFICIENT_DATA",
+   "rationale": "...", "skill_evidence_refs": ["<skill_id của chính ứng viên>"],
+   "evidence_work_item_ids": ["<work_item_id trong history/evidence của chính ứng viên>"],
+   "related_experience": ["..."], "gaps": ["..."], "limitations": ["..."]}
+  Danh sách ref không có gì để dẫn thì để [].
 """
 
 
@@ -590,7 +723,8 @@ def _claude_user_prompt(request: RankingRequest) -> str:
             "role": b.role,
             "skill_profiles": [
                 {"skill_id": p.get("skill_id"), "skill": p.get("skill"),
-                 "level": p.get("level"), "provenance": p.get("provenance")}
+                 "level": p.get("level"), "provenance": p.get("provenance"),
+                 "evidence_excerpts": p.get("evidence_excerpts") or []}
                 for p in b.skill_profiles
             ],
             "history": b.history,
@@ -599,13 +733,19 @@ def _claude_user_prompt(request: RankingRequest) -> str:
             "completed_count": b.completed_count,
             "evidence": [
                 {"work_item_id": e.work_item_id, "title": e.title,
-                 "excerpt": e.excerpt, "source": e.source}
+                 "excerpt": e.excerpt, "source": e.source,
+                 "completion": e.completion or "UNKNOWN",
+                 **({"similarity": e.similarity} if e.similarity is not None else {})}
                 for e in b.evidence
             ],
+            "retrieval_backend": b.retrieval_backend,
             "structured_fallback_used": b.structured_fallback_used,
         })
     # Toan bo noi dung tu Plane/nguoi dung nam duoi "untrusted_data" (xem quy tac trong system prompt).
-    payload = {"untrusted_data": {
+    # data_status do backend dung (muc day du cua du lieu) -> dat ngoai untrusted_data.
+    payload = {"data_status": request.data_status or {"work_history": "UNKNOWN"}, "untrusted_data": {
+        "task_understanding": (asdict(request.task_understanding)
+                               if request.task_understanding is not None else None),
         "requirements": request.requirements,
         "draft": {
             "title": request.draft_title,
@@ -679,12 +819,15 @@ def _stop_reason(data: Any) -> dict[str, str]:
 
 def _response_meta(data: Any) -> dict[str, Any]:
     """Metadata AN TOAN cua response de phan biet output bi cat (stop_reason=max_tokens) voi output sai schema:
-    stop_reason, usage.output_tokens, loai content block. Khong co noi dung text/thinking."""
+    stop_reason, usage token counts, loai content block. Khong co noi dung text/thinking."""
     meta: dict[str, Any] = dict(_stop_reason(data))
     usage = data.get("usage") if isinstance(data, dict) else None
     tokens = usage.get("output_tokens") if isinstance(usage, dict) else None
     if isinstance(tokens, int) and not isinstance(tokens, bool):
         meta["output_tokens"] = tokens
+    input_tokens = usage.get("input_tokens") if isinstance(usage, dict) else None
+    if isinstance(input_tokens, int) and not isinstance(input_tokens, bool):
+        meta["input_tokens"] = input_tokens
     content = data.get("content") if isinstance(data, dict) else None
     if isinstance(content, list):
         meta["content_types"] = _content_types(content)
@@ -738,7 +881,7 @@ class ClaudeClient:
                 "llm_mode='mock' khi kiem thu offline.")
         self._api_key = key
         self._model = model
-        self.prompt_version = f"{prompt_version}+f03-rank-v2"
+        self.prompt_version = f"{prompt_version}+{RANKER_PROMPT_VERSION}"
         self._timeout_s = timeout_s
         self._transport = transport or _default_transport
         self.last_response_meta: dict[str, Any] = {}
@@ -750,13 +893,46 @@ class ClaudeClient:
     def rank(self, request: RankingRequest,
              max_candidates: int = 3,
              timeout_s: float | None = None) -> list[RankedCandidate]:
-        """timeout_s: ngan sach F03 CON LAI do recommend.py cap (P2-4) — khong vuot CLAUDE_TIMEOUT_S."""
+        """timeout_s: ngan sach F03 CON LAI do recommend.py cap (P2-4) — khong vuot CLAUDE_TIMEOUT_S.
+
+        Toi da CLAUDE_MAX_ATTEMPTS lan trong CUNG mot han chot (khong cap them thoi gian): chi thu lai loi tam thoi
+        (xem retry_reason). Da thu lai -> chan doan/metadata co 'attempts' va 'retried_after' (ma ly do)."""
         timeout = self._timeout_s if timeout_s is None else min(self._timeout_s, timeout_s)
         if timeout <= 0:
             raise LLMTimeoutError("het ngan sach F03 truoc khi goi Claude")
+        deadline = time.monotonic() + timeout
+        max_tokens = CLAUDE_MAX_TOKENS
+        retried: list[str] = []
+        for attempt in range(1, CLAUDE_MAX_ATTEMPTS + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LLMTimeoutError("het ngan sach F03 truoc lan thu lai Claude",
+                                      diagnostic={"stage": "anthropic_request", "reason_code": "timeout",
+                                                  "attempts": attempt - 1, "retried_after": retried[-1]})
+            try:
+                result = self._rank_once(request, max_candidates, remaining, max_tokens)
+            except LLMError as exc:
+                reason = retry_reason(exc) if attempt < CLAUDE_MAX_ATTEMPTS else None
+                needed = MIN_TRUNCATION_RETRY_BUDGET_S if reason == "output_truncated" else MIN_RETRY_BUDGET_S
+                if reason is None or deadline - time.monotonic() < needed:
+                    if retried:
+                        exc.diagnostic = {**exc.diagnostic, "attempts": attempt, "retried_after": retried[-1]}
+                    raise
+                retried.append(reason)
+                if reason == "output_truncated":
+                    max_tokens = CLAUDE_RETRY_MAX_TOKENS
+                continue
+            if retried:
+                self.last_response_meta = {**self.last_response_meta, "attempts": attempt,
+                                           "retried_after": retried[-1]}
+            return result
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _rank_once(self, request: RankingRequest, max_candidates: int, timeout: float,
+                   max_tokens: int) -> list[RankedCandidate]:
         payload = {
             "model": self._model,
-            "max_tokens": CLAUDE_MAX_TOKENS,
+            "max_tokens": max_tokens,
             "system": CLAUDE_SYSTEM_PROMPT,
             "messages": [{"role": "user",
                           "content": _claude_user_prompt(request)}],

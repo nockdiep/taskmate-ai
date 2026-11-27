@@ -334,7 +334,8 @@ def _field_mismatch(fields: list[str]) -> str:
 
 def _read_back_detail(action: ProposedAction, plane_work_item_id: str, *, read_adapter: ReadAdapterSource,
                       partial: bool, timeout_s: float, fingerprint_fn: FingerprintFn,
-                      clock: Clock | None) -> tuple[ReadbackResult, ExecutionStep, list[str]]:
+                      clock: Clock | None, verify_external_ref: bool = False
+                      ) -> tuple[ReadbackResult, ExecutionStep, list[str]]:
     payload = _readback_payload(action.payload, partial=partial)
     try:
         with _open_reader(read_adapter) as reader:
@@ -350,6 +351,13 @@ def _read_back_detail(action: ProposedAction, plane_work_item_id: str, *, read_a
     bad = readback_mismatches(read.data, payload)
     if read.data.work_item_id != plane_work_item_id:
         bad.append('work_item_id')  # đọc lại phải đúng object vừa ghi, không chỉ "nội dung giống"
+    if read.data.project_id != action.project_id:
+        bad.append('project_id')
+    if verify_external_ref and isinstance(action.payload, CreateWorkItemPayload):
+        if read.data.external_source != EXTERNAL_SOURCE:
+            bad.append('external_source')
+        if read.data.external_id != f'{action.action_id}:{action.revision}':
+            bad.append('external_id')
     if bad:
         logger.warning('F08 read-back lệch trường: %s', ', '.join(bad))
     rb = ReadbackResult(confirmed=not bad, plane_work_item_id=plane_work_item_id,
@@ -672,8 +680,10 @@ def execute_approved_action(
         return outcome('BLOCKED', validation=validation, errors=guard.errors)
 
     # 4. claim nguyên tử: khóa (action_id, revision) + consume approval + audit
+    adapter_id = getattr(write_adapter, 'execution_adapter', None)
     try:
-        claim = store.claim_execution(action_id=aid, revision=rev, approval_id=stored_approval.approval_id, ctx=ctx)
+        claim = store.claim_execution(action_id=aid, revision=rev, approval_id=stored_approval.approval_id, ctx=ctx,
+                                      adapter=adapter_id if adapter_id in ('plane-rest-v1', 'mock-write') else None)
     except DuplicateExecutionError as exc:
         return outcome('DUPLICATE', validation=validation, errors=(exc.to_contract_error(),))
     except ClaimRejectedError as exc:
@@ -696,7 +706,8 @@ def execute_approved_action(
         else:
             readback, rb_step, rb_diag = _read_back_detail(claim.action, wid, read_adapter=read_adapter,
                                                            partial=partial, timeout_s=read_timeout_s,
-                                                           fingerprint_fn=fingerprint_fn, clock=clock)
+                                                           fingerprint_fn=fingerprint_fn, clock=clock,
+                                                           verify_external_ref=adapter_id == 'plane-rest-v1')
             steps.append(rb_step)
             if not partial:  # SUCCESS + read-back lệch/không đọc được → UNKNOWN_RESULT → đối soát
                 status = derive_status(steps)

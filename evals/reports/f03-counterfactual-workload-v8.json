@@ -1,0 +1,100 @@
+{
+  "workload": {
+    "A": {
+      "ranking": [
+        [
+          "MEM-02",
+          "MEDIUM"
+        ],
+        [
+          "MEM-03",
+          "MEDIUM"
+        ]
+      ],
+      "focus_member": "MEM-02",
+      "focus_rank": 1,
+      "focus_fit": "MEDIUM",
+      "focus_evidence": [
+        "MS-1",
+        "MS-16",
+        "MS-18"
+      ],
+      "focus_rationale": "(1) Chuyên môn: PostgreSQL ADVANCED và Thiết kế CSDL INTERMEDIATE (seed_demo, chưa xác minh). MS-1 (COMPLETED) thiết kế schema bảng đơn hàng và chi tiết đơn hàng, là bằng chứng thực hành đã hoàn thành gần với dữ liệu cần đánh chỉ mục. MS-16 (IN_PROGRESS) là API quản lý đơn hàng nên có ngữ cảnh nghiệp vụ. Đây là suy luận: chưa có Work Item COMPLETED nào về tối ưu truy vấn hoặc chỉ mục nên chỉ đạt MEDIUM. So với MEM-03, MEM-02 có nền tảng PostgreSQL mạnh hơn và có bằng chứng đã hoàn thành trên schema đơn hàng. MEM-03 có thực hành tối ưu truy vấn trực tiếp hơn nhưng mới ở mức đang làm. (2) Rủi ro tiến độ: 4 việc mở, 1 quá hạn, 1 sắp đến hạn, trong đó MS-18 urgent cũng hạn 2026-11-20. Đây chỉ là chỉ báo, không có dữ liệu giờ và không kết luận quá tải.",
+      "focus_gaps": [
+        "Chưa thấy Work Item COMPLETED về tối ưu truy vấn hoặc đánh chỉ mục.",
+        "Không có kỹ năng tối ưu truy vấn SQL riêng trong hồ sơ."
+      ],
+      "focus_limitations": [
+        "Kỹ năng là seed_demo, chưa xác minh.",
+        "Không có dữ liệu giờ hoặc capacity; chỉ có số đếm Plane.",
+        "Thứ hạng có thể đổi nếu MS-18 hoặc MS-16 làm lịch trình xung đột với hạn 2026-11-20, hoặc nếu MEM-03 có thêm bằng chứng hoàn thành."
+      ],
+      "limitations": [
+        "RAG/FTS khong tra ket qua cho MEM-01 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-02 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-03 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-04 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-05 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-06 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-07 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-08 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "Rationale/related experience do LLM tạo, không phải sự thật đã được verifier xác minh; chỉ member/evidence refs được kiểm tra deterministic."
+      ],
+      "latency_ms": 19188,
+      "input_tokens": 19478,
+      "output_tokens": 2764,
+      "model_version": "claude-sonnet-5-5",
+      "prompt_version": "d0-v1+f03-rank-v8"
+    },
+    "B": {
+      "ranking": [
+        [
+          "MEM-03",
+          "MEDIUM"
+        ],
+        [
+          "MEM-02",
+          "MEDIUM"
+        ],
+        [
+          "MEM-04",
+          "LOW"
+        ]
+      ],
+      "focus_member": "MEM-02",
+      "focus_rank": 2,
+      "focus_fit": "MEDIUM",
+      "focus_evidence": [
+        "MS-1",
+        "MS-6",
+        "MS-16"
+      ],
+      "focus_rationale": "Về chuyên môn: hồ sơ có PostgreSQL ADVANCED và Thiết kế CSDL INTERMEDIATE (seed_demo, chưa xác minh). MS-1 (thiết kế schema đơn hàng và sản phẩm) và MS-6 đã COMPLETED, nên nắm rõ cấu trúc dữ liệu đơn hàng. Đây là kinh nghiệm liên quan/chuyển giao, chưa phải tối ưu truy vấn hay chỉ mục. So với MEM-03: nền tảng PostgreSQL mạnh hơn nhưng chưa thấy việc tối ưu truy vấn trực tiếp. Về tiến độ: có 9 việc mở, 4 quá hạn, 3 sắp đến hạn, nhiều việc urgent trùng thời hạn 2026-11-20. Rủi ro tiến độ là lý do xếp sau MEM-03 chứ không phải do năng lực; không kết luận quá tải vì không có dữ liệu giờ.",
+      "focus_gaps": [
+        "Trong phần lịch sử đã đọc chưa thấy Work Item tối ưu truy vấn hoặc thêm chỉ mục",
+        "Chưa có bằng chứng COMPLETED về tuning hiệu năng truy vấn"
+      ],
+      "focus_limitations": [
+        "Kỹ năng từ seed_demo, chưa xác minh",
+        "Không có dữ liệu giờ/capacity; số việc quá hạn chỉ là chỉ báo rủi ro tiến độ",
+        "Nếu MEM-02 được giảm tải hoặc deadline lùi, thứ hạng có thể lên trên MEM-03"
+      ],
+      "limitations": [
+        "RAG/FTS khong tra ket qua cho MEM-01 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-02 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-03 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-04 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-05 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-06 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-07 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-08 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "Rationale/related experience do LLM tạo, không phải sự thật đã được verifier xác minh; chỉ member/evidence refs được kiểm tra deterministic."
+      ],
+      "latency_ms": 21859,
+      "input_tokens": 20342,
+      "output_tokens": 3273,
+      "model_version": "claude-sonnet-5-5",
+      "prompt_version": "d0-v1+f03-rank-v8"
+    }
+  }
+}

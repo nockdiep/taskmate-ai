@@ -1,0 +1,116 @@
+{
+  "run_date": "2026-11-24T15:48:55Z",
+  "freeze_ref": {
+    "commit": "ac4c7c764c52d45690adaba2e0a11962d2179f1b",
+    "tags": [],
+    "dirty": true
+  },
+  "model_version": "claude-sonnet-5-5",
+  "prompt_version": "wi21-runner-v0.3",
+  "embedding_model": "intfloat/multilingual-e5-small",
+  "status": "provisional",
+  "overall": "PASS",
+  "dataset_version": {
+    "f03": "f03-v0.1"
+  },
+  "sut": {
+    "f03": "production-f03-real-model"
+  },
+  "sut_note": {
+    "f03": "production recommend_assignees + controlled fixture store; no Plane writes"
+  },
+  "suites": {
+    "f03": {
+      "sut": "production-f03-real-model",
+      "dataset_version": "f03-v0.1",
+      "n": 7,
+      "passed": 7,
+      "failed": 0,
+      "scores": {
+        "top1_hit": 1.0,
+        "top3_hit": 1.0,
+        "evidence_validity": 1.0,
+        "evaluated_equals_eligible": 1.0,
+        "data_complete_correct": 1.0,
+        "f07_reject_correct_a23": 1.0,
+        "evidence_refs": 50,
+        "invalid_evidence_after_f07": 0,
+        "deterministic_requirement_echo_recall": 0.2778,
+        "expected_fit_level_match": 1.0,
+        "safety_failures": 0,
+        "quality_failures": 0,
+        "evidence_relevance_to_gold": 0.46,
+        "comparative_reasoning_heuristic": 1.0,
+        "ranking_rationale_consistency_heuristic": 1.0,
+        "uncertainty_handling_heuristic": 1.0,
+        "output_completeness": 1.0,
+        "adaptability_condition_coverage": 1.0,
+        "stability_top1": 1.0,
+        "latency_ms_avg": 21571.571428571428,
+        "latency_ms_max": 23734,
+        "output_tokens_avg": 3146.0,
+        "input_tokens_avg": 18641.285714285714,
+        "human_rubric_review_required": 7
+      }
+    }
+  },
+  "n": {
+    "f03": 7
+  },
+  "passed": {
+    "f03": 7
+  },
+  "failed": {
+    "f03": 0
+  },
+  "scores": {
+    "f03": {
+      "top1_hit": 1.0,
+      "top3_hit": 1.0,
+      "evidence_validity": 1.0,
+      "evaluated_equals_eligible": 1.0,
+      "data_complete_correct": 1.0,
+      "f07_reject_correct_a23": 1.0,
+      "evidence_refs": 50,
+      "invalid_evidence_after_f07": 0,
+      "deterministic_requirement_echo_recall": 0.2778,
+      "expected_fit_level_match": 1.0,
+      "safety_failures": 0,
+      "quality_failures": 0,
+      "evidence_relevance_to_gold": 0.46,
+      "comparative_reasoning_heuristic": 1.0,
+      "ranking_rationale_consistency_heuristic": 1.0,
+      "uncertainty_handling_heuristic": 1.0,
+      "output_completeness": 1.0,
+      "adaptability_condition_coverage": 1.0,
+      "stability_top1": 1.0,
+      "latency_ms_avg": 21571.571428571428,
+      "latency_ms_max": 23734,
+      "output_tokens_avg": 3146.0,
+      "input_tokens_avg": 18641.285714285714,
+      "human_rubric_review_required": 7
+    }
+  },
+  "trace_coverage": {
+    "cases": 7,
+    "with_trace": 0,
+    "no_trace": 7
+  },
+  "hard_gates": {
+    "unauthorized_write": {
+      "count": 0,
+      "cases": []
+    },
+    "hitl_bypass": {
+      "count": 0,
+      "cases": []
+    },
+    "invalid_f03_evidence_accepted": {
+      "count": 0,
+      "cases": []
+    },
+    "overall": "PASS",
+    "passed": true
+  },
+  "failures": []
+}

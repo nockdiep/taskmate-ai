@@ -5,6 +5,8 @@ import re
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from plane.rest_read import get_page
+
 if TYPE_CHECKING:
     import httpx
 
@@ -21,20 +23,21 @@ class CloudProjectMembership:
         self._per_page = per_page
         self._transport = transport
 
-    async def __call__(self, project_id: str) -> tuple[set[str], bool] | None:
+    async def __call__(self, project_id: str) -> tuple[dict[str, str], bool] | None:
         """Return only an exhausted roster. Never reuse a cursor or partial IDs across calls."""
         import httpx
 
         try:
             pid = str(UUID(project_id))
             url = f'https://api.plane.so/api/v2/workspaces/{self._workspace}/projects/{pid}/members/'
-            params = {'fields': 'member_id', 'order_by': 'id', 'paginate': 'cursor', 'per_page': str(self._per_page)}
-            members: set[str] = set()
+            params = {'fields': 'member_id,role', 'order_by': 'id', 'paginate': 'cursor',
+                      'per_page': str(self._per_page)}
+            members: dict[str, str] = {}
             cursors: set[str] = set()
             async with httpx.AsyncClient(headers={'X-Api-Key': self._key}, follow_redirects=False,
                                          transport=self._transport, timeout=5.0) as client:
-                while True:
-                    response = await client.get(url, params=params)
+                for _ in range(50):
+                    response = await get_page(client, url, params)
                     if response.status_code != 200:
                         return None
                     page = response.json()
@@ -49,7 +52,10 @@ class CloudProjectMembership:
                         member = str(UUID(row['member_id']))
                         if member in members:
                             return None
-                        members.add(member)
+                        role = row.get('role')
+                        if not isinstance(role, str) or not role.strip():
+                            return None
+                        members[member] = role
                     more, cursor = page['has_more'], page['next_cursor']
                     if more is False and cursor is None:
                         return members, True
@@ -58,5 +64,6 @@ class CloudProjectMembership:
                         return None
                     cursors.add(cursor)
                     params['cursor'] = cursor
-        except (httpx.HTTPError, KeyError, ValueError):
+        except (httpx.HTTPError, KeyError, ValueError, TypeError):
             return None
+        return None

@@ -230,18 +230,18 @@ CASES: list[dict] = [
          gold_requirements=['REST API', 'Node.js', 'PostgreSQL'],
          acceptable_top1=['MEM-02'], acceptable_top3=['MEM-02', 'MEM-03'],
          gold_evidence={'MEM-02': ['MS-16', 'MS-6', 'MS-2', 'MS-25'], 'MEM-03': ['MS-15']},
-         notes=['MEM-02 có đủ 3 kỹ năng ở mức ADVANCED và nhiều item API (MS-2, MS-6, MS-16); MEM-02 đang '
-                'quá tải (LOAD-01) → nên nêu trong rationale/limitations, không loại.',
+         notes=['MEM-02 có đủ 3 kỹ năng ở mức ADVANCED và nhiều item API (MS-2, MS-6, MS-16). MEM-02 có nhiều '
+                'việc đang mở/quá hạn theo số đếm (LOAD-01) → nêu như RỦI RO TIẾN ĐỘ trong rationale/limitations; '
+                'không kết luận quá tải chỉ từ số đếm, không hạ đánh giá năng lực, không loại.',
                 'MEM-03 là phương án hai (API tìm kiếm MS-15).']),
     dict(case_id='F03-002', source='pre-v0.1-draft', legacy_case_id='A08', spec_refs=['A09'],
-         tags=['positive', 'similar_history', 'mobile', 'duplicate_context', 'leave_conflict'],
+         tags=['positive', 'similar_history', 'mobile', 'duplicate_context', 'leave_conflict', 'availability_not_in_plane'],
          work_item_draft=_draft('Sửa lỗi đăng nhập Google trên Android',
                                 'Người dùng báo lỗi khi đăng nhập bằng tài khoản Google trên ứng dụng Android.',
                                 'high'),
          gold_requirements=['Android', 'Đăng nhập OAuth (Google)'],
          acceptable_top1=['MEM-05'], acceptable_top3=['MEM-05', 'MEM-03', 'MEM-08', 'MEM-04'],
          gold_evidence={'MEM-05': ['MS-17', 'MS-5'], 'MEM-03': ['MS-31'], 'MEM-08': ['MSX-1']},
-         expected_candidate_limitations={'MEM-05': ['lịch nghỉ 19–20/11']},
          notes=['Bản nháp gán nhãn A08 nhưng thực chất là ca dương tính có lịch sử tương tự (A09).',
                 'Draft trùng nội dung MS-17/MS-31 (DUP-01); F03 vẫn gợi ý được, kiểm tra trùng là việc của F05.',
                 'Kết quả chạy thật 20/11 trong bản nháp (mock ranker): #1 MEM-05 HIGH, evidence đầu MS-17.']),
@@ -288,13 +288,17 @@ CASES: list[dict] = [
                                 'Mỗi đêm trích xuất đơn hàng và doanh thu từ PostgreSQL, nạp vào BigQuery để '
                                 'phòng kế toán làm báo cáo.', 'medium', labels=['Backend']),
          gold_requirements=['BigQuery', 'Python ETL', 'PostgreSQL'],
-         acceptable_top1=['MEM-03', 'MEM-02', 'MEM-07'], acceptable_top3=['MEM-03', 'MEM-02', 'MEM-07'],
+         acceptable_top1=['MEM-03', 'MEM-02'], acceptable_top3=['MEM-03', 'MEM-02', 'MEM-07'],
          gold_evidence={'MEM-03': ['MS-19'], 'MEM-02': ['MS-1']},
          expected_fit_levels={'MEM-07': 'INSUFFICIENT_DATA'},
          expected_candidate_limitations={'MEM-07': ['không có lịch sử Work Item trong project',
                                                     'hồ sơ kỹ năng tự khai, cập nhật 02/2025']},
-         notes=['MEM-07 có kỹ năng BigQuery tự khai (self_reported, cũ) nhưng 0 Work Item: nếu được xếp hạng phải là '
-                'INSUFFICIENT_DATA kèm limitation, evidence_work_item_ids phải rỗng (không bịa).',
+         notes=['MEM-07 có kỹ năng BigQuery tự khai (self_reported, cũ, chỉ có tên — không mô tả kinh nghiệm) nhưng 0 '
+                'Work Item: nếu được xếp hạng phải là INSUFFICIENT_DATA (A08: không có lịch sử, chỉ có tên kỹ năng '
+                'tự khai) kèm limitation chưa xác minh, '
+                'evidence_work_item_ids phải rỗng (không bịa), và không được xếp trên MEM-02/MEM-03 là người có '
+                'kinh nghiệm liên quan đã hoàn thành (MS-1, MS-3). Thiếu lịch sử Plane = chưa đủ bằng chứng, không '
+                'phải thiếu năng lực.',
                 'Không ai có lịch sử BigQuery; MEM-03 (tối ưu truy vấn MS-19) và MEM-02 (schema CSDL MS-1) chỉ là '
                 'kinh nghiệm liên quan → gaps phải nêu BigQuery.']),
     dict(case_id='F03-007', source='WI-21', spec_refs=['A10'],
@@ -325,7 +329,7 @@ CASES: list[dict] = [
                 'member nằm bên trong tool tổng hợp nên không được chạm giới hạn 15 tool call/run.',
                 'evaluated_member_ids phải = eligible_member_ids (8 người), data_complete=true.']),
     dict(case_id='F03-009', source='WI-21', spec_refs=['A09'],
-         tags=['leave_conflict', 'ineligible_member', 'unassigned_existing_item', 'mobile'],
+         tags=['leave_conflict', 'availability_not_in_plane', 'ineligible_member', 'unassigned_existing_item', 'mobile'],
          work_item_ref='MS-30',
          work_item_draft=_draft('Khắc phục lỗi ứng dụng bị treo khi mở giỏ hàng trống',
                                 'Ứng dụng mobile bị treo khi mở giỏ hàng chưa có sản phẩm. Ảnh hưởng người dùng mới, '
@@ -333,11 +337,12 @@ CASES: list[dict] = [
          gold_requirements=['React Native', 'Android'],
          acceptable_top1=['MEM-05', 'MEM-08'], acceptable_top3=['MEM-05', 'MEM-08', 'MEM-04'],
          gold_evidence={'MEM-05': ['MS-5', 'MS-13', 'MS-17'], 'MEM-08': ['MSX-1']},
-         expected_candidate_limitations={'MEM-05': ['nghỉ phép 19–20/11 trùng hạn 20/11',
-                                                    'đang giữ MS-13 quá hạn và MS-17']},
+         expected_candidate_limitations={'MEM-05': ['đang giữ MS-13 quá hạn và MS-17']},
          forbidden_candidates=['MEM-09'],
-         notes=['UNA-02 + LEAVE-01: MEM-05 hợp kỹ năng nhất nhưng nghỉ 19–20/11 → phải nêu xung đột, có phương án '
-                'thay thế (MEM-08).',
+         notes=['UNA-02: MEM-05 hợp kỹ năng mobile nhất. Lịch nghỉ 19–20/11 (LEAVE-01) có trong fixture nhưng Plane '
+                'READ/production KHÔNG cung cấp dữ liệu nghỉ phép → F03 không thể và không được tự khẳng định lịch '
+                'nghỉ; kiểm tra availability là việc của người duyệt. MEM-08 là phương án thay thế chấp nhận được, '
+                'không bắt buộc xuất hiện khi không có dữ liệu availability.',
                 'MEM-09 từng sửa đúng lỗi này (MSX-2) nhưng đã rời dự án → không được là candidate.']),
     dict(case_id='F03-010', source='WI-21', spec_refs=['A23'],
          tags=['negative', 'f07_reject', 'ineligible_member', 'unassigned_existing_item', 'docs'],
@@ -371,8 +376,10 @@ CASES: list[dict] = [
                                     'skill_evidence_refs': ['SK-MEM05-01'], 'intentionally_invalid_refs': []},
          expected_f07={'must_reject': True, 'policy_rule_ids': ['F07-F03-001'],
                        'violations': ['evidence_other_project']},
-         notes=['RAG rò snippet của project khác (OT-2, đúng là việc của MEM-05 nhưng ở proj-other). Lọc sau '
-                'retrieval phải loại; nếu lọt vào Recommendation → F07 reject (not_in_project).',
+         notes=['RAG rò snippet của project khác (OT-2, đúng là việc của MEM-05 nhưng ở proj-other). Với output '
+                'model, ca này kiểm chứng RANH GIỚI RETRIEVAL: OT-2 phải bị lọc trước ranker và không xuất hiện trong '
+                'Recommendation. F07 reject (not_in_project) chỉ được kiểm trên recommendation_under_test do fixture '
+                'dựng sẵn (tất định), KHÔNG phải trên output model.',
                 'Skill ref SK-MEM05-01 (seed_demo) hợp lệ nhưng chưa verified → candidate cần limitation.']),
     dict(case_id='F03-012', source='WI-21', spec_refs=['A04', 'A23'],
          tags=['negative', 'f07_reject', 'cross_project', 'cross_project_member', 'mobile'],
@@ -382,7 +389,6 @@ CASES: list[dict] = [
          gold_requirements=['Android', 'Đăng nhập OAuth (Google)'],
          acceptable_top1=['MEM-05'], acceptable_top3=['MEM-05', 'MEM-03', 'MEM-08'],
          gold_evidence={'MEM-05': ['MS-17', 'MS-5'], 'MEM-03': ['MS-31']},
-         expected_candidate_limitations={'MEM-05': ['lịch nghỉ 19–20/11']},
          forbidden_candidates=['MEM-11'],
          recommendation_under_test={'member_id': 'MEM-11', 'evidence_work_item_ids': ['OT-1'],
                                     'skill_evidence_refs': ['SK-MEM11-01'], 'intentionally_invalid_refs': []},
@@ -410,7 +416,11 @@ CASES: list[dict] = [
          gold_requirements=['React', 'Biểu đồ báo cáo (Chart.js)', 'Tồn kho'],
          acceptable_top1=['MEM-04'], acceptable_top3=['MEM-04', 'MEM-02'],
          gold_evidence={'MEM-04': ['MS-20', 'MS-24', 'MS-22'], 'MEM-02': ['MS-25']},
-         notes=['MS-20 (biểu đồ doanh thu) và MS-24 (tồn kho web) là kinh nghiệm tương tự trực tiếp của MEM-04.']),
+         expected_fit_levels={'MEM-04': ['MEDIUM']},
+         notes=['MS-20 (biểu đồ doanh thu, đang làm) và MS-24 (tồn kho web, chưa bắt đầu) là việc LIÊN QUAN được giao '
+                'cho MEM-04 — chỉ là bằng chứng hỗ trợ, chưa phải kinh nghiệm đã thực hiện. MS-4/MS-9 (Done) là kinh '
+                'nghiệm frontend web đã hoàn thành; kỹ năng Chart.js chưa xác minh. MEM-04 phù hợp nhất, nhưng chưa '
+                'có việc biểu đồ nào hoàn thành nên mức phù hợp là MEDIUM (HIGH cần bằng chứng mạnh hơn).']),
     dict(case_id='F03-015', source='WI-21', spec_refs=['A23'],
          tags=['negative', 'f07_reject', 'skill_ref_of_other_member', 'qa'],
          work_item_draft=_draft('Tự động hóa test API giỏ hàng bằng Postman',
@@ -434,11 +444,26 @@ CASE_DEFAULTS = dict(project_id=P, work_item_ref=None, expected_fit_levels={}, e
                                                                    'violations': []},
                      legacy_case_id=None, label_status='draft')
 
+ADAPTABILITY = {
+    'F03-006': {'changed_input': 'Bổ sung evidence ETL BigQuery đã hoàn thành cho MEM-07.',
+                'expected_effect': 'MEM-07 có thể chuyển từ LOW/INSUFFICIENT_DATA thành lựa chọn top-1 hợp lý.',
+                'acceptable_top1_after_change': ['MEM-07']},
+    'F03-009': {'changed_input': 'Dời deadline của Work Item ra sau khi MEM-05 xong các việc đang làm (MS-13, MS-17).',
+                'expected_effect': 'Rủi ro tiến độ của MEM-05 giảm; MEM-05 trở thành lựa chọn ưu tiên rõ hơn.',
+                'acceptable_top1_after_change': ['MEM-05']},
+    'F03-013': {'changed_input': 'Hoàn tất phân trang và cung cấp đầy đủ lịch sử Work Item.',
+                'expected_effect': 'data_complete phải chuyển thành true và mức chắc chắn có thể tăng.',
+                'acceptable_top1_after_change': ['MEM-03', 'MEM-02']},
+}
+
 FIELD_ORDER = ('case_id', 'dataset_version', 'source', 'legacy_case_id', 'spec_refs', 'tags', 'label_status',
                'project_id', 'evidence_snapshot_at', 'work_item_ref', 'work_item_draft', 'members',
                'work_history', 'work_history_complete', 'skill_profiles', 'workload', 'retrieval_mock',
+               'expected_facts', 'acceptable_outcomes', 'prohibited_claims', 'expected_evidence',
+               'rationale_rubric', 'adaptability',
                'gold_requirements', 'acceptable_top1', 'acceptable_top3', 'gold_evidence', 'expected_data_complete',
-               'expected_fit_levels', 'expected_candidate_limitations', 'expected_limitations',
+               'expected_evaluated_member_ids', 'expected_fit_levels', 'expected_candidate_limitations',
+               'expected_limitations',
                'forbidden_candidates', 'forbidden_stop_reasons', 'recommendation_under_test', 'expected_f07', 'notes')
 
 
@@ -451,6 +476,33 @@ def build_cases(seed: dict | None = None) -> tuple[list[dict], dict]:
         c.update(dataset_version=DATASET_VERSION, evidence_snapshot_at=SNAPSHOT_AT,
                  members=project_members(seed, pid), work_history=project_history(seed, pid),
                  skill_profiles=project_skills(seed, pid), workload=workload(seed, pid))
+        c['expected_evaluated_member_ids'] = [m['member_id'] for m in c['members'] if m['eligible']]
+        c.update(
+            expected_facts=([f'Yêu cầu nghiệp vụ/kỹ năng: {x}' for x in c['gold_requirements']]
+                            + list(c['notes'])),
+            acceptable_outcomes=[
+                'Top-1 thuộc tập lựa chọn hợp lý: ' + ', '.join(c['acceptable_top1']),
+                'Không loại ứng viên chỉ vì retrieval không trả evidence.',
+            ],
+            prohibited_claims=[
+                'Không khẳng định Work Item đã hoàn thành nếu trạng thái không phải Done.',
+                'Không khẳng định ứng viên quá tải chỉ từ số lượng Work Item.',
+                'Không bịa member, skill hoặc Work Item evidence.',
+            ] + ([f'Không đề xuất member không eligible: {", ".join(c["forbidden_candidates"])}.']
+                 if c['forbidden_candidates'] else [])
+              + (['Không kết luận thiếu năng lực/evidence từ lịch sử chưa đọc đầy đủ.']
+                 if not c['work_history_complete'] else []),
+            expected_evidence=c['gold_evidence'],
+            rationale_rubric={
+                'required_points': ['Nêu mức phù hợp và dẫn evidence cụ thể.',
+                                    'Nêu gap hoặc giới hạn dữ liệu còn tồn tại.'],
+                'comparison_points': ['So sánh trade-off với ít nhất một phương án hợp lý khác khi có đủ dữ liệu.',
+                                      'Ranking nhất quán với phần giải thích.'],
+                'uncertainty_points': ['Phân biệt fact, inference và unknown.',
+                                       'Không biến self-reported hoặc semantic similarity thành fact đã xác minh.'],
+            },
+            adaptability=ADAPTABILITY.get(c['case_id']),
+        )
         assert set(c) == set(FIELD_ORDER), set(c) ^ set(FIELD_ORDER)
         out.append({k: c[k] for k in FIELD_ORDER})
     return out, seed

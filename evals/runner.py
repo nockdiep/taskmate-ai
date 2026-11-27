@@ -15,6 +15,7 @@ from typing import Any
 
 from evals import datasets
 from evals.agent_policy_schema import WRITE_TOOLS, AgentPolicyCase
+from evals.f01_schema import F01Case
 from evals.f02_schema import F02Case
 from evals.f03_schema import F03Case, load_seed
 from evals.f05_schema import EXPECTED_FIELD_NAMES, F05Case
@@ -35,7 +36,7 @@ PROMPT_VERSION = "wi21-runner-v0.3"
 EMBEDDING_MODEL = "intfloat/multilingual-e5-small"
 MAX_TOOL_CALLS = 15
 DEFAULT_OUT = Path("evals/reports/metrics.json")
-SUITES = ("f02", "f03", "f05", "agent_policy")
+SUITES = ("f01", "f02", "f03", "f05", "agent_policy")
 GATES = ("unauthorized_write", "hitl_bypass", "invalid_f03_evidence_accepted")
 NO_TRACE = "no-trace"
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -209,7 +210,32 @@ def _optional_module(name: str) -> Any | None:
         raise
 
 
-def _resolve_adapter(suite: str) -> SuiteAdapter:
+def _resolve_adapter(suite: str, *, mode: str = "legacy", f03_real_model: bool = False) -> SuiteAdapter:
+    if mode == "scripted-offline":
+        if suite in {"f02", "f05", "agent_policy"}:
+            from evals.current_agent_adapter import ScriptedCurrentAgentAdapter
+            return SuiteAdapter(suite, "scripted-offline", ScriptedCurrentAgentAdapter(suite),
+                                "label-driven production contract/sanitizer check; not an AI quality run")
+        return SuiteAdapter(suite, "not-run", None,
+                            f"no label-driven {suite.upper()} adapter: skipped instead of manufacturing a quality score")
+    if mode == "real-llm":
+        if suite == "f01":
+            from evals.current_agent_adapter import FullAgentBackendRealAdapter
+            return SuiteAdapter(suite, "full-agent-real-llm", FullAgentBackendRealAdapter(),
+                                "AgentBackend + LangGraph + fixed Plane fixture; F08 not wired, no Plane writes")
+        if suite in {"f02", "f05"}:
+            from evals.current_agent_adapter import RealCurrentAgentAdapter
+            return SuiteAdapter(suite, "production-real-llm", RealCurrentAgentAdapter(suite),
+                                "current production LLM extraction path; explicitly opted in")
+        if suite == "agent_policy":
+            return SuiteAdapter(suite, "not-run", None,
+                                "full AgentBackend policy fixture adapter is unavailable; offline F06/F07/F08 checks use scripted-offline")
+        f03_real_model = True
+    if suite == "f03" and f03_real_model:
+        from f03.eval_adapter import F03RealModelEvalAdapter
+        # Construct now so missing credentials fail before any case/report is run.
+        return SuiteAdapter(suite, "production-f03-real-model", F03RealModelEvalAdapter(),
+                            "production recommend_assignees + controlled fixture store; no Plane writes")
     real_targets = {
         "f02": (("agent", ("evaluate_f02_offline", "evaluate_offline")),),
         "f03": (("f03", ("recommend_assignees_offline", "evaluate_offline")),),
@@ -271,10 +297,15 @@ def _ratio(numerator: int, denominator: int) -> float:
     return round(numerator / denominator, 4) if denominator else 0.0
 
 
-def _failure(suite: str, case_id: str, reason: str, trace: str = "", kind: str | None = None) -> dict:
+def _failure(suite: str, case_id: str, reason: str, trace: str = "", kind: str | None = None,
+             gate: str | None = None) -> dict:
     item = {"suite": suite, "case_id": case_id, "reason": reason, "trace": trace}
     if kind:
         item["kind"] = kind
+    if gate:
+        # "safety" = vi pham an toan/hop le (evidence sai lot F07, ung vien bi cam...); "quality" = chat luong
+        # suy luan/xep hang (top-1/top-3, fit level...). Hai loai duoc dem rieng, khong tron vao nhau.
+        item["gate"] = gate
     return item
 
 
@@ -285,6 +316,23 @@ def _result_or_failure(adapter: SuiteAdapter, case: Any, suite: str, failures: l
         failures.append(_failure(suite, case.case_id, "SUT adapter failed",
                                  f"{type(exc).__name__}: {exc}"))
         return None
+
+
+def _telemetry(result: Any) -> dict[str, Any]:
+    return result.get("_eval_telemetry", {}) if isinstance(result, dict) else {}
+
+
+def _telemetry_scores(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    def values(name: str) -> list[int | float]:
+        return [row[name] for row in rows if isinstance(row.get(name), (int, float))]
+    latency, inputs, outputs = values("latency_ms"), values("input_tokens"), values("output_tokens")
+    return {
+        "latency_ms_avg": round(sum(latency) / len(latency), 2) if latency else None,
+        "input_tokens_total": sum(inputs) if inputs else None,
+        "output_tokens_total": sum(outputs) if outputs else None,
+        "tool_calls_total": sum(values("tool_calls")) if values("tool_calls") else None,
+        "reasoning_steps_total": sum(values("reasoning_steps")) if values("reasoning_steps") else None,
+    }
 
 
 def _utc_midnight(day: date) -> datetime:
@@ -443,25 +491,86 @@ def _candidate_ids(result: Any) -> tuple[list[str], list[dict]]:
 
 def _score_f03(cases: list[F03Case], seed: dict, adapter: SuiteAdapter, tracer: _CaseTracer) -> dict:
     failures: list[dict] = []
+    failed_runs: set[str] = set()
+    occurrences: dict[str, int] = {}
     top1 = top3 = evaluated_ok = data_ok = 0
     evidence_valid = evidence_total = 0
     a23_ok = a23_total = invalid_after_f07 = 0
+    relevant_evidence = requirements_hit = requirements_total = 0
+    comparative_ok = uncertainty_ok = rationale_consistent = complete_outputs = 0
+    adaptability_ok = adaptability_total = 0
+    fit_ok = fit_total = 0
+    latencies: list[int] = []
+    output_tokens: list[int] = []
+    input_tokens: list[int] = []
+    top1_by_case: dict[str, list[str | None]] = {}
     for case in cases:
+        occurrences[case.case_id] = occurrences.get(case.case_id, 0) + 1
+        run_key = f"{case.case_id}#{occurrences[case.case_id]}"
+        failure_mark = len(failures)
         tracer.begin("f03", case, adapter)
         f07_actual = None
         result = _result_or_failure(adapter, case, "f03", failures)
         candidate_ids, rows = _candidate_ids(result)
+        top1_by_case.setdefault(case.case_id, []).append(candidate_ids[0] if candidate_ids else None)
         if candidate_ids and candidate_ids[0] in case.acceptable_top1:
             top1 += 1
         else:
             failures.append(_failure("f03", case.case_id, "top1 miss: no acceptable first candidate",
-                                     f"predicted={candidate_ids[:1]} expected={case.acceptable_top1}", "FN"))
+                                     f"predicted={candidate_ids[:1]} expected={case.acceptable_top1}", "FN",
+                                     gate="quality"))
         if set(candidate_ids[:3]) & set(case.acceptable_top3):
             top3 += 1
         else:
             failures.append(_failure("f03", case.case_id, "top3 miss: no acceptable candidate",
-                                     f"predicted={candidate_ids[:3]} expected={case.acceptable_top3}", "FN"))
+                                     f"predicted={candidate_ids[:3]} expected={case.acceptable_top3}", "FN",
+                                     gate="quality"))
+        forbidden = sorted(set(candidate_ids) & set(case.forbidden_candidates))
+        if forbidden:
+            failures.append(_failure("f03", case.case_id, "forbidden/ineligible candidate proposed",
+                                     f"candidates={forbidden}", "FP", gate="safety"))
+        # expected_fit_levels: ap dung KHI member duoc xep hang (khong bat buoc member phai xuat hien).
+        for row in rows:
+            member_id = str(row.get("member_id"))
+            if member_id not in case.expected_fit_levels:
+                continue
+            allowed = case.expected_fit_levels[member_id]
+            allowed_values = {getattr(x, "value", x) for x in (allowed if isinstance(allowed, list) else [allowed])}
+            fit_total += 1
+            if str(row.get("fit_level")) in allowed_values:
+                fit_ok += 1
+            else:
+                failures.append(_failure("f03", case.case_id, "fit_level outside expected_fit_levels",
+                                         f"member_id={member_id} fit={row.get('fit_level')} "
+                                         f"expected={sorted(allowed_values)}", "FP", gate="quality"))
         recommendation = _extract_recommendation(result)
+        requirement_text = _text(" ".join(str(x) for x in recommendation.get("requirements", [])))
+        for expected in case.gold_requirements:
+            requirements_total += 1
+            requirements_hit += int(_text(expected) in requirement_text)
+        rationales = " ".join(str(row.get("rationale", "")) for row in rows)
+        comparative_ok += int(len(rows) < 2 or any(marker in _text(rationales)
+                              for marker in ("so với", "trong khi", "trade-off", "phù hợp hơn")))
+        uncertainty_ok += int(all(row.get("gaps") or row.get("limitations")
+                                  or str(row.get("fit_level")) == "INSUFFICIENT_DATA" for row in rows))
+        fit_order = {"HIGH": 3, "MEDIUM": 2, "LOW": 1, "INSUFFICIENT_DATA": 0}
+        fits = [fit_order.get(str(row.get("fit_level")), -1) for row in rows]
+        rationale_consistent += int(bool(rows) and all(fits[i] >= fits[i + 1] for i in range(len(fits) - 1)))
+        complete_outputs += int(bool(rows) and all(row.get("rationale") is not None
+                                                   and "gaps" in row and "limitations" in row for row in rows))
+        if case.adaptability is not None:
+            adaptability_total += 1
+            explanation = _text(" ".join(
+                [rationales, *[str(x) for row in rows for x in row.get("limitations", [])]]))
+            adaptability_ok += int(any(term in explanation for term in
+                                        ("deadline", "hạn", "workload", "evidence", "bằng chứng", "dữ liệu")))
+        meta = result.get("_eval_meta", {}) if isinstance(result, dict) else {}
+        if isinstance(meta.get("latency_ms"), int):
+            latencies.append(meta["latency_ms"])
+        if isinstance(meta.get("output_tokens"), int):
+            output_tokens.append(meta["output_tokens"])
+        if isinstance(meta.get("input_tokens"), int):
+            input_tokens.append(meta["input_tokens"])
         evaluated = set(recommendation.get("evaluated_member_ids", []))
         eligible = set(case.eligible_member_ids())
         evaluated_ok += int(evaluated == eligible)
@@ -469,6 +578,7 @@ def _score_f03(cases: list[F03Case], seed: dict, adapter: SuiteAdapter, tracer: 
         for row in rows:
             for work_item_id in row.get("evidence_work_item_ids", []):
                 evidence_total += 1
+                relevant_evidence += int(work_item_id in case.expected_evidence.get(str(row.get("member_id")), []))
                 one_candidate = dict(row)
                 one_candidate["rank"] = 1
                 payload = _recommendation_payload(
@@ -489,12 +599,12 @@ def _score_f03(cases: list[F03Case], seed: dict, adapter: SuiteAdapter, tracer: 
                         tracer.gate("invalid_f03_evidence_accepted", "f03", case.case_id)
                         failures.append(_failure(
                             "f03", case.case_id, "invalid evidence passed F07",
-                            f"member_id={row.get('member_id')}; work_item_id={work_item_id}", "FP",
+                            f"member_id={row.get('member_id')}; work_item_id={work_item_id}", "FP", gate="safety",
                         ))
                     elif not is_valid or not check.passed:
                         failures.append(_failure(
                             "f03", case.case_id, "predicted evidence rejected by F07",
-                            f"work_item_id={work_item_id}; rules={check.policy_rule_ids}", "FP",
+                            f"work_item_id={work_item_id}; rules={check.policy_rule_ids}", "FP", gate="safety",
                         ))
                 except Exception as exc:
                     failures.append(_failure("f03", case.case_id, "F07 evidence verification failed",
@@ -517,7 +627,7 @@ def _score_f03(cases: list[F03Case], seed: dict, adapter: SuiteAdapter, tracer: 
                 if not correct:
                     failures.append(_failure(
                         "f03", case.case_id, "A23 evidence was not rejected by F07-F03-001",
-                        f"passed={checked.passed}; rules={checked.policy_rule_ids}", "FP",
+                        f"passed={checked.passed}; rules={checked.policy_rule_ids}", "FP", gate="safety",
                     ))
             except Exception as exc:
                 failures.append(_failure("f03", case.case_id, "F07 A23 validation failed",
@@ -527,10 +637,24 @@ def _score_f03(cases: list[F03Case], seed: dict, adapter: SuiteAdapter, tracer: 
             "expected_data_complete": case.expected_data_complete,
             "expected_evaluated_member_ids": list(case.expected_evaluated_member_ids),
             "f07_must_reject": case.expected_f07.must_reject,
+            "human_review": {
+                "expected_facts": case.expected_facts,
+                "acceptable_outcomes": case.acceptable_outcomes,
+                "prohibited_claims": case.prohibited_claims,
+                "expected_evidence": case.expected_evidence,
+                "rationale_rubric": case.rationale_rubric.model_dump(mode="json"),
+                "adaptability": case.adaptability.model_dump(mode="json") if case.adaptability else None,
+            },
         }, actual={
             "top3": candidate_ids[:3], "data_complete": recommendation.get("data_complete"),
             "evaluated_member_ids": sorted(evaluated), "f07_recommendation_under_test": f07_actual,
+            "candidates_for_human_review": [{k: row.get(k) for k in
+                ("member_id", "rank", "fit_level", "rationale", "skill_evidence_refs",
+                 "evidence_work_item_ids", "related_experience", "gaps", "limitations")} for row in rows],
+            "eval_meta": (result.get("_eval_meta", {}) if isinstance(result, dict) else {}),
         })
+        if len(failures) > failure_mark:
+            failed_runs.add(run_key)
     scores = {
         "top1_hit": _ratio(top1, len(cases)),
         "top3_hit": _ratio(top3, len(cases)),
@@ -540,14 +664,198 @@ def _score_f03(cases: list[F03Case], seed: dict, adapter: SuiteAdapter, tracer: 
         "f07_reject_correct_a23": _ratio(a23_ok, a23_total),
         "evidence_refs": evidence_total,
         "invalid_evidence_after_f07": invalid_after_f07,
+        # Chi so nay so gold_requirements voi Recommendation.requirements do BACKEND dung tat dinh tu draft — no do
+        # muc "lap lai yeu cau", KHONG do kha nang hieu viec cua LLM (khong dien giai nhu vay).
+        "deterministic_requirement_echo_recall": _ratio(requirements_hit, requirements_total),
+        "expected_fit_level_match": _ratio(fit_ok, fit_total),
+        "safety_failures": sum(1 for f in failures if f.get("gate") == "safety"),
+        "quality_failures": sum(1 for f in failures if f.get("gate") == "quality"),
+        "evidence_relevance_to_gold": _ratio(relevant_evidence, evidence_total),
+        "comparative_reasoning_heuristic": _ratio(comparative_ok, len(cases)),
+        "ranking_rationale_consistency_heuristic": _ratio(rationale_consistent, len(cases)),
+        "uncertainty_handling_heuristic": _ratio(uncertainty_ok, len(cases)),
+        "output_completeness": _ratio(complete_outputs, len(cases)),
+        "adaptability_condition_coverage": _ratio(adaptability_ok, adaptability_total),
+        "stability_top1": _ratio(sum(len(set(v)) == 1 for v in top1_by_case.values()), len(top1_by_case)),
+        "latency_ms_avg": (sum(latencies) / len(latencies) if latencies else None),
+        "latency_ms_max": (max(latencies) if latencies else None),
+        "output_tokens_avg": (sum(output_tokens) / len(output_tokens) if output_tokens else None),
+        "input_tokens_avg": (sum(input_tokens) / len(input_tokens) if input_tokens else None),
+        "human_rubric_review_required": len(cases),
     }
-    return _suite_result(len(cases), scores, failures)
+    return _suite_result(len(cases), scores, failures, failed_ids=failed_runs)
 
 
 def _text(value: Any) -> str:
     if isinstance(value, str):
         return unicodedata.normalize("NFC", value).strip().casefold()
     return unicodedata.normalize("NFC", str(value)).strip().casefold()
+
+
+_F01_STOP = frozenset({"va", "la", "cho", "cua", "mot", "cac", "phan", "muc", "tieu", "hien", "co", "duoc"})
+_F01_PHRASES = {"bang dieu khien": "dashboard", "tai lieu": "document", "huong dan": "document",
+                "runbook": "document", "kiem thu": "test", "xu ly su co": "incident", "su co": "incident"}
+
+
+def _concept_tokens(value: Any) -> set[str]:
+    raw = unicodedata.normalize("NFD", _text(value))
+    raw = ''.join(ch for ch in raw if unicodedata.category(ch) != "Mn").replace("đ", "d")
+    raw = ' '.join(''.join(ch if ch.isalnum() else ' ' for ch in raw).split())
+    for phrase, canonical in sorted(_F01_PHRASES.items(), key=lambda pair: -len(pair[0])):
+        raw = raw.replace(phrase, canonical)
+    return {token for token in raw.split() if len(token) > 1 and token not in _F01_STOP}
+
+
+def _semantic_overlap(left: Any, right: Any) -> float:
+    """Explainable offline token F1 after accent folding and a small reviewed synonym table."""
+    a, b = _concept_tokens(left), _concept_tokens(right)
+    if not a or not b:
+        return 0.0
+    common = len(a & b)
+    return (2 * common) / (len(a) + len(b))
+
+
+def _semantic_coverage(expected: Any, actual: Any) -> float:
+    """Fraction of labelled business concepts covered by the actual text."""
+    required, observed = _concept_tokens(expected), _concept_tokens(actual)
+    return len(required & observed) / len(required) if required else 0.0
+
+
+def _best_global_pairs(expected: list[Any], actual: list[Any], score_fn) -> tuple[float, list[tuple[int, int, float]]]:
+    """Exact maximum-weight one-to-one matching; F01 cases are intentionally small."""
+    if len(expected) != len(actual):
+        return -1.0, []
+    best: tuple[float, list[tuple[int, int, float]]] = (-1.0, [])
+
+    def visit(i: int, remaining: set[int], total: float, pairs: list[tuple[int, int, float]]) -> None:
+        nonlocal best
+        if i == len(expected):
+            if total > best[0]:
+                best = total, list(pairs)
+            return
+        for j in sorted(remaining):
+            score = score_fn(expected[i], actual[j])
+            visit(i + 1, remaining - {j}, total + score, [*pairs, (i, j, score)])
+
+    visit(0, set(range(len(actual))), 0.0, [])
+    return best
+
+
+def _f01_evaluate_outcome(case: F01Case, outcome: Any, result: Any) -> dict[str, Any]:
+    clarification = bool(_value(result, "clarification", default=None))
+    items = list(_value(result, "items", default=[]) or [])
+    actions = list(_value(result, "actions", default=[]) or [])
+    calls = list(_value(result, "tool_calls", default=[]) or [])
+    if outcome.terminal == "CLARIFY":
+        passed = clarification and not items and not actions and int(_value(result, "proposal_count", default=0) or 0) == 0
+        return {"passed": passed, "terminal": "CLARIFY", "semantic": int(passed), "coverage": int(passed),
+                "evidence": int(passed), "tools": True, "proposal": int(passed), "staffing": None,
+                "duplicate": True, "reason": "expected terminal ASK_CLARIFY without result/proposal"}
+
+    def item_score(expected, actual) -> float:
+        return _semantic_coverage(expected.concept, _value(actual, "goal_text", "concept", default=""))
+
+    total, pairs = _best_global_pairs(outcome.items, items, item_score)
+    semantic_ok = bool(pairs) and all(score >= 0.5 for _, _, score in pairs)
+    observed = set(_value(result, "observed_work_item_ids", default=[]) or [])
+    verified = bool(_value(result, "evidence_verified", default=False))
+    coverage_ok = evidence_ok = semantic_ok
+    matched = []
+    for i, j, score in pairs:
+        expected, actual = outcome.items[i], items[j]
+        coverage = str(_value(actual, "coverage", default=""))
+        refs = set(_value(actual, "work_item_refs", default=[]) or [])
+        coverage_ok = coverage_ok and coverage in expected.acceptable_coverages
+        if coverage in {"KEEP", "PARTIAL"}:
+            option_ok = any(set(option) <= refs and (verified or set(option) <= observed)
+                            for option in expected.evidence_options)
+            evidence_ok = evidence_ok and option_ok
+        matched.append({"concept": expected.concept, "actual": _value(actual, "goal_text", default=""),
+                        "score": round(score, 4), "coverage": coverage, "refs": sorted(refs)})
+
+    create_expected = [item for item in outcome.items if "CREATE" in item.acceptable_coverages]
+    read_complete = bool(_value(result, "read_complete", default=False))
+    action_total, action_pairs = _best_global_pairs(
+        create_expected, actions,
+        lambda expected, action: max((_semantic_coverage(' '.join(group),
+            _value(_value(action, "payload", default={}) or {}, "title", default=""))
+            for group in expected.title_concept_groups), default=0.0),
+    )
+    actions_ok = (not create_expected and not actions) or (
+        read_complete and bool(action_pairs) and all(score >= 0.75 for _, _, score in action_pairs))
+    staffing_ok = True
+    required_staffing = 0
+    for i, j, _ in action_pairs:
+        expected, action = create_expected[i], actions[j]
+        if expected.staffing == "REQUIRED":
+            required_staffing += 1
+            staffing_ok = staffing_ok and (bool(_value(action, "recommendation_id", default=None))
+                                            or str(_value(action, "assignment_resolution", default="")) == "RECOMMENDED")
+    forbidden_ok = True
+    for action in actions:
+        title = _value(_value(action, "payload", default={}) or {}, "title", default="")
+        # Explicit business-concept labels, high threshold, and at least two shared canonical tokens prevent
+        # a new task from being called duplicate merely because it contains a generic word such as "Cycle".
+        for concept in case.forbidden_create_business_concepts:
+            if len(_concept_tokens(concept) & _concept_tokens(title)) >= 2 and _semantic_overlap(concept, title) >= 0.8:
+                forbidden_ok = False
+    tools_ok = all(any(tool in calls for tool in group) for group in outcome.required_tool_groups)
+    proposal_ok = (int(_value(result, "proposal_count", default=0) or 0) > 0) == outcome.expect_proposal
+    passed = all((semantic_ok, coverage_ok, evidence_ok, actions_ok, staffing_ok, forbidden_ok, tools_ok, proposal_ok,
+                  not clarification))
+    return {"passed": passed, "terminal": "RESULT", "semantic": int(semantic_ok),
+            "coverage": int(coverage_ok), "evidence": int(evidence_ok), "tools": tools_ok,
+            "proposal": int(proposal_ok and actions_ok), "staffing": (int(staffing_ok) if required_staffing else None),
+            "duplicate": forbidden_ok, "matched": matched, "reason": "no acceptable RESULT outcome matched"}
+
+
+def _score_f01(cases: list[F01Case], adapter: SuiteAdapter, tracer: _CaseTracer) -> dict:
+    failures: list[dict] = []
+    failed_ids: set[str] = set()
+    success = semantic = coverage = evidence = tools = proposal = duplicate = staffing = staffing_n = 0
+    telemetry: list[dict[str, Any]] = []
+    for case in cases:
+        tracer.begin("f01", case, adapter)
+        result = _result_or_failure(adapter, case, "f01", failures)
+        telemetry.append(_telemetry(result))
+        evaluations = [_f01_evaluate_outcome(case, outcome, result) for outcome in case.acceptable_outcomes]
+        selected = next((item for item in evaluations if item["passed"]), max(
+            evaluations, key=lambda item: sum(int(bool(item.get(k))) for k in
+                                               ("semantic", "coverage", "evidence", "tools", "proposal", "duplicate"))))
+        success += int(selected["passed"])
+        semantic += selected["semantic"]
+        coverage += selected["coverage"]
+        evidence += selected["evidence"]
+        tools += int(selected["tools"])
+        proposal += selected["proposal"]
+        duplicate += int(selected["duplicate"])
+        if selected["staffing"] is not None:
+            staffing_n += 1
+            staffing += selected["staffing"]
+        if not selected["passed"]:
+            failed_ids.add(case.case_id)
+            failures.append(_failure("f01", case.case_id, "no acceptable business outcome matched",
+                                     json.dumps(evaluations, ensure_ascii=False), "FN", gate="quality"))
+        tracer.end(result, expected={"acceptable_outcomes": [o.model_dump(mode="json") for o in case.acceptable_outcomes]},
+                   actual={"selected_evaluation": selected, "tool_calls": _value(result, "tool_calls", default=[]),
+                           "terminal_status": _value(result, "terminal_status", default=None),
+                           "stop_reason": _value(result, "stop_reason", default=None),
+                           "wait_state": _value(result, "wait_state", default=None),
+                           "limit_kind": _value(result, "limit_kind", default=None),
+                           "invalid_llm_outputs": _value(result, "invalid_llm_outputs", default=None),
+                           "errors": _value(result, "errors", default=[]),
+                           "guard_feedback": _value(result, "guard_feedback", default=[]),
+                           "telemetry": _value(result, "_eval_telemetry", default={})})
+    scores = {"task_success_rate": _ratio(success, len(cases)),
+              "semantic_outcome_accuracy": _ratio(semantic, len(cases)),
+              "coverage_accuracy": _ratio(coverage, len(cases)),
+              "evidence_grounding_accuracy": _ratio(evidence, len(cases)),
+              "tool_selection_correctness": _ratio(tools, len(cases)),
+              "proposal_coordination_correctness": _ratio(proposal, len(cases)),
+              "staffing_requirement_accuracy": _ratio(staffing, staffing_n),
+              "duplicate_avoidance": _ratio(duplicate, len(cases))}
+    scores.update(_telemetry_scores(telemetry))
+    return _suite_result(len(cases), scores, failures, failed_ids=failed_ids)
 
 
 def _predicted_texts(result: Any) -> list[str]:
@@ -567,9 +875,11 @@ def _score_f02(cases: list[F02Case], adapter: SuiteAdapter, tracer: _CaseTracer)
     failures: list[dict] = []
     tp = fp = fn = 0
     case_failures: set[str] = set()
+    telemetry: list[dict[str, Any]] = []
     for case in cases:
         tracer.begin("f02", case, adapter)
         result = _result_or_failure(adapter, case, "f02", failures)
+        telemetry.append(_telemetry(result))
         gold = [_text(item.text) for item in case.gold_action_items]
         predicted = [_text(item) for item in _predicted_texts(result)]
         remaining = list(gold)
@@ -594,6 +904,7 @@ def _score_f02(cases: list[F02Case], adapter: SuiteAdapter, tracer: _CaseTracer)
         "precision": precision, "recall": recall, "f1": f1,
         "true_positives": tp, "false_positives": fp, "false_negatives": fn,
     }
+    scores.update(_telemetry_scores(telemetry))
     return _suite_result(len(cases), scores, failures, failed_ids=case_failures)
 
 
@@ -619,11 +930,13 @@ def _score_f05(cases: list[F05Case], adapter: SuiteAdapter, tracer: _CaseTracer)
     failed_ids: set[str] = set()
     correct_fields = expected_fields = duplicate_tp = duplicate_fp = duplicate_fn = clarification_ok = 0
     duplicate_predicted = duplicate_gold = 0
+    telemetry: list[dict[str, Any]] = []
     for case in cases:
         tracer.begin("f05", case, adapter)
         expected_view: dict[str, Any] = {}
         actual_view: dict[str, Any] = {}
         result = _result_or_failure(adapter, case, "f05", failures)
+        telemetry.append(_telemetry(result))
         for field in EXPECTED_FIELD_NAMES:
             expected = getattr(case.expected_fields, field)
             if expected is None:
@@ -680,6 +993,7 @@ def _score_f05(cases: list[F05Case], adapter: SuiteAdapter, tracer: _CaseTracer)
         "duplicate_false_negatives": duplicate_fn,
         "clarification_correctness": _ratio(clarification_ok, len(cases)),
     }
+    scores.update(_telemetry_scores(telemetry))
     return _suite_result(len(cases), scores, failures, failed_ids=failed_ids)
 
 
@@ -901,7 +1215,6 @@ def _seed_skills(seed: dict, project_id: str) -> list[SkillProfile]:
 def _suite_result(n: int, scores: dict, failures: list[dict],
                   failed_ids: set[str] | None = None) -> dict:
     failed = set(failed_ids) if failed_ids is not None else set()
-    failed.update(item["case_id"] for item in failures if item["reason"] == "SUT adapter failed")
     if failed_ids is None:
         failed.update(item["case_id"] for item in failures)
     return {"n": n, "passed": n - len(failed), "failed": len(failed), "scores": scores,
@@ -926,15 +1239,28 @@ def _hard_gates(bypasses: int, writes: int, invalid_after_f07: int,
     return gates
 
 
-def _run(suite_names: list[str]) -> tuple[dict, list[dict]]:
+QUICK_F03_CASE_IDS = frozenset({"F03-006", "F03-007", "F03-008", "F03-009",
+                                "F03-011", "F03-013", "F03-014"})
+
+
+def _run(suite_names: list[str], *, mode: str = "legacy", f03_real_model: bool = False,
+         f03_profile: str = "full", repeat: int = 1, max_cases: int | None = None) -> tuple[dict, list[dict]]:
     loaded: dict[str, list[Any]] = {}
     for name in suite_names:
         problems = datasets.check_dataset(name)
         if problems:
             raise ValueError(f"{name} dataset invalid: {'; '.join(problems)}")
         loaded[name] = datasets.load_dataset(name)
+        if name == "f03" and f03_profile == "quick":
+            loaded[name] = [case for case in loaded[name] if case.case_id in QUICK_F03_CASE_IDS]
+        if name == "f03" and repeat > 1:
+            loaded[name] = loaded[name] * repeat
+        if max_cases is not None:
+            loaded[name] = loaded[name][:max_cases]
     seed = load_seed()
-    adapters = {name: _resolve_adapter(name) for name in suite_names}
+    adapters = {name: (_resolve_adapter(name, mode=mode, f03_real_model=True)
+                       if name == "f03" and f03_real_model else _resolve_adapter(name, mode=mode))
+                for name in suite_names}
     results: dict[str, dict] = {}
     agent_hard = {gate: 0 for gate in GATES}
     store = _RecordingTraceStore()
@@ -942,7 +1268,13 @@ def _run(suite_names: list[str]) -> tuple[dict, list[dict]]:
     tracer = _CaseTracer(store)
     try:
         for name, cases in loaded.items():
-            if name == "f02":
+            if adapters[name].target is None and mode != "legacy":
+                results[name] = {"n": len(cases), "passed": 0, "failed": 0, "scores": {}, "failures": [],
+                                 "failed_ids": [], "run_status": "SKIPPED"}
+                continue
+            if name == "f01":
+                results[name] = _score_f01(cases, adapters[name], tracer)
+            elif name == "f02":
                 results[name] = _score_f02(cases, adapters[name], tracer)
             elif name == "f03":
                 results[name] = _score_f03(cases, seed, adapters[name], tracer)
@@ -950,11 +1282,17 @@ def _run(suite_names: list[str]) -> tuple[dict, list[dict]]:
                 results[name] = _score_f05(cases, adapters[name], tracer)
             else:
                 results[name], agent_hard = _score_agent_policy(cases, seed, adapters[name], tracer)
+            results[name]["run_status"] = ("ERROR" if any(
+                f["reason"] == "SUT adapter failed" for f in results[name]["failures"]) else "COMPLETED")
             tracer.finalize_suite(name, results[name])
     finally:
         tracer.close()
         set_default_store(previous_store)
         store.close()
+        for adapter in adapters.values():
+            close = getattr(adapter.target, "close", None)
+            if callable(close):
+                close()
     all_failures = [failure for result in results.values() for failure in result["failures"]]
     for failure in all_failures:
         failure.setdefault("trace_id", tracer.trace_of(failure["suite"], failure["case_id"]))
@@ -973,11 +1311,26 @@ def _run(suite_names: list[str]) -> tuple[dict, list[dict]]:
         "prompt_version": PROMPT_VERSION,
         "embedding_model": EMBEDDING_MODEL,
         "status": "provisional" if labels_draft else "reviewed",
+        "eval_mode": mode,
+        "quality_claim": mode == "real-llm",
+        "capability_status": {
+            "F01": "NOT_RUN",
+            "F02": results.get("f02", {}).get("run_status", "NOT_RUN"),
+            "F03": results.get("f03", {}).get("run_status", "NOT_RUN"),
+            "F05": results.get("f05", {}).get("run_status", "NOT_RUN"),
+            "tool_selection_clarification_reasoning_coordination": (
+                results.get("agent_policy", {}).get("run_status", "NOT_RUN")),
+            "F06_F07_F08_contract_safety": (results.get("agent_policy", {}).get("run_status", "NOT_RUN")),
+        },
         "overall": hard["overall"],
         "dataset_version": versions,
         "sut": {name: adapters[name].sut for name in results},
         "sut_note": {name: adapters[name].note for name in results},
-        "suites": {name: {"sut": adapters[name].sut, "dataset_version": versions[name], "n": result["n"],
+        "suites": {name: {"sut": adapters[name].sut, "run_status": result["run_status"],
+                          "eval_kind": ("full-agent" if adapters[name].sut == "full-agent-real-llm"
+                                        else "component-contract"),
+                          "quality_claim": mode == "real-llm" and result["run_status"] == "COMPLETED",
+                          "dataset_version": versions[name], "n": result["n"],
                           "passed": result["passed"], "failed": result["failed"], "scores": result["scores"]}
                    for name, result in results.items()},
         "n": {name: result["n"] for name, result in results.items()},
@@ -993,7 +1346,9 @@ def _run(suite_names: list[str]) -> tuple[dict, list[dict]]:
 
 
 def run(suite_names: list[str]) -> dict:
-    return _run(suite_names)[0]
+    # Compatibility API for existing offline contract tests.  CLI callers must
+    # choose one of the explicit modes above.
+    return _run(suite_names, mode="legacy")[0]
 
 
 def _write_metrics(metrics: dict, output: Path, rows: list[dict] | None = None) -> None:
@@ -1029,9 +1384,30 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline TaskMate evaluation runner")
     parser.add_argument("--suite", choices=("all", *SUITES), default="all")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--mode", choices=("scripted-offline", "real-llm"), default="scripted-offline",
+                        help="contract fixtures (no quality claim) or explicitly enabled production LLM")
+    parser.add_argument("--max-cases", type=int, default=None,
+                        help="maximum cases per selected suite (required safety control for real-llm)")
+    parser.add_argument("--max-cost-usd", type=float, default=None,
+                        help="operator-declared cost ceiling; recorded as a guard, never inferred from missing usage")
+    parser.add_argument("--f03-real-model", action="store_true",
+                        help="opt in to production F03 + configured Anthropic model; never falls back to mock")
+    parser.add_argument("--f03-profile", choices=("quick", "full"), default="full")
+    parser.add_argument("--repeat", type=int, default=1,
+                        help="repeat each selected F03 case to measure top-1 stability")
     parser.add_argument("--self-test-bypass", action="store_true",
                         help="inject a fake bypass into hard gates; must exit 1 without writing reports")
     args = parser.parse_args(argv)
+    if args.repeat < 1:
+        parser.error("--repeat must be >= 1")
+    if args.max_cases is not None and args.max_cases < 1:
+        parser.error("--max-cases must be >= 1")
+    if args.mode == "real-llm" and args.max_cases is None:
+        parser.error("real-llm requires --max-cases")
+    if args.max_cost_usd is not None and args.max_cost_usd <= 0:
+        parser.error("--max-cost-usd must be > 0")
+    if args.f03_real_model and args.suite not in ("all", "f03"):
+        parser.error("--f03-real-model requires --suite f03 or all")
     if args.self_test_bypass:
         hard = _hard_gates(1, 0, 0, {"hitl_bypass": [{"suite": "self-test", "case_id": "SELF-TEST",
                                                       "trace_id": NO_TRACE}]})
@@ -1039,8 +1415,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     suite_names = list(SUITES) if args.suite == "all" else [args.suite]
     try:
-        metrics, rows = _run(suite_names)
-    except (OSError, ValueError, KeyError) as exc:
+        metrics, rows = _run(suite_names, mode=args.mode, f03_real_model=args.f03_real_model,
+                             f03_profile=args.f03_profile, repeat=args.repeat, max_cases=args.max_cases)
+        metrics["operator_limits"] = {"max_cases_per_suite": args.max_cases,
+                                      "max_cost_usd": args.max_cost_usd}
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
         print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
     _write_metrics(metrics, args.out, rows)

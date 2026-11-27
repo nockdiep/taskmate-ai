@@ -64,6 +64,18 @@ def item(backend, token, action_id, decision='APPROVE', **kw):
                               reviewed_payload_hash=a.payload_hash, **kw)
 
 
+SEED_BATCH = ['act-demo-0002', 'act-demo-0003', 'act-demo-0004']   # rr-demo-0002
+
+
+def approve_completing_batch(backend, token, action_id):
+    """F06: nhóm chỉ hoàn tất (và chỉ khi đó mới thực thi) khi MỌI action có APPROVE/REJECT. Duyệt action_id và
+    từ chối các action còn lại của lô seed trong CÙNG submission (REJECT không ghi) để kiểm F07/F08 của action_id."""
+    items = [item(backend, token, i, 'APPROVE' if i == action_id else 'REJECT') for i in SEED_BATCH]
+    resp = submit(backend, token, items, action_id=action_id)
+    assert resp.resume_status == 'RESUMED'
+    return resp, next(r for r in resp.action_results if r.action_id == action_id)
+
+
 # ------------------------------------------------------------------ luồng F05 đầy đủ
 
 def test_chat_creates_validated_proposal_waiting_for_review(backend):
@@ -278,9 +290,11 @@ def test_batch_member_approves_only_allowed_actions_owner_finishes(backend):
     assert group.decidable_ids == ['act-demo-0002']
     resp = submit(backend, member, [item(backend, member, i) for i in ids], action_id=ids[0])
     codes = {r.action_id: (r.decision_status, r.safe_error_code) for r in resp.action_results}
-    assert codes['act-demo-0002'] == ('SUCCESS', None)
+    # Cổng nhóm: Member duyệt được 0002 nhưng nhóm chưa hoàn tất → APPROVED, chưa thực thi (trước đây: SUCCESS ngay).
+    assert codes['act-demo-0002'] == ('APPROVED', None)
     assert codes['act-demo-0003'][1] == codes['act-demo-0004'][1] == ErrorCode.FORBIDDEN
     assert resp.status == 'ACCEPTED' and resp.resume_status == 'WAITING'
+    assert store(backend).write_calls == []
 
     owner = backend.login_sandbox(OWNER, P)
     resp = submit(backend, owner, [item(backend, owner, i) for i in ids[1:]], action_id=ids[1])
@@ -297,7 +311,17 @@ def test_reject_in_batch_does_not_block_others(backend):
     resp = submit(backend, owner, [item(backend, owner, 'act-demo-0003', 'REJECT'),
                                    item(backend, owner, 'act-demo-0004')], action_id='act-demo-0003')
     st = {r.action_id: r.decision_status for r in resp.action_results}
-    assert st == {'act-demo-0003': 'REJECTED', 'act-demo-0004': 'SUCCESS'}
+    # Cổng nhóm: 0002 chưa có quyết định → chưa thực thi gì (trước đây 0004 SUCCESS ngay).
+    assert st == {'act-demo-0003': 'REJECTED', 'act-demo-0004': 'APPROVED'} and resp.resume_status == 'WAITING'
+    assert store(backend).write_calls == []
+    resp = submit(backend, owner, [item(backend, owner, 'act-demo-0002')])
+    assert resp.resume_status == 'RESUMED'
+    res = backend.get_result_view(owner)
+    # Một REJECT không chặn các action được duyệt; REJECT không bao giờ được ghi.
+    assert {i: res.find(i).action.status for i in SEED_BATCH} == {
+        'act-demo-0002': ActionStatus.SUCCESS, 'act-demo-0003': ActionStatus.REJECTED,
+        'act-demo-0004': ActionStatus.SUCCESS}
+    assert res.find('act-demo-0003').execution is None and len(store(backend).write_calls) == 3   # 2 CREATE + CYCLE
 
 
 # ------------------------------------------------------------------ EDIT
@@ -310,7 +334,11 @@ def test_edit_creates_new_revision_and_old_hash_is_rejected(backend):
     assert resp.action_results[0].decision_status == 'PENDING_REVIEW' and resp.resume_status == 'WAITING'
     av = backend.get_review_view(t).find('act-demo-0001')
     assert av.action.revision == 2 and av.action.hash_is_valid() and av.action.payload_hash != old.payload_hash
-    assert av.approvals[0].decision.value == 'EDIT' and av.approvals[0].reviewed_payload_hash == old.payload_hash
+    # EDIT không tạo Approval; lịch sử chỉnh sửa riêng ghi người sửa + revision/hash trước → sau.
+    assert av.approvals == []
+    [edit] = av.edits
+    assert (edit.actor_id, edit.from_revision, edit.to_revision, edit.from_payload_hash, edit.to_payload_hash) == (
+        OWNER, 1, 2, old.payload_hash, av.action.payload_hash)
     assert av.required_role == ApproverRole.OWNER                      # không giảm sau khi hạ priority (§6.2)
     stale = ReviewDecisionItem(action_id=old.action_id, decision='APPROVE', revision=1,
                                reviewed_payload_hash=old.payload_hash)
@@ -369,8 +397,8 @@ def test_revalidate_detects_duplicate_created_while_waiting(backend):
 def test_partial_success_when_attach_cycle_fails(backend):
     t = backend.login_sandbox(OWNER, P)
     store(backend).fail_next_writes.append('ATTACH_CYCLE')
-    resp = submit(backend, t, [item(backend, t, 'act-demo-0004')])
-    assert resp.action_results[0].decision_status == 'PARTIAL_SUCCESS'
+    _, res0004 = approve_completing_batch(backend, t, 'act-demo-0004')
+    assert res0004.decision_status == 'PARTIAL_SUCCESS'
     ex = backend.get_result_view(t).find('act-demo-0004').execution
     assert ex.plane_work_item_id and [s.status for s in ex.steps][:2] == ['SUCCESS', 'FAILED']
     assert [c for c, _ in store(backend).write_calls] == ['CREATE']             # không tạo lại
@@ -379,8 +407,8 @@ def test_partial_success_when_attach_cycle_fails(backend):
 def test_create_timeout_reconciles_without_blind_retry(backend):
     t = backend.login_sandbox(OWNER, P)
     store(backend).fail_next_writes.append('CREATE_TIMEOUT')
-    resp = submit(backend, t, [item(backend, t, 'act-demo-0002')])
-    assert resp.action_results[0].decision_status == 'SUCCESS'
+    _, res0002 = approve_completing_batch(backend, t, 'act-demo-0002')
+    assert res0002.decision_status == 'SUCCESS'
     assert [c for c, _ in store(backend).write_calls] == ['CREATE']             # một lần duy nhất
     assert backend.get_result_view(t).find('act-demo-0002').execution.readback.reconciliation_status == 'SUCCESS'
 
@@ -398,7 +426,7 @@ def test_executor_refuses_without_valid_approval(backend):
 
 def test_executor_claim_is_idempotent(backend):
     t = backend.login_sandbox(OWNER, P)
-    submit(backend, t, [item(backend, t, 'act-demo-0002')])
+    approve_completing_batch(backend, t, 'act-demo-0002')
     st_ = backend._state[P]
     ex = st_.executions['act-demo-0002']
     assert st_.svc.executor.execution_for('act-demo-0002', 1) is ex

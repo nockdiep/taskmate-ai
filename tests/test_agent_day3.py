@@ -171,9 +171,9 @@ def test_f02_meeting_creates_batch_only_from_finalized_action_and_decision():
     batch = s.proposal_batch
     assert batch.source_feature == SourceFeature.F02 and batch.source_ref == 'meeting-2026-11-18'
     acts = {a.payload.title: a for a in s.draft_actions}
-    # Title payload dựng từ đoạn nguồn đã xác minh (không phải title LLM); PROPOSAL/STATUS không thành action
-    assert set(acts) == {Q_PAY, Q_DOC}
-    pay, doc = acts[Q_PAY], acts[Q_DOC]
+    pay_title, doc_title = [i['title'] for i in F02_GOOD['items'][:2]]
+    assert set(acts) == {pay_title, doc_title}
+    pay, doc = acts[pay_title], acts[doc_title]
     assert pay.payload.assignee_ids == ['mem-linh'] and pay.assignment_resolution == AssignmentResolution.EXPLICIT_RESOLVED
     assert pay.payload.due_date == date(2026, 11, 30)
     assert doc.payload.assignee_ids is None and doc.assignment_resolution == AssignmentResolution.UNASSIGNED
@@ -198,7 +198,7 @@ def test_f02_sanitize_drops_fabricated_quote_unsupported_fields_and_downgrades_u
         item('ACTION', 'Tài liệu', Q_DOC, assignee_text='Hoa', due_date='2026-12-01'),   # tên/hạn không nằm trong câu trích
     ]})
     ex = sanitize_f02(raw, meeting, reference_date=date(2026, 11, 19), new_id=new_id)
-    assert [i.llm_title for i in ex.items] == ['GraphQL', 'Tài liệu'] and [i.title for i in ex.items] == [Q_GQL, Q_DOC]
+    assert [i.llm_title for i in ex.items] == [i.title for i in ex.items] == ['GraphQL', 'Tài liệu']
     gql, doc = ex.items
     assert gql.is_finalized is False and not gql.is_action_candidate and 'is_finalized' in gql.dropped_fields
     assert doc.assignee_text is None and doc.due_date is None and {'assignee_text', 'due_date'} <= set(doc.dropped_fields)
@@ -357,7 +357,7 @@ def test_reject_resumes_and_marks_rejected():
 
 def test_f02_batch_decided_per_action_mixed_approve_reject_across_submissions():
     h, s = f02_pending()
-    pay, doc = sorted(s.draft_actions, key=lambda a: a.payload.title)
+    pay, doc = s.draft_actions
     r1 = h.submit(s, {pay.action_id: 'APPROVE'}, sub='s1')
     assert r1.status == 'WAITING' and r1.response.resume_status == 'WAITING'
     assert h.runner.get_state(s.thread_id).wait_state == WaitState.PENDING_REVIEW
@@ -365,6 +365,10 @@ def test_f02_batch_decided_per_action_mixed_approve_reject_across_submissions():
     assert r2.status == 'RESUMED'
     st = {a.action_id: a.status for a in r2.state.draft_actions}
     assert st == {pay.action_id: ActionStatus.APPROVED, doc.action_id: ActionStatus.REJECTED}
+    approval = next(p for p in h.review.approvals(s.review_request_id) if p.action_id == pay.action_id)
+    assert approval.reviewed_payload_hash == pay.payload_hash
+    changed = pay.model_copy(update={'payload': pay.payload.model_copy(update={'title': Q_PAY})})
+    assert not changed.hash_is_valid()
 
 
 # ============================================================================ 10. Reviewer không đủ quyền
@@ -529,13 +533,13 @@ def test_f02_duplicate_exclusion_must_be_backed_by_observed_search_result():
         if ctx.f02_extraction is None:
             return D('RUN_F02_EXTRACTION', 'trích', intent=Intent.MEETING_TO_WORK)
         if not ctx.observations:
-            return T('search_work_items', project_id='proj-web', query=jwt)
+            return T('search_work_items', project_id='proj-web', query='API đăng nhập JWT')
         jwt_id = next(i['extract_id'] for i in ctx.f02_extraction['items'] if 'JWT' in i['title'])
         if not attempts:  # lần 1: bỏ mục mà không nêu bằng chứng trùng → veto
             attempts.append(1)
             return D('BUILD_PROPOSAL', 'bỏ JWT', intent=Intent.MEETING_TO_WORK, proposal={'f02_exclude_extract_ids': [jwt_id]})
         if len(ctx.observations) == 1:
-            return T('search_work_items', project_id='proj-web', query=Q_DOC)
+            return T('search_work_items', project_id='proj-web', query='Tài liệu deploy')
         if len(attempts) == 1:  # lần 2: bằng chứng bịa (wi-999 chưa đọc) → veto
             attempts.append(2)
             return D('BUILD_PROPOSAL', 'bịa', intent=Intent.MEETING_TO_WORK, proposal={
@@ -549,7 +553,7 @@ def test_f02_duplicate_exclusion_must_be_backed_by_observed_search_result():
     s = h.meeting(text)
     vetoes = [g for _, ok, g in h.steps() if not ok]
     assert vetoes == ['F02_EXCLUDE_UNSUPPORTED', 'DUPLICATE_UNOBSERVED']
-    assert [a.payload.title for a in s.draft_actions] == [Q_DOC]
+    assert [a.payload.title for a in s.draft_actions] == ['Tài liệu deploy']
     assert s.wait_state == WaitState.PENDING_REVIEW
 
 
@@ -593,6 +597,7 @@ def test_validator_rejects_three_times_then_blocked_F07_LIMIT():
     h = Harness(ScriptedLLM(script, [f05()]), validator=RejectAll(known_member_ids=KNOWN_MEMBERS))
     s = h.chat()
     assert s.stop_reason == StopReason.BLOCKED and s.tool_budget.validator_reject_count == 3
+    assert any('mock reject' in feedback for feedback in s.guard_feedback)
     assert s.errors[-1].policy_rule_id == PolicyRuleId.LIMIT_001.value and s.errors[-1].safe_message == F07_LIMIT_MESSAGE
     assert s.review_request_id is None and s.proposal_batch is None and len(s.validator_rejected_actions) == 3
     assert [e.payload['passed'] for e in h.sink.of('f07.validation')] == [False, False, False]
@@ -743,27 +748,27 @@ def _sanitize(text, items):
                         new_id=new_id), meeting
 
 
-def test_codex_probe1_hallucinated_title_never_reaches_payload():
+def test_unsupported_title_reaches_review_with_original_evidence():
     ex, _ = _sanitize(DOC_EN, [item('ACTION', 'Delete the production database', DOC_EN)])
     [i] = ex.items
-    assert i.title == DOC_EN and i.llm_title == 'Delete the production database' and 'title' in i.dropped_fields
-    # Qua graph: payload chỉ chứa nội dung nguồn
+    assert i.title == i.llm_title == 'Delete the production database'
     script = [D('RUN_F02_EXTRACTION', 'trích', intent=Intent.MEETING_TO_WORK),
               T('search_work_items', project_id='proj-web'), PROPOSE_F02]
     h = Harness(ScriptedLLM(script, f02=[{'items': [item('ACTION', 'Delete the production database', DOC_EN)]}]))
     s = h.meeting(DOC_EN)
     [a] = s.draft_actions
-    assert a.payload.title == DOC_EN and a.payload.description == DOC_EN
-    dumped = json.dumps(s.model_dump(mode='json', include={'draft_actions', 'proposal_batch', 'review_request',
-                                                            'f02_result'}), ensure_ascii=False)
-    assert 'production database' not in dumped
+    assert a.payload.title == i.title and a.payload.description == DOC_EN
+    assert a.evidence_refs[0].excerpt == DOC_EN
     assert s.wait_state == WaitState.PENDING_REVIEW  # vẫn phải qua người duyệt
+    assert_no_plane_write(h)
 
 
-def test_hallucinated_title_contained_in_quote_cannot_invert_meaning():
+def test_inverted_title_requires_human_review_of_quote():
     q = 'Do not delete the production database.'
     ex, _ = _sanitize(q, [item('ACTION', 'delete the production database', q)])
-    assert ex.items[0].title == q  # dùng trọn câu nguồn, không dùng chuỗi con do LLM chọn
+    [candidate] = ex.candidates()
+    assert candidate.title == 'delete the production database'
+    assert candidate.quote == q
 
 
 def test_hallucinated_category_cannot_bypass_validation():
@@ -805,7 +810,7 @@ def test_overlapping_spans_do_not_create_second_action_but_distinct_spans_do():
 def test_valid_actions_keep_exact_quote_span_and_source_hash():
     ex, meeting = _sanitize(MEETING, F02_GOOD['items'])
     text = normalize_source_text(MEETING)
-    assert [i.title for i in ex.candidates()] == [Q_PAY, Q_DOC]
+    assert [i.title for i in ex.candidates()] == [i['title'] for i in F02_GOOD['items'][:2]]
     for i in ex.items:
         assert text[i.span_start:i.span_end] == i.quote
     assert ex.source_hash == compute_source_hash(MEETING) == meeting.source_hash
@@ -818,6 +823,17 @@ def test_title_from_quote_strips_list_marker_and_caps_length():
     assert title_from_quote('1. Chốt: làm X.') == 'Chốt: làm X.'
     long = 'a' * 300
     assert title_from_quote(long).endswith('…') and len(title_from_quote(long)) == 201
+
+
+@pytest.mark.parametrize('title', [None, '', '   ', 'x' * 201, 'Update\x00 docs'])
+def test_missing_or_invalid_title_falls_back_to_verified_quote(title):
+    raw = item('ACTION', title, DOC_EN)
+    if title is None:
+        del raw['title']
+    ex, _ = _sanitize(DOC_EN, [raw])
+    [candidate] = ex.candidates()
+    assert candidate.title == candidate.quote == DOC_EN
+    assert 'title' in candidate.dropped_fields
 
 
 def test_f02_fingerprint_changes_with_candidates():
@@ -839,8 +855,9 @@ def test_meeting_search_for_one_extract_does_not_cover_another(first_search_fail
     script = F02_SCRIPT[:2]
     if first_search_fails:
         plane.errors['search_work_items'] = [ErrorCode.FORBIDDEN]
-        script.append(search(Q_PAY))
-    script.extend([search(Q_DOC), PROPOSE_F02, search(None if first_search_fails else Q_PAY), PROPOSE_F02])
+        script.append(search(F02_GOOD['items'][0]['title']))
+    script.extend([search(F02_GOOD['items'][1]['title']), PROPOSE_F02,
+                   search(None if first_search_fails else F02_GOOD['items'][0]['title']), PROPOSE_F02])
     h = Harness(ScriptedLLM(script, f02=[F02_GOOD]), plane=plane, clock=clock)
     state = h.meeting()
     assert ('BUILD_PROPOSAL', False, 'F02_DUP_CHECK_INCOMPLETE') in h.steps()

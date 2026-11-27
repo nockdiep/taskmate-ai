@@ -7,8 +7,8 @@ Code kiểm tra lại (meeting_text là dữ liệu KHÔNG TIN CẬY, §7.2):
   source_hash = shared.hashing.compute_source_hash. Không tìm thấy → bỏ item (không bịa nguồn).
 - assignee_text / decision_owner_text chỉ giữ khi nằm trong câu trích.
 - due_date chỉ giữ khi câu trích chứng minh MỘT hạn chót cụ thể (dùng lại kiểm tra của F05).
-- Nội dung action (title payload) dựng từ đoạn nguồn đã xác minh, KHÔNG từ title LLM tự khai; title LLM chỉ là gợi ý
-  hiển thị (llm_title). Nhiều item cùng span → tối đa một đề xuất; span chồng lấn giữa các ứng viên → chỉ giữ một.
+- Tiêu đề diễn giải của LLM được đối chiếu với quote khi duyệt; code chỉ kiểm tra hình thức của tiêu đề.
+  Nhiều item cùng span → tối đa một đề xuất; span chồng lấn giữa các ứng viên → chỉ giữ một.
 - Câu trích có dấu hiệu chưa chốt ("đề xuất", "có thể", "chưa chốt", "?"...) → hạ is_finalized=false (thận trọng:
   bỏ sót còn hơn tạo việc chưa chốt — A05).
 Chỉ item đã chốt ACTION/DECISION là ứng viên proposal (MeetingExtract.is_action_candidate). Kết quả cuối dùng DTO dùng
@@ -40,7 +40,7 @@ from shared.models import (
 if TYPE_CHECKING:
     from agent.ports import LLMCall, LLMPort
 
-F02_PROMPT_VERSION = 'day3-f02-v1'
+F02_PROMPT_VERSION = 'day3-f02-v4'
 F02_PROVENANCE = 'agent:f02-extraction'
 
 Category = Literal['ACTION', 'DECISION', 'STATUS', 'ISSUE', 'PROPOSAL', 'REJECTED']
@@ -62,7 +62,7 @@ class MeetingInput(StrictModel):
 
 class F02ItemLLM(StrictModel):
     category: Category
-    title: str
+    title: str | None = None
     """Tiêu đề ngắn của công việc (với ACTION/DECISION) hoặc tóm tắt mục."""
     quote: str
     """Đoạn NGUYÊN VĂN trong biên bản chứng minh mục này."""
@@ -83,10 +83,10 @@ class F02Item(StrictModel):
     extract_id: InternalID
     category: Category
     title: NonEmptyStr
-    """Tiêu đề đi vào payload: DỰNG TỪ ĐOẠN NGUỒN đã xác minh (quote), không phải title LLM tự khai (Codex HIGH)."""
+    """Tiêu đề đưa vào payload để người duyệt đối chiếu với quote."""
     quote: NonEmptyStr
     llm_title: str | None = None
-    """Title LLM đề xuất — CHỈ để hiển thị gợi ý, không bao giờ vào CreateWorkItemPayload."""
+    """Tiêu đề từ extraction, kể cả khi bị loại vì hình thức."""
     span_start: int = Field(ge=0)
     span_end: int = Field(ge=1)
     is_finalized: bool
@@ -120,10 +120,22 @@ Với mỗi mục trong biên bản, trả một item:
 - category: ACTION (việc cần làm), DECISION (quyết định đã chốt), STATUS (cập nhật tình trạng), ISSUE (vấn đề),
   PROPOSAL (ý kiến/đề xuất chưa chốt), REJECTED (phương án bị bác).
 - is_finalized: true CHỈ khi biên bản thể hiện rõ đã chốt/đã thống nhất. Ý kiến, gợi ý, "có thể", "đề xuất" → false.
-- title: tiêu đề ngắn của công việc; quote: đoạn NGUYÊN VĂN (copy chính xác) trong biên bản chứa nội dung, người được
-  giao và hạn (nếu có).
+  Một việc biên bản đã xác định là cần thực hiện (vd. nêu "cần", "phải", có hạn hoàn thành) vẫn là đã chốt dù chưa
+  có người phụ trách hoặc chưa có thời hạn: thiếu người/hạn KHÔNG làm nó thành chưa thống nhất. Chưa chốt là khi
+  biên bản thể hiện nội dung còn đang thảo luận, mới là đề xuất/ý kiến, cần xem xét thêm hoặc chưa thống nhất.
+- Phân biệt: DECISION = lựa chọn/quyết định đã chốt; ACTION = việc cụ thể cần làm; PROPOSAL = đề xuất chưa chốt;
+  nội dung thảo luận chưa có kết luận → PROPOSAL hoặc ISSUE (is_finalized=false).
+- Quyết định chỉ là bối cảnh cho việc thực hiện đã được nêu bằng một ACTION ngay liền kề trong biên bản (ACTION đó
+  bao phủ nội dung cần làm của quyết định) → KHÔNG trả thêm item DECISION riêng; trả MỘT item ACTION với quote nguyên
+  văn bao cả câu quyết định và câu hành động liền kề, để không tạo hai công việc chồng lấn. Quyết định tự nó đòi hỏi
+  công việc mà không ACTION nào bao phủ → giữ là DECISION.
+- title: tiêu đề gợi ý dạng cụm hành động ngắn, giữ nguyên thuật ngữ, tên riêng và phạm vi.
+- quote: chọn đoạn NGUYÊN VĂN liên tục ngắn nhất vẫn chứa đầy đủ công việc, ràng buộc, người được giao và hạn
+  nếu có. Không bỏ phủ định, điều kiện hoặc dấu hiệu cho thấy việc chưa chốt. Nếu có nhiều việc độc lập,
+  chọn các đoạn riêng, không chồng lấn, khi mỗi đoạn tự đủ nghĩa.
 - assignee_text / decision_owner_text: chép nguyên văn tên được nhắc trong quote; không đoán ID.
-- due_date: chỉ khi quote nêu MỘT ngày cụ thể (dd/mm); không suy diễn.
+- due_date: chỉ khi quote nêu MỘT ngày cụ thể như dd/mm hoặc dd/mm/yyyy và gắn rõ với hạn của công việc;
+  không dùng ngày họp hay ngày của một công việc khác.
 Trả JSON đúng schema."""
 
 
@@ -147,9 +159,7 @@ _LIST_MARKER = re.compile(r'^(?:\d{1,3}[.)]|[-*•–])\s+')
 
 
 def title_from_quote(quote: str) -> str:
-    """Tiêu đề payload dựng HOÀN TOÀN từ đoạn nguồn đã xác minh (bỏ ký hiệu đầu dòng, cắt độ dài). Không diễn giải,
-    không lấy title của LLM: LLM có thể khai title trái nghĩa với quote (vd quote "update documentation", title "Delete
-    the production database"); khớp chuỗi con cũng không an toàn ("Do not delete X" chứa "delete X")."""
+    """Fallback từ đoạn nguồn đã xác minh, bỏ ký hiệu đầu dòng và giới hạn độ dài."""
     t = ' '.join(_LIST_MARKER.sub('', quote.strip()).split()) or ' '.join(quote.split())
     return t if len(t) <= _TITLE_MAX else t[:_TITLE_MAX].rstrip() + '…'
 
@@ -211,7 +221,7 @@ def sanitize_f02(raw: F02ExtractionLLM, meeting: MeetingInput, *, reference_date
                  new_id) -> F02Extraction:
     """Giữ item có căn cứ nguyên văn trong biên bản; bỏ trường không chứng minh được (§4.2, §7.2). Không thêm giá trị mới.
 
-    - Nội dung action (title) dựng từ đoạn nguồn đã xác minh; title LLM chỉ là gợi ý hiển thị (llm_title).
+    - Tiêu đề LLM đạt yêu cầu hình thức đi vào payload để người duyệt đối chiếu với quote.
     - Khử trùng theo span (không theo category LLM khai); hai ứng viên có span chồng lấn → giữ ứng viên đầu, hạ các
       ứng viên sau (không phân biệt được hai việc một cách đáng tin cậy → không tạo đề xuất thứ hai)."""
     text = normalize_source_text(meeting.meeting_text)
@@ -219,9 +229,9 @@ def sanitize_f02(raw: F02ExtractionLLM, meeting: MeetingInput, *, reference_date
     groups: dict[tuple[int, int], list[_Draft]] = {}
     for idx, it in enumerate(raw.items):
         quote = normalize_source_text(unicodedata.normalize('NFC', it.quote)).strip()
-        llm_title = ' '.join(it.title.split())
-        if not quote or not llm_title:
-            limitations.append(f'item#{idx}: thiếu title/quote → bỏ')
+        llm_title = ' '.join((it.title or '').split())
+        if not quote:
+            limitations.append(f'item#{idx}: thiếu quote → bỏ')
             continue
         start = text.find(quote)
         if start < 0:
@@ -262,10 +272,11 @@ def sanitize_f02(raw: F02ExtractionLLM, meeting: MeetingInput, *, reference_date
 
     items: list[F02Item] = []
     for d in accepted:
-        title = title_from_quote(d.quote)
+        title = d.llm_title
         dropped = list(d.dropped)
-        if _norm(d.llm_title) != _norm(title):
-            dropped.append('title')  # title LLM không phải nội dung nguồn → không dùng cho payload
+        if not title or len(title) > _TITLE_MAX or not title.isprintable():
+            title = title_from_quote(d.quote)
+            dropped.append('title')
         items.append(F02Item(extract_id=new_id(), category=d.category, title=title, quote=d.quote, llm_title=d.llm_title,
                              span_start=d.start, span_end=d.end, is_finalized=d.finalized, assignee_text=d.assignee,
                              decision_owner_text=d.owner, due_date=d.due, dropped_fields=list(dict.fromkeys(dropped))))

@@ -138,7 +138,8 @@ def test_p2_2_search_work_items_observation_carries_business_fields():
             items['wi-102']['label_ids']) == (None, None, None, [])
     recs = {r.source_id: r.attrs for r in extract_records(res)}
     assert recs['wi-101'] == {'state_id': 'st-done', 'assignee_ids': ['mem-nam-1'], 'due_date': '2026-11-30',
-                              'priority': 'high', 'cycle_id': 'cy-13', 'label_ids': ['lb-api', 'lb-auth']}
+                              'priority': 'high', 'cycle_id': 'cy-13', 'label_ids': ['lb-api', 'lb-auth'],
+                              'state_group': None}   # v11: nguồn fixture không cung cấp → None (không suy từ st-done)
     assert recs['wi-102']['due_date'] is None and recs['wi-102']['priority'] is None and recs['wi-102']['label_ids'] == []
 
 
@@ -296,7 +297,9 @@ def test_p2_4_reproduction_meeting_name_not_in_trace_without_list_members():
     # proposal + evidence giữ nguyên nội dung biên bản
     assert s.wait_state == WaitState.PENDING_REVIEW
     [a] = s.draft_actions
-    assert 'Nguyễn Văn An' in a.payload.title
+    assert a.payload.title == 'Gửi báo cáo'
+    assert 'Nguyễn Văn An' in a.payload.description
+    assert any('Nguyễn Văn An' in ref.excerpt for ref in a.evidence_refs)
     assert s.f02_extraction is not None and any('Nguyễn Văn An' in i.quote for i in s.f02_extraction.items)
     assert_no_plane_write(h)
     # metadata audit vẫn còn

@@ -677,7 +677,7 @@ def test_A2_two_namesakes_on_different_pages_become_ambiguous():
 def test_A3_clipped_title_or_description_makes_observation_not_visible_complete():
     from agent.tools import build_observation
     data = load_fixture()
-    data['work_items']['proj-web'][2]['description'] = 'x' * 260 + ' API đăng nhập JWT (trùng)'
+    data['work_items']['proj-web'][2]['description'] = 'x' * 4100 + ' API đăng nhập JWT (trùng)'  # > per-field cap
     plane = FakePlaneRead(FakeClock(), data)
     r = plane.search_work_items(project_id='proj-web', query=None, page_cursor=None, timeout_s=1).model_copy(update={'call_id': 'c'})
     obs, visible = build_observation(r, max_chars=100_000)  # không chạm ngưỡng tổng, chỉ bị cắt từng trường
@@ -870,7 +870,7 @@ def test_H4_wire_schemas_have_no_optional_or_union_params():
 def _router_wire(**over):
     base = dict(kind='ANSWER_READ_ONLY', decision_summary='trả lời', intent='', project_id='', tool_name='',
                 tool_args_json='{}', clarification_question='', missing_fields=[], answer_text='ok',
-                asserts_absence=False, proposal_json='')
+                asserts_absence=False, proposal_json='', working_notes='')
     base.update(over)
     return base
 

@@ -15,7 +15,8 @@ P, Q, A, B, C, ROW = [str(UUID(int=n)) for n in range(1, 7)]
 
 
 def page(ids, *, more=False, cursor=None):
-    return {'data': [{'member_id': member, 'id': ROW} for member in ids],
+    return {'data': [{'member_id': member, 'id': ROW, 'role': 'guest' if member == B else 'contributor'}
+                     for member in ids],
             'has_more': more, 'next_cursor': cursor}
 
 
@@ -52,11 +53,13 @@ def test_live_factory_connects_project_roster_to_list_members(monkeypatch):
     with mcp.PlaneMCPReadAdapter.connect(allowed_project_ids=[P, Q], workspace_slug='unit-team',
                                          server_version='0.1.5', api_key='unit-read',
                                          api_host_url='https://api.plane.so') as adapter:
-        for pid, expected in [(P, {A, B}), (Q, {C})]:
+        for pid, expected in [(P, {A}), (Q, {C})]:
             res = adapter.list_members(project_id=pid, timeout_s=3)
             assert res.status == 'SUCCESS' and res.read_complete and res.data.complete
             assert {(m.project_id, m.member_id) for m in res.data.items if m.eligible} == {
                 (pid, mid) for mid in expected}
+            if pid == P:
+                assert next(m for m in res.data.items if m.member_id == B).role == 'project:guest'
         outside = adapter.list_members(project_id=ROW, timeout_s=3)
         assert outside.error_code.value == 'SCOPE_VIOLATION'
     assert calls == [(P, None), (P, 'opaque/+='), (Q, None)]
@@ -102,4 +105,4 @@ def test_missing_workspace_profile_or_eligibility_is_incomplete(profiles):
 
 def test_explicit_empty_final_page_is_complete():
     source = roster(lambda req: httpx.Response(200, json=page([])))
-    assert asyncio.run(source(P)) == (set(), True)
+    assert asyncio.run(source(P)) == ({}, True)

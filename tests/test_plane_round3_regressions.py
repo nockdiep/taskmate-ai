@@ -286,10 +286,10 @@ def test_m03_max_transport_calls_validated(bad):
 # ============================================================================ L-02 trần timeout cấp ứng dụng
 
 def test_l02_timeout_ceiling_derived_from_existing_agent_budget():
-    assert mra.MAX_TIMEOUT_S == ToolBudget.model_fields['max_run_seconds'].default == 60
+    assert mra.MAX_TIMEOUT_S == ToolBudget.model_fields['max_run_seconds'].default == 120   # P6: 60 → 120
 
 
-@pytest.mark.parametrize('bad', [60.001, 61, 3600, 10 ** 6])
+@pytest.mark.parametrize('bad', [120.001, 121, 3600, 10 ** 6])
 def test_l02_timeout_above_ceiling_is_validation_failed(bad):
     raw = Raw({'list_states': STATES})
     with make(raw) as a:
@@ -299,7 +299,7 @@ def test_l02_timeout_above_ceiling_is_validation_failed(bad):
 
 def test_l02_timeout_at_ceiling_accepted():
     with make(Raw({'list_states': STATES})) as a:
-        assert a.list_states(project_id=SBX, page_cursor=None, timeout_s=60).status == 'SUCCESS'
+        assert a.list_states(project_id=SBX, page_cursor=None, timeout_s=120).status == 'SUCCESS'
 
 
 def test_connect_timeout_cancels_pending_session_startup():

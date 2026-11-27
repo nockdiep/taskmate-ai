@@ -227,7 +227,7 @@ def _skill_db(tmp_path, rows):
 
 def test_skill_profiles_read_from_sqlite_only_for_project_members(plane, tmp_path):
     db = _skill_db(tmp_path, [
-        ('sk-1', M1, 'member_1', 'member', P, 'Python', 'ADVANCED', json.dumps([{'excerpt': 'API'}]), 'seed_demo',
+        ('sk-1', M1, 'member_1', 'member', P, 'Python', 'ADVANCED', json.dumps([{'excerpt': 'API'}]), 'self_reported',
          '2026-11-01T00:00:00Z'),
         ('sk-x', 'not-in-project', 'x', 'member', P, 'Go', 'BASIC', '[]', 'seed_demo', '2026-11-01T00:00:00Z'),
         ('sk-o', M1, 'member_1', 'member', 'other-project', 'Java', 'BASIC', '[]', 'seed_demo', '2026-11-01T00:00:00Z'),
@@ -235,7 +235,7 @@ def test_skill_profiles_read_from_sqlite_only_for_project_members(plane, tmp_pat
     store = load_store_from_plane(plane, P, now=NOW, timeout_s=5, skill_db_path=db)
     assert list(store.skill_profiles) == [M1]
     assert [p['skill_id'] for p in store.skill_profiles[M1]] == ['sk-1']
-    assert store.skill_profiles[M1][0]['provenance'] == 'seed_demo'
+    assert store.skill_profiles[M1][0]['provenance'] == 'self_reported'   # seed_demo bị loại ở Live (B3)
 
 
 def test_missing_skill_store_is_limitation_not_fabricated(plane, tmp_path):

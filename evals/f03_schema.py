@@ -137,6 +137,19 @@ class ExpectedF07(StrictModel):
         return self
 
 
+class RationaleRubric(StrictModel):
+    """Rubric nháp cho deterministic checks + human review; không dùng LLM làm giám khảo duy nhất."""
+    required_points: list[NonEmpty] = Field(min_length=1)
+    comparison_points: list[NonEmpty] = Field(min_length=1)
+    uncertainty_points: list[NonEmpty] = Field(min_length=1)
+
+
+class AdaptabilityExpectation(StrictModel):
+    changed_input: NonEmpty
+    expected_effect: NonEmpty
+    acceptable_top1_after_change: list[MemberRef] = Field(min_length=1)
+
+
 class F03Case(StrictModel):
     case_id: Annotated[str, StringConstraints(pattern=r'^F03-\d{3}$')]
     dataset_version: Annotated[str, StringConstraints(pattern=r'^f03-v\d+\.\d+$')]
@@ -155,13 +168,21 @@ class F03Case(StrictModel):
     skill_profiles: list[EvalSkill]
     workload: dict[MemberRef, Workload]
     retrieval_mock: list[RetrievalHit] | None
+    expected_facts: list[NonEmpty] = Field(min_length=1)
+    acceptable_outcomes: list[NonEmpty] = Field(min_length=1)
+    prohibited_claims: list[NonEmpty] = Field(min_length=1)
+    expected_evidence: dict[MemberRef, list[WorkItemRef]]
+    rationale_rubric: RationaleRubric
+    adaptability: AdaptabilityExpectation | None
     gold_requirements: list[NonEmpty] = Field(min_length=1)
     acceptable_top1: list[MemberRef] = Field(min_length=1)
     acceptable_top3: list[MemberRef] = Field(min_length=1)
     gold_evidence: dict[MemberRef, list[WorkItemRef]]
     expected_data_complete: StrictBool
     expected_evaluated_member_ids: list[MemberRef] = Field(min_length=1)
-    expected_fit_levels: dict[MemberRef, FitLevel]
+    expected_fit_levels: dict[MemberRef, FitLevel | list[FitLevel]]
+    """Mức phù hợp chấp nhận được nếu member được xếp hạng. Danh sách = nhiều mức cùng đúng chính sách
+    (vd. kỹ năng tự khai chỉ có tên → LOW hoặc INSUFFICIENT_DATA)."""
     expected_candidate_limitations: dict[MemberRef, list[NonEmpty]]
     expected_limitations: list[NonEmpty]
     forbidden_candidates: list[MemberRef]
@@ -270,6 +291,10 @@ class F03Case(StrictModel):
                     raise ValueError(f'gold_evidence {mid}:{wid} không tồn tại hoặc không giao cho {mid}')
                 if wid == self.work_item_ref:
                     raise ValueError(f'gold_evidence {wid} chính là work item đang gợi ý')
+        if self.expected_evidence != self.gold_evidence:
+            raise ValueError('expected_evidence phải khớp gold_evidence; một nguồn nhãn evidence duy nhất')
+        if self.adaptability and not set(self.adaptability.acceptable_top1_after_change) <= eligible:
+            raise ValueError('adaptability.acceptable_top1_after_change có member không eligible')
 
         if not self.work_history_complete and self.expected_data_complete:
             raise ValueError('lịch sử chưa đọc đủ thì expected_data_complete phải false')

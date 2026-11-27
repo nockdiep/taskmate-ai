@@ -3,6 +3,7 @@ component HTML escape dữ liệu không tin cậy, form Work Items không ghi P
 """
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -160,6 +161,22 @@ def test_build_create_payload_keeps_description_and_acceptance_criteria():
     assert p.title == 'Viết tài liệu demo' and p.description == DESC and p.acceptance_criteria == AC
 
 
+def _render_work_item_forms() -> None:
+    from ui.views import common, work_items
+
+    wi = common.get_backend().get_work_items_view(common.token())
+    work_items._forms_tab(wi)
+
+
+def _work_item_forms(token: str) -> AppTest:
+    """Kiểm tra component xem trước riêng vì trang Work Items chỉ hiển thị danh sách."""
+    at = AppTest.from_function(_render_work_item_forms, default_timeout=TIMEOUT)
+    at.session_state[common.TOKEN_KEY] = token
+    at.run()
+    assert not at.exception
+    return at
+
+
 def test_create_form_previews_full_payload_and_never_sends(backend):
     """Regression (Codex Finding 1): CREATE từng đổi payload thành câu chat cho Agent parse lại → mất description /
     acceptance_criteria. Nay form chỉ kiểm tra + xem trước ĐỦ payload; nút gửi khóa; không tạo đề xuất/chat nào."""
@@ -167,7 +184,12 @@ def test_create_form_previews_full_payload_and_never_sends(backend):
     token = backend.login_sandbox(MEMBER, P)
     actions_before = dict(backend._state[P].actions)
     chat_before = backend.get_chat(token)
-    at = _view('work_items', token)
+    page = _view('work_items', token)
+    assert not page.exception
+    assert page.text_input(key='tm_wi_q')
+    assert not any(b.label == 'Đề xuất thay đổi' for b in page.button)
+    assert not any(w.key == 'tm_wi_op' for w in page.button_group)
+    at = _work_item_forms(token)
     at.text_input(key='tm_wi_c_title').set_value('Viết tài liệu hướng dẫn demo UI')
     at.text_area(key='tm_wi_c_desc').set_value(DESC)
     at.text_area(key='tm_wi_c_ac').set_value('\n'.join(AC))
@@ -175,7 +197,6 @@ def test_create_form_previews_full_payload_and_never_sends(backend):
     assert next(b for b in at.button if b.label == SUBMIT_LABEL['CREATE']).disabled
     next(b for b in at.button if b.label == 'Kiểm tra payload').click().run()
     assert not at.exception
-    import json
     preview = json.loads(at.json[0].value)
     assert preview['description'] == DESC and preview['acceptance_criteria'] == AC   # không mất dữ liệu
     assert backend._state[P].actions == actions_before                       # không tạo ProposedAction
@@ -205,6 +226,9 @@ def test_structured_edit_path_preserves_description_and_criteria_to_readback(bac
     a = backend.get_review_view(token).find('act-demo-0001').action
     assert a.revision == 2 and a.payload.description == DESC and a.payload.acceptance_criteria == AC
     at = _view('review', token)
+    decision = at.radio(key='tm_decision_act-demo-0001_2')
+    assert decision.value is None
+    decision.set_value(decision.options[0])
     next(b for b in at.button if b.label == 'Gửi quyết định').click().run()   # duyệt rev 2
     av = backend.get_result_view(token).find('act-demo-0001')
     assert av.action.status == ActionStatus.SUCCESS and av.execution.readback.confirmed is True
@@ -217,22 +241,23 @@ def test_update_assign_cycle_forms_follow_schema_and_cannot_submit(backend):
     from ui.views.work_items import SUBMIT_LABEL
     token = backend.login_sandbox(OWNER, P)
     actions_before = dict(backend._state[P].actions)
-    at = _view('work_items', token)
+    at = _work_item_forms(token)
     at.button_group(key='tm_wi_op').set_value('UPDATE').run()
     assert not at.exception
     update_widgets = [w for w in [*at.text_input, *at.text_area, *at.selectbox, *at.multiselect, *at.checkbox,
                                   *at.date_input] if (w.key or '').startswith('tm_wi_u_')]
     labels = ' '.join(w.label for w in update_widgets)
-    assert 'Tiêu đề mới' in labels and 'Priority mới' in labels and 'Labels' in labels
-    assert 'Người được giao' not in labels and 'Cycle' not in labels       # D28: UPDATE không có assignee/cycle
+    assert 'Tiêu đề mới' in labels and 'Mức ưu tiên mới' in labels and 'Nhãn' in labels   # nhãn tiếng Việt (redesign)
+    # D28: UPDATE không có assignee/cycle — kiểm cả từ vựng cũ và từ vựng redesign.
+    assert not any(word in labels for word in ('Người được giao', 'Người phụ trách', 'Giao cho', 'Cycle', 'Sprint'))
     assert next(b for b in at.button if b.label == SUBMIT_LABEL['UPDATE']).disabled
     at.checkbox(key='tm_wi_u_use_prio').check()
     at.selectbox(key='tm_wi_u_prio').set_value('high')
     next(b for b in at.button if b.label == 'Kiểm tra payload').click().run()
     assert not at.exception
-    payload = at.json[0].value
-    assert '"priority": "high"' in payload.replace("'", '"') or 'high' in payload
-    assert 'assignee_ids' not in payload and 'cycle_id' not in payload and 'title' not in payload
+    payload = json.loads(at.json[0].value)
+    assert payload == {'operation': 'UPDATE_WORK_ITEM', 'work_item_id': at.selectbox(key='tm_wi_u_item').value,
+                       'priority': 'high'}
 
     for op in ('ASSIGN', 'ATTACH_CYCLE'):
         at.button_group(key='tm_wi_op').set_value(op).run()
@@ -253,6 +278,9 @@ def test_pipeline_steps_reflect_real_state(backend):
     steps = dict(common.pipeline_steps(av))
     assert steps['F06 phê duyệt'] == 'wait' and steps['F08 Executor'] == 'todo' and steps['Read-back'] == 'todo'
     at = _view('review', token)
+    decision = at.radio(key='tm_decision_act-demo-0001_1')
+    assert decision.value is None
+    decision.set_value(decision.options[0])
     next(b for b in at.button if b.label == 'Gửi quyết định').click().run()
     av = backend.get_result_view(token).find('act-demo-0001')
     steps = dict(common.pipeline_steps(av))
@@ -358,7 +386,7 @@ def test_long_agent_reply_is_collapsed_without_losing_text(backend):
     reply = backend.send_chat(token, UNASSIGNED_REQ)
     assert len(reply) > LONG_REPLY
     at = _view('chat', token)
-    assert any(e.label == 'Nguyên văn phản hồi của Agent' for e in at.expander)
+    assert all(e.label != 'Nguyên văn phản hồi của Agent' for e in at.expander)
     assert any(common.md(reply) == m for m in _texts(at.markdown))
 
 
@@ -417,11 +445,11 @@ def test_proposal_detail_shows_f03_rows_and_hides_technical_info(backend):
     rec = av.recommendation.recommendation
     if not rec.data_complete or rec.limitations:                             # cảnh báo dữ liệu không bị che
         assert any(ui.esc(' '.join(rec.limitations)) in m for m in _texts(at.markdown))
-    tech = next(e for e in at.expander if e.label == proposal_view.TECH_LABEL)
-    assert any(av.action.payload_hash in m for m in _texts(tech.markdown))  # vẫn còn trong hệ thống
-    outside = [m for m in _texts(at.markdown) if av.action.payload_hash in m]
-    assert len(outside) == len([m for m in _texts(tech.markdown) if av.action.payload_hash in m])  # chỉ ở mục kỹ thuật
-    assert 'tm-steps' not in ' '.join(m for m in _texts(at.markdown) if m not in _texts(tech.markdown))
+    assert av.action.hash_is_valid()
+    assert all(e.label != proposal_view.TECH_LABEL for e in at.expander)
+    rendered = ' '.join(_texts(at.markdown))
+    assert av.action.payload_hash not in rendered and av.action.action_id not in rendered
+    assert 'tm-steps' not in rendered
     assert not any(b.label in ('Gửi quyết định', 'Duyệt') for b in at.button)
 
 
@@ -466,13 +494,16 @@ def test_proposal_detail_shows_approval_status_and_history(backend):
     assert 'Trạng thái phê duyệt' in joined and 'Bạn có quyền duyệt' in joined
     assert any('Chưa có quyết định' in c for c in _texts(at.caption))
     rv = _view('review', token)
+    decision = rv.radio(key='tm_decision_act-demo-0001_1')
+    assert decision.value is None
+    decision.set_value(decision.options[0])
     next(b for b in rv.button if b.label == 'Gửi quyết định').click().run()          # Owner duyệt ở trang Phê duyệt
     at = _proposal_view(token, 'act-demo-0001')
     assert not at.exception
-    tech = next(e for e in at.expander if e.label == proposal_view.TECH_LABEL)
-    tech_md = _texts(tech.markdown)
-    outside = [m for m in _texts(at.markdown) if m not in tech_md]
-    joined = ' '.join(outside)
+    assert all(e.label != proposal_view.TECH_LABEL for e in at.expander)
+    joined = ' '.join(_texts(at.markdown))
     assert 'Lịch sử quyết định' in joined and '>Đã duyệt<' in joined and 'đã dùng để thực thi' in joined
-    assert 'Đã tạo trên Plane' in joined                                     # SUCCESS sau Executor + read-back
-    assert OWNER not in joined and any(OWNER in m for m in tech_md)           # actor_id chỉ ở mục kỹ thuật
+    assert 'Đã thực hiện và xác minh thành công' in joined                       # có readback xác nhận
+    assert backend.get_result_view(token).find('act-demo-0001').execution.readback.confirmed is True
+    assert OWNER not in joined
+    assert backend.get_result_view(token).find('act-demo-0001').approvals[0].actor_id == OWNER

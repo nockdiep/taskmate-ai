@@ -165,3 +165,46 @@ def test_cli_refuses_live_write_without_flag_or_executor_role(env, monkeypatch, 
     assert cli.main([*base, '--dry-run']) == 0                                  # chỉ liệt kê
     assert 'Không có approval' in capsys.readouterr().out
     assert built == [] and plane.requests == []
+
+
+def test_agent_f07_result_is_reused_by_f08_without_a_second_plane_snapshot(env, monkeypatch):
+    backend, plane, data = env
+    _propose_and_approve(backend)
+    validate = F07ApprovalRevalidator.revalidate_approved_action
+    calls = 0
+
+    def fail_second_revalidation(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        result = validate(self, *args, **kwargs)
+        return result.model_copy(update={'passed': False}) if calls == 2 else result
+
+    monkeypatch.setattr(F07ApprovalRevalidator, 'revalidate_approved_action', fail_second_revalidation)
+    [res] = f08_process(data, plane)
+    assert res.status == ActionStatus.SUCCESS and res.execution is not None
+    review = RequesterTrackingReviewService(data / 'agent_review.sqlite3')
+    try:
+        [approval] = [p for r in review._reviews.values() for p in r.approvals]
+        assert approval.invalidated_at is None and approval.consumed_at is not None
+        assert review.is_claimed(res.action_id, res.revision)
+        assert review.get_execution(res.action_id, res.revision) is not None
+    finally:
+        review.close()
+    assert f08_process(data, plane) == []
+    assert calls == 1
+
+
+def test_started_claim_without_prewrite_proof_stays_unknown(env):
+    backend, plane, data = env
+    _propose_and_approve(backend)
+    review = RequesterTrackingReviewService(data / 'agent_review.sqlite3')
+    try:
+        [candidate] = cli.find_candidates(review, P, now=_now())
+        assert review.claim_execution(candidate.action, candidate.approval, now=_now())
+        [res] = f08_process(data, plane)
+        assert res.status == ActionStatus.UNKNOWN_RESULT
+        review.reload()
+        assert review.get_approval(candidate.approval.approval_id).invalidated_at is None
+    finally:
+        review.close()
+    assert plane.requests == []

@@ -74,8 +74,26 @@ class _Clock:
         time.sleep(seconds)
 
 
+def _prewrite_invalidation(store: Any, candidate: Candidate) -> datetime | None:
+    if store is None:
+        return None
+    action, approval = candidate.action, candidate.approval
+    saved = store.get_action(action.action_id, action.revision)
+    if (saved is None or saved.status != ActionStatus.INVALIDATED
+            or saved.project_id != action.project_id or saved.operation != action.operation
+            or saved.payload_hash != action.payload_hash):
+        return None
+    persisted = store.get_approval(approval.approval_id)
+    if (persisted is None or persisted.invalidated_at is None
+            or persisted != approval.model_copy(update={'invalidated_at': persisted.invalidated_at})
+            or store.get_claim(action.action_id, action.revision) is not None):
+        return None
+    return persisted.invalidated_at
+
+
 def find_candidates(review: Any, project_id: str, *, now: datetime,
-                    action_ids: Iterable[str] | None = None) -> list[Candidate]:
+                    action_ids: Iterable[str] | None = None,
+                    approved_from: datetime | None = None, executor_store: Any = None) -> list[Candidate]:
     """Approval APPROVE chưa invalidated/consumed/hết hạn của review COMPLETED trong ĐÚNG project; action trong review
     phải khớp revision + payload_hash của approval. Mọi thứ khác bị bỏ qua (fail closed)."""
     review.reload()
@@ -88,13 +106,17 @@ def find_candidates(review: Any, project_id: str, *, now: datetime,
             action = r.actions.get(ap.action_id)
             if (ap.decision != ReviewDecision.APPROVE or ap.invalidated_at is not None or ap.consumed_at is not None
                     or ap.project_id != project_id or ap.review_request_id != rid
-                    or ap.expires_at is None or now >= ap.expires_at or not ap.permission_snapshot.allowed
+                    or ap.expires_at is None or not ap.permission_snapshot.allowed
                     or action is None or action.project_id != project_id or action.revision != ap.revision
                     or action.payload_hash != ap.reviewed_payload_hash or not action.hash_is_valid()
                     or r.request.payload_hashes.get(ap.action_id) != ap.reviewed_payload_hash
                     or (wanted is not None and ap.action_id not in wanted)):
                 continue
-            out.append(Candidate(rid, ap, action))
+            candidate = Candidate(rid, ap, action)
+            if now >= ap.expires_at or (approved_from is not None and ap.decided_at < approved_from):
+                if _prewrite_invalidation(executor_store, candidate) is None:
+                    continue
+            out.append(candidate)
     return out
 
 
@@ -121,20 +143,34 @@ def _publish_observability(trace_store: Any, executor_store: Any, action: Propos
 
 def run_approved(*, review: Any, plane: Any, revalidator: Any, executor: Any, project_id: str,
                  now: Callable[[], datetime], trace_store: Any = None, executor_store: Any = None,
-                 action_ids: Iterable[str] | None = None, dry_run: bool = False) -> list[RunResult]:
+                 action_ids: Iterable[str] | None = None, dry_run: bool = False,
+                 approved_from: datetime | None = None,
+                 should_stop: Callable[[], bool] = lambda: False) -> list[RunResult]:
     """Lõi CLI (test offline được). `executor` = ExecutorPort F08 (vd. executor.agent_port.F08Executor)."""
-    candidates = find_candidates(review, project_id, now=now(), action_ids=action_ids)
+    candidates = find_candidates(review, project_id, now=now(), action_ids=action_ids,
+                                 approved_from=approved_from, executor_store=None if dry_run else executor_store)
     if dry_run:
         return [RunResult(c.action.action_id, c.action.revision, None) for c in candidates]
     deps = AgentDeps(plane=plane, llm=_NoLLM(), clock=_Clock(now), review=review, approval_validator=revalidator,
                      executor=executor, execution_store=review)
     results = []
     for c in candidates:
+        if should_stop():
+            break
         at = now()
+        invalidated_at = _prewrite_invalidation(executor_store, c)
+        if invalidated_at is not None:
+            if review.record_prewrite_invalidation(c.approval, now=invalidated_at):
+                results.append(RunResult(c.action.action_id, c.action.revision, ActionStatus.INVALIDATED))
+            continue
         # Neo trace TRƯỚC khi F07/F08 chạy (event của F07 revalidate trong process này không thuộc thread Agent).
         anchor = _agent_anchor(trace_store, c.action.action_id) if trace_store is not None else None
         status, execution, errors = execute_approved_from_review(
             deps, c.action, approval_id=c.approval.approval_id, review_request_id=c.review_request_id, now=at)
+        if status == ActionStatus.UNKNOWN_RESULT and execution is None:
+            invalidated_at = _prewrite_invalidation(executor_store, c)
+            if invalidated_at is not None and review.record_prewrite_invalidation(c.approval, now=invalidated_at):
+                status, errors = ActionStatus.INVALIDATED, []
         if execution is not None and trace_store is not None:
             _publish_observability(trace_store, executor_store, c.action, execution, at, anchor)
         results.append(RunResult(c.action.action_id, c.action.revision, status, execution, errors))

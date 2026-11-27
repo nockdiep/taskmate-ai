@@ -143,5 +143,6 @@ class MockExecutor:
     def _done(action, approval, fp, now, status, steps, wid, readback, err) -> Execution:
         return Execution(action_id=action.action_id, revision=action.revision, approval_id=approval.approval_id,
                          attempt_id=f'att-{uuid.uuid4().hex[:12]}', status=status, request_fingerprint=fp,
+                         adapter='ui-mock',
                          steps=steps, plane_work_item_id=wid, readback=readback, error_code=err,
                          started_at=now, finished_at=now)

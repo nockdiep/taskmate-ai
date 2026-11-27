@@ -27,6 +27,19 @@ def test_full_extraction_kept_when_every_field_has_verbatim_evidence():
     assert ex.dropped_fields == [] and ex.missing_fields == []
 
 
+def test_explicit_english_title_and_technical_constraint_survive_mapping():
+    title = 'Rotate CDN signing keys'
+    constraint = 'Keep existing signed URLs valid during rollout.'
+    deadline = 'due 02/12/2026'
+    request = f'Create a work item titled "{title}", assigned to Linh, {deadline}. {constraint}'
+    raw = F05Extraction(title=title, description=constraint, assignee_text='Linh',
+                        due_date=date(2026, 12, 2), field_evidence=[_ev('due_date', deadline)])
+    extraction = sanitize_extraction(raw, request)
+    draft = to_work_item_draft(extraction)
+    assert (draft.title, draft.description, draft.due_date) == (title, constraint, date(2026, 12, 2))
+    assert draft.acceptance_criteria is None and extraction.assignee_text == 'Linh'
+
+
 def test_priority_without_evidence_is_dropped_not_inferred():
     req = 'Gấp lắm!!! Làm giúp mình trang báo cáo doanh thu.'
     raw = F05Extraction(title='Trang báo cáo doanh thu', priority=Priority.URGENT)  # suy diễn từ giọng điệu

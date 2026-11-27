@@ -4,25 +4,25 @@
 
 [theme]
 base = "light"
-primaryColor = "#5145D9"
-backgroundColor = "#F7F8FC"
-secondaryBackgroundColor = "#F1F3FA"
-textColor = "#171936"
-linkColor = "#4F46E5"
-borderColor = "#E6E8F2"
+primaryColor = "#2563EB"
+backgroundColor = "#F4F7FD"
+secondaryBackgroundColor = "#EEF3FC"
+textColor = "#0F172A"
+linkColor = "#2563EB"
+borderColor = "#E3E8F2"
 showWidgetBorder = true
 baseRadius = "12px"
-baseFontSize = 15
-# Inter hỗ trợ đầy đủ tiếng Việt. Không có mạng → rơi về sans-serif hệ thống.
-font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap, sans-serif"
-headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap, sans-serif"
+baseFontSize = 14
+# Be Vietnam Pro là font chính; CSS dùng Inter và sans-serif làm fallback khi font web chưa tải được.
+font = "Be Vietnam Pro:https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&display=swap, sans-serif"
+headingFont = "Be Vietnam Pro:https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&display=swap, sans-serif"
 
 [theme.sidebar]
-backgroundColor = "#1C1B4B"
-secondaryBackgroundColor = "#26265C"
-textColor = "#E6E7F7"
-borderColor = "#2E2E68"
-primaryColor = "#7C6CF2"
+backgroundColor = "#0E1A3B"
+secondaryBackgroundColor = "#17264D"
+textColor = "#E2E8F5"
+borderColor = "#22325C"
+primaryColor = "#3B82F6"
 
 [client]
 toolbarMode = "minimal"

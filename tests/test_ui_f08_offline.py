@@ -100,9 +100,12 @@ def test_streamlit_approve_mock_write_readback_audit_and_replay(offline):
     assert plane.requests == []
 
     page = _view('review', token)
+    decision = page.radio(key=f'tm_decision_{action.action_id}_{action.revision}')
+    assert decision.value is None
+    decision.set_value(decision.options[0])
     next(btn for btn in page.button if btn.label == review.SUBMIT_LABEL).click().run()
     assert not page.exception
-    assert any('ACCEPTED' in msg.value and 'RESUMED' in msg.value for msg in page.success)
+    assert any('Đã tiếp nhận quyết định' in msg.value for msg in page.success)
     result = backend.get_result_view(token)
     [(aid, item)] = result.plane_writes
     av = result.find(aid)
@@ -111,8 +114,9 @@ def test_streamlit_approve_mock_write_readback_audit_and_replay(offline):
     assert av.action.status == ActionStatus.SUCCESS and av.execution.readback.confirmed is True
     assert (aid, item.project_id, item.title, item.work_item_id) == (
         action.action_id, P, TITLE, av.execution.plane_work_item_id)
-    assert any(item.work_item_id in m.value and TITLE in m.value for m in page.markdown)
-    assert any('confirmed=True' in m.value for m in page.markdown)
+    assert any(TITLE in m.value for m in page.markdown)
+    assert all(item.work_item_id not in m.value for m in page.markdown)
+    assert any('Đã thực hiện và xác minh thành công' in c.value and 'mô phỏng' in c.value for c in page.caption)
     trace = backend.get_trace_view(token, av.trace_id)
     assert trace.f07 and any(h['decision'] == 'APPROVE' for h in trace.hitl)
     [event] = trace.f08
@@ -148,7 +152,9 @@ def test_owner_selects_assignee_and_only_new_revision_can_execute(offline):
 
     [reopened] = backend.get_review_view(token).groups
     revised = reopened.actions[0].action
-    assert reopened.review.review_request_id != group.review.review_request_id
+    # Ngữ nghĩa mới: EDIT áp ngay trong review hiện tại (không mở review mới); review vẫn PENDING.
+    assert reopened.review.review_request_id == group.review.review_request_id
+    assert reopened.review.status == 'PENDING' and reopened.review.payload_hashes[original.action_id] == revised.payload_hash
     assert revised.action_id == original.action_id and revised.revision == original.revision + 1
     assert revised.hash_is_valid() and revised.payload_hash != original.payload_hash
     assert revised.payload.assignee_ids == [member_id] and revised.status == ActionStatus.PENDING_REVIEW
@@ -158,6 +164,9 @@ def test_owner_selects_assignee_and_only_new_revision_can_execute(offline):
     [plane] = offline
     assert not plane.requests
 
+    decision = page.radio(key=f'tm_decision_{revised.action_id}_{revised.revision}')
+    assert decision.value is None
+    decision.set_value(decision.options[0])
     next(btn for btn in page.button if btn.label == review.SUBMIT_LABEL).click().run()
     assert not page.exception
     result = backend.get_result_view(token)

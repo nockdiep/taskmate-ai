@@ -96,6 +96,9 @@ class ToolCallRecord(StrictModel):
     """Dữ liệu trang này đủ theo adapter (ToolResult.read_complete)."""
     visible_complete: bool = True
     """LLM thấy đủ mọi item của trang (False khi observation phải lược bớt item vì giới hạn độ dài)."""
+    unseen_ids: list[str] = Field(default_factory=list)
+    """Khi visible_complete=False: Work Item của trang mà LLM KHÔNG thấy trọn (bị lược hoặc title/description bị cắt).
+    Rỗng = không xác định (bản ghi cũ) → không được coi là đã thấy bù qua get_work_item."""
     chain_key: str = ''
     """tool + tham số trừ page_cursor: các trang của cùng một truy vấn có cùng chain_key."""
     page_cursor: str | None = None
@@ -115,7 +118,7 @@ class PendingObservation(StrictModel):
     call_record: ToolCallRecord
     recommendation: Recommendation | None = None
     recommendation_title: str | None = None
-    """Title bản nháp đã truyền cho recommend_assignees (hạng mục F01); None = bản nháp F05."""
+    """Title bản nháp đã truyền cho recommend_assignees (hạng mục F01/F02); None = bản nháp F05."""
 
 
 class F03Outcome(StrictModel):
@@ -132,6 +135,21 @@ class F03Outcome(StrictModel):
     limitations: list[str] = Field(default_factory=list)
 
 
+class F02AssigneeTarget(StrictModel):
+    """Một assignee field thuộc đúng F02 extraction đang được hỏi trong clarification."""
+    extract_id: InternalID
+    candidate_member_ids: list[NonEmptyStr] = Field(default_factory=list)
+
+
+class F02GroundedAssignee(StrictModel):
+    """Mapping đã được backend đối chiếu với reply và member records đã đọc từ Plane."""
+    extract_id: InternalID
+    member_id: NonEmptyStr
+    clarification_id: InternalID
+    reply_id: NonEmptyStr
+    evidence_quote: NonEmptyStr
+
+
 class UserTurn(StrictModel):
     """Câu trả lời của người dùng cho một Clarification (nội dung nằm trong checkpoint, không vào trace)."""
     reply_id: NonEmptyStr
@@ -139,16 +157,21 @@ class UserTurn(StrictModel):
     text: NonEmptyStr
     received_at: UtcDatetime
     f02_assignee_extract_id: InternalID | None = None
+    # Field mới có default để checkpoint cũ (kể cả WAIT_USER) vẫn deserialize được.
+    f02_assignee_targets: list[F02AssigneeTarget] = Field(default_factory=list)
 
 
 class AgentGraphState(AgentState):
     run_id: InternalID
     trace_id: InternalID
     user_request: NonEmptyStr
+    previous_exchange: list[dict[str, str]] = Field(default_factory=list)
     parent_run_id: InternalID | None = None
 
     pending_clarification_id: InternalID | None = None
     pending_f02_assignee_extract_id: InternalID | None = None
+    pending_f02_assignee_targets: list[F02AssigneeTarget] = Field(default_factory=list)
+    f02_grounded_assignees: dict[str, F02GroundedAssignee] = Field(default_factory=dict)
     clarification_rounds: int = Field(default=0, ge=0)
     user_turns: list[UserTurn] = Field(default_factory=list)
     processed_reply_ids: list[str] = Field(default_factory=list)
@@ -167,6 +190,7 @@ class AgentGraphState(AgentState):
     physical_attempts: int = Field(default=0, ge=0)
 
     pending_decision: RouterDecision | None = None
+    queued_reads: list[RouterDecision] = Field(default_factory=list)
     pending_stop: StopReason | None = None
     limit_kind: str | None = None
 
@@ -182,14 +206,19 @@ class AgentGraphState(AgentState):
     planned_action_id: InternalID | None = None
     recommendation: Recommendation | None = None
     item_recommendations: dict[str, Recommendation] = Field(default_factory=dict)
-    """F03 cho TỪNG hạng mục F01 (SPEC §4.5), khóa recommendation_id. Chỉ chứa Recommendation F03 đã trả hợp lệ
+    """F03 cho TỪNG hạng mục F01/F02 (SPEC §4.5), khóa recommendation_id. Chỉ chứa Recommendation F03 đã trả hợp lệ
     (F07 verify bên trong F03 đạt). Không thay `recommendation` (luồng F05)."""
     item_recommendation_titles: dict[str, str] = Field(default_factory=dict)
-    """recommendation_id → title bản nháp (đã chuẩn hóa) dùng khi gọi F03 — guard F01 đối chiếu đúng hạng mục."""
+    """recommendation_id → title bản nháp (đã chuẩn hóa) dùng khi gọi F03 — guard F01/F02 đối chiếu đúng hạng mục."""
     f03_available: bool = True
     f03_outcome: F03Outcome | None = None
+    working_notes: str = ''
+    """Ghi chú làm việc gần nhất của LLM (RouterDecision.working_notes): mang tính liên tục giữa các lượt suy luận."""
+    last_rejected_proposal: dict[str, Any] | None = None
+    """Proposal gần nhất bị guard/F07 từ chối (đã kèm lý do trong guard_feedback) — để LLM sửa đúng phần lỗi."""
     answer_text: str | None = None
-    answer_basis: Literal['LLM_NO_READ', 'LLM_VERIFIED_READ', 'BACKEND_UNVERIFIED_READ'] | None = None
+    answer_recommendation_id: InternalID | None = None
+    answer_basis: Literal['LLM_NO_READ', 'LLM_VERIFIED_READ', 'BACKEND_UNVERIFIED_READ', 'F03_VERIFIED_RECOMMENDATION'] | None = None
     """B2: nguồn của câu trả lời hiển thị. BACKEND_UNVERIFIED_READ = có lần đọc chưa xác minh được → câu trả lời do
     backend dựng từ trạng thái READ, KHÔNG dùng văn bản của LLM."""
     answer_limitations: list[dict[str, str]] = Field(default_factory=list)

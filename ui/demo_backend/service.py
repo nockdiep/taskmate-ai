@@ -169,6 +169,20 @@ class ActionView:
     cycle_name: str | None = None
     note: str | None = None
     trace_id: str | None = None          # trace xuyên suốt của action (mở bằng Trace Viewer)
+    edits: tuple['EditView', ...] = ()   # lịch sử chỉnh sửa (không phải Approval)
+    can_edit: bool = False               # sửa được action ĐÃ duyệt khi nhóm còn chờ (sẽ vô hiệu approval đó)
+
+
+@dataclass(frozen=True)
+class EditView:
+    """Một lần EDIT: ai sửa (actor server), lúc nào, revision/hash trước → sau. Không phải quyết định duyệt."""
+    actor_id: str
+    edited_at: datetime
+    from_revision: int
+    to_revision: int
+    from_payload_hash: str
+    to_payload_hash: str
+    invalidated_approval: bool = False
 
 
 @dataclass(frozen=True)
@@ -177,6 +191,15 @@ class ReviewGroup:
     batch: ProposalBatch | None
     actions: list[ActionView]
     decidable_ids: list[str]            # action PENDING mà actor hiện tại đủ quyền ("Duyệt tất cả")
+
+    @property
+    def pending_actions(self) -> list[ActionView]:
+        if self.review.status != 'PENDING':
+            return []
+        return [av for av in self.actions if av.action.status == ActionStatus.PENDING_REVIEW
+                and self.review.payload_hashes.get(av.action.action_id) == av.action.payload_hash
+                and not any(p.review_request_id == self.review.review_request_id and p.revision == av.action.revision
+                            for p in av.approvals)]
 
 
 @dataclass(frozen=True)
@@ -309,6 +332,7 @@ class _ProjectState:
     validations: dict[str, ValidationResult] = field(default_factory=dict)
     executions: dict[str, Execution] = field(default_factory=dict)
     notes: dict[str, str] = field(default_factory=dict)
+    edits: dict[str, list[EditView]] = field(default_factory=dict)     # action_id -> lịch sử chỉnh sửa
     seed_review_ids: set[str] = field(default_factory=set)
     trace_of_action: dict[str, str] = field(default_factory=dict)        # action_id -> trace_id xuyên suốt
 
@@ -440,7 +464,8 @@ class DemoBackend:
                 st.reviews[rid] = rr.model_copy(update={'status': 'EXPIRED'})
                 for aid in rr.action_ids:
                     a = st.actions[aid]
-                    if a.status == ActionStatus.PENDING_REVIEW:
+                    # APPROVED chưa thực thi (nhóm chưa hoàn tất) cũng hết hạn: approval hết hạn cùng review (D20).
+                    if a.status in (ActionStatus.PENDING_REVIEW, ActionStatus.APPROVED) and aid not in st.executions:
                         st.actions[aid] = a.model_copy(update={'status': ActionStatus.EXPIRED})
 
     def _required_role(self, st: _ProjectState, action_id: str) -> ApproverRole:
@@ -464,9 +489,13 @@ class DemoBackend:
         cycle = getattr(a.payload, 'cycle_id', None)
         cycle_name = next((c.name for c in st.svc.store.cycles if c.id == cycle), cycle) if cycle else None
         requester = st.requesters.get(a.action_id)
+        rr = next((r for r in st.reviews.values() if a.action_id in r.action_ids and r.status == 'PENDING'), None)
+        can_edit = bool(ok and rr is not None and a.status == ActionStatus.APPROVED and a.action_id not in st.executions
+                        and self._live_approval(st, rr, a) is not None)
         return ActionView(
             action=a.model_copy(deep=True), required_role=required, role_ok=ok,
             can_decide=ok and a.status == ActionStatus.PENDING_REVIEW, permission_note=note,
+            can_edit=can_edit, edits=tuple(st.edits.get(a.action_id, ())),
             assignee_names=names, due_date_in_past=bool(due and is_due_date_in_past(due, now=now)),
             approvals=[x.model_copy(deep=True) for x in st.approvals if x.action_id == a.action_id],
             recommendation=st.recommendations.get(a.action_id), validation=st.validations.get(a.action_id),
@@ -799,9 +828,15 @@ class DemoBackend:
                 results.append(self._apply_decision(st, actor, rr.review_request_id, inp.submission_id, d, now,
                                                     trace_id=trace_id, run_id=run_id))
             rr = st.reviews[rr.review_request_id]
-            if all(st.actions[aid].status != ActionStatus.PENDING_REVIEW for aid in rr.action_ids):
+            # Cùng ngữ nghĩa Agent F06: EDIT không phải quyết định; nhóm chỉ hoàn tất khi MỌI action có APPROVE/REJECT,
+            # và chỉ khi đó các action APPROVE hợp lệ mới qua F07 revalidate → F08 (mock). Không thực thi độc lập sớm.
+            if all(st.actions[aid].status in (ActionStatus.APPROVED, ActionStatus.REJECTED) for aid in rr.action_ids):
                 st.reviews[rr.review_request_id] = rr.model_copy(update={'status': 'COMPLETED'})
                 resume = 'RESUMED'
+                final = self._execute_completed(st, actor, st.reviews[rr.review_request_id], now, run_id=run_id)
+                # Kết quả thực thi/revalidate (gồm safe_error_code) thay kết quả "APPROVED" của action trong lần gửi này.
+                results = [final[r.action_id] if r.safe_error_code is None and r.action_id in final else r
+                           for r in results]
             else:
                 resume = 'WAITING'
 
@@ -827,7 +862,14 @@ class DemoBackend:
         if d.action_id not in rr.action_ids:
             return fail(ErrorCode.SCOPE_VIOLATION, 'F07-SCOPE-001')
         a = st.actions[d.action_id]
-        if a.status != ActionStatus.PENDING_REVIEW:
+        reopen: Approval | None = None
+        if d.decision == ReviewDecision.EDIT and a.status == ActionStatus.APPROVED:
+            # Sửa sau duyệt (§6.1, §6.3): chỉ khi approval của ĐÚNG bản đang xem còn sống và chưa thực thi (nhóm còn
+            # PENDING ⇒ chưa thực thi). Kiểm tra + đổi trong cùng khóa backend.
+            reopen = self._live_approval(st, rr, a)
+            if reopen is None or a.action_id in st.executions:
+                return fail(ErrorCode.APPROVAL_INVALID, 'F07-APPROVAL-001', a)
+        elif a.status != ActionStatus.PENDING_REVIEW:
             return fail(ErrorCode.APPROVAL_INVALID, 'F07-APPROVAL-001', a)
         if d.revision != a.revision or d.reviewed_payload_hash != a.payload_hash \
                 or rr.payload_hashes.get(a.action_id) != a.payload_hash:
@@ -838,10 +880,10 @@ class DemoBackend:
             return fail(ErrorCode.FORBIDDEN, 'F07-ROLE-001', a)
         if d.decision == ReviewDecision.EDIT:
             return self._apply_edit(st, actor, rr, submission_id, a, d, required, now, trace_id=trace_id,
-                                    run_id=run_id, fail=fail)
+                                    run_id=run_id, fail=fail, reopen=reopen)
 
         approve = d.decision == ReviewDecision.APPROVE
-        approval = self._record_approval(st, actor, rr, submission_id, a, d.decision, required, now)
+        self._record_approval(st, actor, rr, submission_id, a, d.decision, required, now)
         new_status = ActionStatus.APPROVED if approve else ActionStatus.REJECTED
         a = a.model_copy(update={'status': new_status})
         st.actions[a.action_id] = a
@@ -853,9 +895,53 @@ class DemoBackend:
             'revision': a.revision,
             'waiting_duration_s': int((now - rr.issued_at).total_seconds())}, trace_id=trace_id, run_id=run_id,
             actor=actor, action_id=a.action_id, thread_id=rr.thread_id)
-        if not approve:
-            return ReviewActionResult(action_id=a.action_id, decision_status=new_status.value)
-        return self._revalidate_and_execute(st, actor, a, approval, required, now, trace_id=trace_id, run_id=run_id)
+        st.notes.pop(a.action_id, None)
+        return ReviewActionResult(action_id=a.action_id, decision_status=new_status.value)
+
+    def _live_approval(self, st: _ProjectState, rr: ReviewRequest, a: ProposedAction) -> Approval | None:
+        """APPROVE còn hiệu lực của ĐÚNG (review, action, revision, hash) — chưa consume/invalidate."""
+        return next((x for x in st.approvals
+                     if x.review_request_id == rr.review_request_id and x.action_id == a.action_id
+                     and x.decision == ReviewDecision.APPROVE and x.revision == a.revision
+                     and x.reviewed_payload_hash == a.payload_hash == rr.payload_hashes.get(a.action_id)
+                     and x.consumed_at is None and x.invalidated_at is None), None)
+
+    def _execute_completed(self, st: _ProjectState, actor: ActorContext, rr: ReviewRequest, now: datetime, *,
+                           run_id: str) -> dict[str, ReviewActionResult]:
+        """Nhóm vừa hoàn tất: mỗi action APPROVED có approval hợp lệ → F07 revalidate (theo người đã duyệt) → F08 mock.
+        Thiếu approval hợp lệ / người duyệt không còn trong dự án → INVALIDATED, không ghi."""
+        out: dict[str, ReviewActionResult] = {}
+        for aid in rr.action_ids:
+            a = st.actions[aid]
+            if a.status != ActionStatus.APPROVED or aid in st.executions:
+                continue
+            trace_id = st.trace_of_action.get(aid, f'trace-{rr.review_request_id}')
+            required = rr.required_roles_by_action[aid]
+            approval = self._live_approval(st, rr, a)
+            approver = self._actor_context(approval.actor_id, a.project_id) if approval else None
+            if approval is None or approver is None:
+                st.actions[aid] = a.model_copy(update={'status': ActionStatus.INVALIDATED})
+                st.notes[aid] = 'Không còn approval hợp lệ của người có quyền khi nhóm hoàn tất — không thực thi.'
+                self._audit(actor.project_id, actor, 'f07.revalidate', 'INVALIDATED:APPROVAL_INVALID',
+                            action=st.actions[aid])
+                out[aid] = ReviewActionResult(action_id=aid, decision_status=ActionStatus.INVALIDATED.value,
+                                              safe_error_code=ErrorCode.APPROVAL_INVALID)
+                continue
+            out[aid] = self._revalidate_and_execute(st, approver, a, approval, required, now, trace_id=trace_id,
+                                                    run_id=run_id)
+        return out
+
+    def _actor_context(self, actor_id: str, project_id: str) -> ActorContext | None:
+        """Danh tính server của một actor demo trong project (None nếu không còn thuộc project)."""
+        actor = self._actors.get(actor_id)
+        project = self._projects.get(project_id)
+        ms = actor.membership(project_id) if actor and project else None
+        member = self._members.get((project_id, ms.member_id)) if ms else None
+        if ms is None or member is None or member.status != 'active':
+            return None
+        return ActorContext(actor_id=actor.actor_id, display_name=actor.display_name, project_id=project_id,
+                            project_name=project.name, plane_member_id=member.member_id,
+                            taskmate_role=ms.taskmate_role, plane_role=member.role)
 
     def _record_approval(self, st: _ProjectState, actor: ActorContext, rr: ReviewRequest, submission_id: str,
                          a: ProposedAction, decision: ReviewDecision, required: ApproverRole,
@@ -907,7 +993,7 @@ class DemoBackend:
             'plane_work_item_id': ex.plane_work_item_id,
             'readback_status': (ex.readback.confirmed if ex.readback else None),
             'reconciliation_status': ex.readback.reconciliation_status if ex.readback else None,
-            'adapter': 'MOCK'}, trace_id=trace_id, run_id=run_id, actor=actor, action_id=a.action_id)
+            'adapter': ex.adapter}, trace_id=trace_id, run_id=run_id, actor=actor, action_id=a.action_id)
         self._audit(actor.project_id, actor, 'f08.execution', f'{ex.status.value}:{ex.plane_work_item_id or "-"}',
                     action=a, before=approval.reviewed_payload_hash,
                     after=ex.readback.observed_fingerprint if ex.readback else None)
@@ -925,9 +1011,10 @@ class DemoBackend:
 
     def _apply_edit(self, st: _ProjectState, actor: ActorContext, rr: ReviewRequest, submission_id: str,
                     a: ProposedAction, d: ReviewDecisionItem, required: ApproverRole, now: datetime, *,
-                    trace_id: str, run_id: str, fail) -> ReviewActionResult:
-        """EDIT: payload mới → revision+1, hash mới → F07 validate. Không hợp lệ → giữ nguyên bản cũ.
-        Hợp lệ → Approval(EDIT) ghi hash TRƯỚC khi sửa, vô hiệu approval cũ của action, chờ duyệt lại.
+                    trace_id: str, run_id: str, fail, reopen: Approval | None = None) -> ReviewActionResult:
+        """EDIT (không phải quyết định, KHÔNG tạo Approval): payload mới → revision+1, hash mới → F07 validate. Không
+        hợp lệ → giữ nguyên bản cũ + lý do. Hợp lệ → thay action ngay trong review (payload_hashes cập nhật, hạn review
+        giữ nguyên), ghi lịch sử chỉnh sửa, action chờ duyệt lại. Sửa sau duyệt (reopen) vô hiệu đúng approval đó.
         Vai trò duyệt không bao giờ giảm sau khi sửa (§6.2: không tự hạ priority/bỏ Cycle để né duyệt)."""
         new_payload = d.edited_payload
         if new_payload.operation != a.operation:
@@ -958,11 +1045,16 @@ class DemoBackend:
                 f'{e.policy_rule_id} {e.safe_message}' for e in v.errors)
             return fail(v.errors[0].code, v.errors[0].policy_rule_id or 'F07', a)
 
-        self._record_approval(st, actor, rr, submission_id, a, ReviewDecision.EDIT, required, now)
+        invalidated = False
         for x in list(st.approvals):
             if x.action_id == a.action_id and x.decision == ReviewDecision.APPROVE and x.consumed_at is None \
                     and x.invalidated_at is None:
                 self._update_approval(st, x.approval_id, invalidated_at=now)
+                invalidated = True
+        st.edits.setdefault(a.action_id, []).append(EditView(
+            actor_id=actor.actor_id, edited_at=now, from_revision=a.revision, to_revision=new_rev,
+            from_payload_hash=a.payload_hash, to_payload_hash=candidate.payload_hash,
+            invalidated_approval=invalidated or reopen is not None))
         computed, reasons = st.svc.validator.required_role(candidate, requester_member_id=st.requesters.get(a.action_id),
                                                            now=now)
         new_required = stricter(st.sticky_roles.get(a.action_id, required), computed)

@@ -22,7 +22,7 @@ from pydantic import Field
 
 from agent.ids import new_id
 from shared.errors import RULE_ERROR_CODE, PolicyRuleId
-from shared.hashing import canonical_json, sha256_hex
+from shared.hashing import canonical_json, compute_payload_hash, sha256_hex
 from shared.models import (
     REVIEW_TTL,
     ActionStatus,
@@ -110,11 +110,67 @@ class ReviewOutcomeItem(StrictModel):
     edited_payload: OperationPayload | None = None
 
 
+class ReviewEditRecord(StrictModel):
+    """Lịch sử EDIT trong một review (KHÔNG phải Approval; không bao giờ cho phép thực thi).
+
+    EDIT áp dụng ngay trong review đang mở: action chuyển sang revision mới, hash mới, đã qua F07 (validation gắn đúng
+    action_id + revision của bản được lưu) và vẫn chờ duyệt. Ghi người sửa (từ server session), thời điểm, revision và
+    hash trước/sau; invalidated_approval_id = approval APPROVE của bản cũ bị vô hiệu khi sửa sau duyệt (§6.1, §6.3)."""
+    edit_id: InternalID
+    review_request_id: InternalID
+    submission_id: NonEmptyStr
+    action_id: InternalID
+    actor_id: NonEmptyStr
+    edited_at: UtcDatetime
+    from_revision: int = Field(ge=1)
+    to_revision: int = Field(ge=2)
+    from_payload_hash: Sha256Hex
+    to_payload_hash: Sha256Hex
+    validation: ValidationResult
+    invalidated_approval_id: InternalID | None = None
+
+
+class ReviewEditRejection(StrictModel):
+    """Lần EDIT gần nhất bị từ chối (F07 không đạt / lỗi): bản hợp lệ trước đó giữ nguyên; lý do để UI hiển thị."""
+    action_id: InternalID
+    base_revision: int = Field(ge=1)
+    base_payload_hash: Sha256Hex
+    rejected_at: UtcDatetime
+    submission_id: NonEmptyStr
+    errors: list[ContractError] = Field(min_length=1)
+
+
+@dataclass(frozen=True)
+class PreparedEdit:
+    """Bản sửa đã dựng + kết quả F07 cho ĐÚNG bản đó (runner chuẩn bị ngoài khóa service; service kiểm lại trong
+    transaction rằng bản gốc vẫn là bản hiện tại và bản sửa đúng là revise_action(bản hiện tại, payload))."""
+    action: ProposedAction
+    validation: ValidationResult | None
+    errors: tuple[ContractError, ...] = ()
+
+
+def revise_action(action: ProposedAction, edited_payload: OperationPayload) -> ProposedAction:
+    """EDIT → revision+1, payload mới, hash tính lại (D03), status DRAFT (đầu vào F07). Validate lại model."""
+    data = action.model_dump()
+    revision = action.revision + 1
+    data.update(payload=edited_payload, revision=revision, status=ActionStatus.DRAFT,
+                payload_hash=compute_payload_hash(action_id=action.action_id, project_id=action.project_id,
+                                                  operation=action.operation, revision=revision,
+                                                  payload=edited_payload))
+    return ProposedAction.model_validate(data)
+
+
 class ReviewOutcome(StrictModel):
-    """Kết quả CUỐI của một ReviewRequest do service (server) giữ — graph đọc từ đây, không tin payload resume."""
+    """Kết quả CUỐI của một ReviewRequest do service (server) giữ — graph đọc từ đây, không tin payload resume.
+
+    actions: bản HIỆN TẠI của từng action trong review (có thể đã được EDIT tại chỗ, revision mới hơn checkpoint);
+    edits: lịch sử EDIT để graph kiểm chuỗi revision/hash + F07 trước khi nhận bản mới. Mặc định rỗng (tương thích
+    outcome/checkpoint cũ)."""
     review_request_id: InternalID
     status: Literal['COMPLETED', 'EXPIRED', 'CANCELLED']
     items: list[ReviewOutcomeItem]
+    actions: list[ProposedAction] = Field(default_factory=list)
+    edits: list[ReviewEditRecord] = Field(default_factory=list)
 
 
 @runtime_checkable
@@ -253,6 +309,11 @@ def required_role_for(action: ProposedAction, *, assignee_is_member: str | None,
     return ApproverRole.MEMBER
 
 
+def stricter_role(a: ApproverRole, b: ApproverRole) -> ApproverRole:
+    """Vai trò chặt hơn; sau EDIT vai trò yêu cầu không bao giờ giảm (§6.2). OWNER/AUTHORIZED_ROLE cùng mức: giữ a."""
+    return b if a == ApproverRole.MEMBER and b != ApproverRole.MEMBER else a
+
+
 def reviewer_allowed(action: ProposedAction, reviewer: ReviewerContext, now: datetime) -> tuple[bool, str]:
     if not reviewer.plane_can_write:
         return False, 'PLANE_NO_WRITE'
@@ -284,6 +345,12 @@ class _Review:
     decisions: dict[str, ReviewOutcomeItem] = field(default_factory=dict)
     approvals: list[Approval] = field(default_factory=list)
     submissions: dict[str, _Submission] = field(default_factory=dict)
+    edits: list[ReviewEditRecord] = field(default_factory=list)
+    edit_rejections: dict[str, ReviewEditRejection] = field(default_factory=dict)
+
+
+def review_due(request: ReviewRequest, now: datetime) -> bool:
+    return request.status == 'PENDING' and now >= request.expires_at
 
 
 class InMemoryReviewService:
@@ -294,7 +361,13 @@ class InMemoryReviewService:
     project (scope); reviewer đủ quyền (§6.2); action thuộc review; revision và reviewed_payload_hash khớp bản đang chờ;
     action chưa được quyết định (chống xử lý lặp / dùng lại approval). submission_id là khóa idempotency (D25):
     gửi lại cùng nội dung → ALREADY_PROCESSED (không xử lý lại), khác nội dung → CONFLICT.
-    EDIT chưa hỗ trợ ngày 3 → từ chối theo action (VALIDATION_FAILED), không đổi trạng thái."""
+
+    EDIT (khi _allow_edit; bản in-memory ngày 3 tắt → VALIDATION_FAILED) KHÔNG phải quyết định cuối và KHÔNG tạo
+    Approval: bản sửa (đã qua F07, do runner chuẩn bị) thay action ngay trong review đang mở — revision/hash mới,
+    payload_hashes cập nhật, vai trò duyệt chỉ tăng (§6.2), expires_at giữ nguyên — action vẫn chờ duyệt; ghi
+    ReviewEditRecord. Sửa action ĐÃ APPROVE (review còn PENDING, approval chưa consume/invalidate, chưa claim) vô hiệu
+    approval đó và đưa action về chờ duyệt (§6.1, §6.3); REJECT là cuối, không sửa được. Review chỉ COMPLETED khi
+    mọi action có APPROVE/REJECT."""
 
     def __init__(self) -> None:
         self._reviews: dict[str, _Review] = {}
@@ -350,17 +423,39 @@ class InMemoryReviewService:
             items = [r.decisions.get(aid) or ReviewOutcomeItem(action_id=aid, decision=None, revision=a.revision,
                                                                reviewed_payload_hash=a.payload_hash)
                      for aid, a in r.actions.items()]
-            return ReviewOutcome(review_request_id=review_request_id, status=r.request.status, items=items)
+            return ReviewOutcome(review_request_id=review_request_id, status=r.request.status, items=items,
+                                 actions=list(r.actions.values()), edits=list(r.edits))
+
+    def current_actions(self, review_request_id: str) -> dict[str, ProposedAction]:
+        """Bản HIỆN TẠI của các action trong review (sau EDIT tại chỗ) — nguồn đúng cho UI khi review còn mở."""
+        with self._lock:
+            r = self._reviews.get(review_request_id)
+            return dict(r.actions) if r else {}
+
+    def edit_history(self, review_request_id: str) -> list[ReviewEditRecord]:
+        with self._lock:
+            r = self._reviews.get(review_request_id)
+            return list(r.edits) if r else []
+
+    def edit_rejections(self, review_request_id: str) -> dict[str, ReviewEditRejection]:
+        with self._lock:
+            r = self._reviews.get(review_request_id)
+            return dict(r.edit_rejections) if r else {}
 
     def expire_if_due(self, review_request_id: str, now: datetime) -> bool:
         with self._lock:
             r = self._reviews.get(review_request_id)
             return bool(r) and self._expire_locked(r, now)
 
-    def submit_decisions(self, decision: ReviewDecisionInput, *, reviewer: ReviewerContext,
-                         now: datetime) -> ReviewDecisionResponse:
+    def submit_decisions(self, decision: ReviewDecisionInput, *, reviewer: ReviewerContext, now: datetime,
+                         prepared_edits: dict[str, PreparedEdit] | None = None,
+                         requester_member_id: str | None = None) -> ReviewDecisionResponse:
         with self._lock:
-            return self._submit_locked(decision, reviewer, now)
+            return self._submit_locked(decision, reviewer, now, prepared_edits or {}, requester_member_id)
+
+    def _claimed(self, action_id: str, revision: int) -> bool:
+        """Bản in-memory không có claim F08; bản SQLite đọc bảng claim (cùng transaction)."""
+        return False
 
     # -- nội bộ
 
@@ -368,7 +463,7 @@ class InMemoryReviewService:
         r.request = ReviewRequest.model_validate({**r.request.model_dump(), 'status': status})
 
     def _expire_locked(self, r: _Review, now: datetime) -> bool:
-        if r.request.status == 'PENDING' and now >= r.request.expires_at:
+        if review_due(r.request, now):
             self._set_status(r, 'EXPIRED')
             return True
         return r.request.status == 'EXPIRED'
@@ -384,8 +479,10 @@ class InMemoryReviewService:
         return [ReviewActionResult(action_id=d.action_id, decision_status=status, safe_error_code=code)
                 for d in decision.decisions]
 
-    def _submit_locked(self, decision: ReviewDecisionInput, reviewer: ReviewerContext,
-                       now: datetime) -> ReviewDecisionResponse:
+    def _submit_locked(self, decision: ReviewDecisionInput, reviewer: ReviewerContext, now: datetime,
+                       prepared_edits: dict[str, PreparedEdit] | None = None,
+                       requester_member_id: str | None = None) -> ReviewDecisionResponse:
+        prepared_edits = prepared_edits or {}
         r = self._reviews.get(decision.review_request_id)
         if r is None:
             return self._response(decision, 'REJECTED', self._all(decision, 'REJECTED', ErrorCode.NOT_FOUND), 'BLOCKED')
@@ -412,19 +509,39 @@ class InMemoryReviewService:
         for item in decision.decisions:
             action = r.actions.get(item.action_id)
             code: ErrorCode | None = None
+            prior = r.decisions.get(item.action_id)
+            reopen: Approval | None = None   # approval APPROVE bị vô hiệu khi sửa action đã duyệt
             if action is None:
                 code = ErrorCode.NOT_FOUND
-            elif item.action_id in r.decisions:
-                code = ErrorCode.APPROVAL_INVALID  # đã quyết định → không xử lý lặp, không dùng lại
+            elif item.decision == ReviewDecision.EDIT and not self._allow_edit:
+                code = ErrorCode.VALIDATION_FAILED
+            elif prior is not None and not (item.decision == ReviewDecision.EDIT
+                                            and prior.decision == ReviewDecision.APPROVE):
+                code = ErrorCode.APPROVAL_INVALID  # đã quyết định → không xử lý lặp, không dùng lại; REJECT là cuối
             elif item.revision != action.revision or item.reviewed_payload_hash != action.payload_hash \
                     or r.request.payload_hashes.get(item.action_id) != action.payload_hash:
                 code = ErrorCode.APPROVAL_INVALID  # revision/hash cũ (F07-APPROVAL-001)
-            elif item.decision == ReviewDecision.EDIT and not self._allow_edit:
-                code = ErrorCode.VALIDATION_FAILED
             else:
                 ok, _ = reviewer_allowed(action, reviewer, now)
                 if not ok:
                     code = ErrorCode.FORBIDDEN
+            if code is None and prior is not None:
+                # Sửa sau duyệt: chỉ khi approval của ĐÚNG bản đang xem còn sống và F08 chưa claim (review PENDING ⇒
+                # chưa thể claim; kiểm lại trong cùng transaction để fail closed).
+                reopen = next((x for x in r.approvals if x.approval_id == prior.approval_id), None)
+                if (reopen is None or reopen.decision != ReviewDecision.APPROVE or reopen.consumed_at is not None
+                        or reopen.invalidated_at is not None or reopen.revision != action.revision
+                        or reopen.reviewed_payload_hash != action.payload_hash
+                        or self._claimed(action.action_id, action.revision)):
+                    code = ErrorCode.APPROVAL_INVALID
+            if code is None and item.decision == ReviewDecision.EDIT:
+                code = self._apply_edit_locked(r, item, action, reopen, prepared_edits.get(item.action_id), reviewer,
+                                               decision.submission_id, requester_member_id, now)
+                if code is None:
+                    accepted += 1
+                    results.append(ReviewActionResult(action_id=item.action_id,
+                                                      decision_status=ActionStatus.PENDING_REVIEW.value))
+                    continue
             if code is not None:
                 results.append(ReviewActionResult(action_id=item.action_id, decision_status='REJECTED', safe_error_code=code))
                 continue
@@ -454,12 +571,64 @@ class InMemoryReviewService:
             status = (ActionStatus.APPROVED if item.decision == ReviewDecision.APPROVE else
                       ActionStatus.REJECTED if item.decision == ReviewDecision.REJECT else ActionStatus.PENDING_REVIEW)
             results.append(ReviewActionResult(action_id=item.action_id, decision_status=status.value))
+        # EDIT không bao giờ vào r.decisions → chỉ APPROVE/REJECT làm nhóm hoàn tất. (Review cũ còn PENDING có EDIT
+        # ghi theo ngữ nghĩa trước đây vẫn hoàn tất như trước — dữ liệu hiện có không có trường hợp này.)
         if len(r.decisions) == len(r.actions):
             self._set_status(r, 'COMPLETED')
         resume = 'RESUMED' if r.request.status == 'COMPLETED' else 'WAITING'
         resp = self._response(decision, 'ACCEPTED' if accepted else 'REJECTED', results, resume)
         r.submissions[decision.submission_id] = _Submission(reviewer.session_user_id, fp, resp)
         return resp
+
+    def _apply_edit_locked(self, r: _Review, item, action: ProposedAction, reopen: Approval | None,
+                           prepared: PreparedEdit | None, reviewer: ReviewerContext, submission_id: str,
+                           requester_member_id: str | None, now: datetime) -> ErrorCode | None:
+        """Áp EDIT tại chỗ (đang giữ khóa/transaction). None = thành công; ngược lại mã lỗi, KHÔNG đổi gì ngoài việc
+        ghi lý do từ chối của F07 (bản hợp lệ trước đó giữ nguyên)."""
+        if item.edited_payload is None or item.edited_payload.operation != action.operation:
+            return ErrorCode.VALIDATION_FAILED
+        try:
+            expected = revise_action(action, item.edited_payload)
+        except Exception:  # noqa: BLE001 — payload không dựng được revision hợp lệ
+            return ErrorCode.VALIDATION_FAILED
+        if item.edited_payload.model_dump(mode='json') == action.payload.model_dump(mode='json'):
+            return ErrorCode.VALIDATION_FAILED  # không thay đổi gì → không tạo revision mới
+        same_base = (prepared is not None
+                     and prepared.action.model_dump(mode='json') == expected.model_dump(mode='json'))
+        vr = prepared.validation if prepared is not None else None
+        passed = (same_base and vr is not None and vr.passed and vr.action_id == expected.action_id
+                  and vr.revision == expected.revision and expected.hash_is_valid())
+        if not passed:
+            errors = list(prepared.errors) if same_base and prepared.errors else []
+            if same_base and vr is not None and not vr.passed:
+                errors = errors or list(vr.errors)
+            if errors:   # F07 thực sự từ chối/lỗi trên ĐÚNG bản sửa này → lưu lý do cho UI
+                r.edit_rejections[action.action_id] = ReviewEditRejection(
+                    action_id=action.action_id, base_revision=action.revision, base_payload_hash=action.payload_hash,
+                    rejected_at=now, submission_id=submission_id, errors=errors)
+                return errors[0].code
+            return ErrorCode.VALIDATION_FAILED
+        revised = ProposedAction.model_validate({**expected.model_dump(), 'status': ActionStatus.PENDING_REVIEW})
+        if reopen is not None:
+            for i, x in enumerate(r.approvals):
+                if x.approval_id == reopen.approval_id:
+                    r.approvals[i] = Approval.model_validate({**x.model_dump(), 'invalidated_at': now})
+            r.decisions.pop(action.action_id, None)
+        computed = required_role_for(revised, assignee_is_member=requester_member_id, now=now)
+        required = stricter_role(r.request.required_roles_by_action[action.action_id], computed)
+        r.request = ReviewRequest.model_validate({
+            **r.request.model_dump(),
+            'payload_hashes': {**r.request.payload_hashes, action.action_id: revised.payload_hash},
+            'required_roles_by_action': {**r.request.required_roles_by_action, action.action_id: required}})
+        r.actions[action.action_id] = revised
+        r.edits.append(ReviewEditRecord(
+            edit_id=new_id(), review_request_id=r.request.review_request_id, submission_id=submission_id,
+            action_id=action.action_id, actor_id=reviewer.session_user_id, edited_at=now,
+            from_revision=action.revision, to_revision=revised.revision, from_payload_hash=action.payload_hash,
+            to_payload_hash=revised.payload_hash, validation=vr,
+            invalidated_approval_id=reopen.approval_id if reopen is not None else None))
+        r.edit_rejections.pop(action.action_id, None)
+        return None
 
 
 def review_summary(actions: list[ProposedAction]) -> str:

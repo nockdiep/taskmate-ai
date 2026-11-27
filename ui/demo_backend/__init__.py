@@ -9,6 +9,7 @@ from .service import (
     ClarificationView,
     DemoBackend,
     EditOptions,
+    EditView,
     LoginOption,
     RecommendationView,
     ResetScope,
@@ -25,7 +26,7 @@ from .trace_view import TraceView
 
 __all__ = [
     'DEFAULT_FIXTURE_PATH', 'DemoFixture', 'load_fixture',
-    'ActionView', 'BackendError', 'ClarificationView', 'DemoBackend', 'EditOptions', 'LoginOption',
+    'ActionView', 'BackendError', 'ClarificationView', 'DemoBackend', 'EditOptions', 'EditView', 'LoginOption',
     'RecommendationView', 'ResetScope', 'ResultView', 'ReviewGroup', 'ReviewView', 'WorkItemsView',
     'can_reset_sandbox',
     'request_fingerprint', 'role_satisfies',

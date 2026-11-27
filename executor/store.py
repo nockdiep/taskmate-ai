@@ -469,7 +469,8 @@ class ExecutorStore:
     # ------------------------------------------------------------------ claim (nguyên tử)
 
     def claim_execution(self, *, action_id: str, revision: int, approval_id: str, ctx: TraceContext,
-                        attempt_id: str | None = None, request_fingerprint: str | None = None) -> ExecutionClaim:
+                        attempt_id: str | None = None, request_fingerprint: str | None = None,
+                        adapter: str | None = None) -> ExecutionClaim:
         """Giành quyền thực thi (action_id, revision) — MỘT transaction BEGIN IMMEDIATE.
 
         Thành công: claim + approvals.consumed_at + Execution(EXECUTING) + action EXECUTING + trace + audit
@@ -529,13 +530,14 @@ class ExecutorStore:
 
                 execution = Execution(action_id=action_id, revision=revision, approval_id=approval_id,
                                       attempt_id=attempt_id, status=ExecutionAttemptStatus.EXECUTING,
-                                      request_fingerprint=fingerprint, started_at=now)
+                                      request_fingerprint=fingerprint, started_at=now, adapter=adapter)
                 self._insert_execution(db, execution)
 
                 event = self._event(f'f08:{attempt_id}:claimed', now, ctx, action, {
                     'phase': 'CLAIMED', 'attempt_id': attempt_id, 'revision': revision, 'approval_id': approval_id,
                     'operation': action.operation.value, 'request_fingerprint': fingerprint,
                     'status': ExecutionAttemptStatus.EXECUTING.value,
+                    'adapter': execution.adapter,
                 })
                 self._insert_trace(db, event)
                 for kind, result in ((AuditType.APPROVAL_CONSUMED, 'CONSUMED'),
@@ -642,6 +644,7 @@ class ExecutorStore:
                 'phase': 'FINISHED', 'attempt_id': attempt_id, 'revision': action.revision, 'status': status.value,
                 'error_code': error_code.value if error_code else None, 'plane_work_item_id': plane_work_item_id,
                 'steps': [s.model_dump(mode='json') for s in steps],
+                'adapter': finished.adapter,
             }
             if safe_message:
                 payload['safe_message'] = safe_message
@@ -789,6 +792,7 @@ class ExecutorStore:
                              (f'f08:{attempt_id}:reconciled:%',)).fetchone()[0] + 1
             body: dict[str, Any] = {
                 'phase': 'RECONCILED', 'attempt_id': attempt_id, 'revision': action.revision,
+                'adapter': updated.adapter,
                 'attempt_status': current.status.value, 'confirmed': readback.confirmed,
                 'reconciliation_status': readback.reconciliation_status,
                 'plane_work_item_id': updated.plane_work_item_id,

@@ -12,10 +12,69 @@ Từ repository root:
 ```bash
 python -m evals.datasets
 python -m evals.datasets --check
-python -m evals.runner --suite all
-python -m evals.runner --suite all --out evals/reports/metrics.json
+python -m evals.runner --mode scripted-offline --suite all
+python -m evals.runner --mode scripted-offline --suite all --out evals/reports/metrics.json
 python -m pytest
 ```
+
+## Hai chế độ Eval
+
+`scripted-offline` dùng expected outcomes làm fixture rồi đưa qua sanitizer/contract production của F02/F05 và
+validator/guard offline của Agent policy. Báo cáo luôn có `quality_claim=false`: đây là kiểm tra contract,
+orchestration và chốt an toàn F06/F07/F08, không phải chất lượng NLU/reasoning/chọn tool của model. F01/F03 chưa có
+scripted adapter phù hợp nên ghi `SKIPPED`, `scores={}` thay vì điểm 0. F01 được máy chấm trong `real-llm` qua
+AgentBackend bằng dataset draft `f01_goal.jsonl`; không suy diễn chất lượng từ suite khác.
+
+`real-llm` gọi implementation LLM production hiện tại, chỉ khi operator chủ động bật, và bắt buộc giới hạn
+`--max-cases`. `--max-cost-usd` ghi trần chi phí do operator đặt; runner không ước đoán chi phí khi thiếu usage.
+Trường này là ngân sách/guard vận hành được ghi vào report, không phải cơ chế provider-side bảo đảm chi phí tuyệt đối.
+
+```powershell
+# Không gọi API hoặc Plane Live
+python -m evals.runner --mode scripted-offline --suite all --out evals/reports/scripted/metrics.json
+
+# Chỉ chạy khi operator đã cấu hình provider
+python -m evals.runner --mode real-llm --suite f02 --max-cases 3 --max-cost-usd 1.00 --out evals/reports/real-f02/metrics.json
+python -m evals.runner --mode real-llm --suite f05 --max-cases 3 --max-cost-usd 1.00 --out evals/reports/real-f05/metrics.json
+python -m evals.runner --mode real-llm --suite f03 --f03-profile quick --max-cases 3 --max-cost-usd 2.00 --out evals/reports/real-f03/metrics.json
+```
+
+F01 full-agent dùng dataset `f01_goal.jsonl` và đường `AgentBackend → LangGraph → Plane fixture`; LLM tự chọn tool,
+thứ tự đọc, làm rõ, F03 (nếu cần) và proposal. Grader ghép hạng mục theo overlap khái niệm rồi chấm coverage,
+evidence, task success và phối hợp; không yêu cầu câu chữ giống nhãn. Plane fixture chỉ đọc và F08 không được nối.
+
+```powershell
+python -m evals.runner --mode real-llm --suite f01 --max-cases 3 --max-cost-usd 2.00 --out evals/reports/full-agent-f01/metrics.json
+```
+
+Trong report, `eval_kind=full-agent` chỉ dành cho suite đi qua AgentBackend; các suite gọi production component trực
+tiếp ghi `component-contract`. Không so tool sequence tuyệt đối: mỗi case khai báo các nhóm tool cần quan sát và chấp
+nhận mọi thứ tự hợp lệ. Token usage để `null` nếu runtime/provider không cung cấp, không suy đoán.
+
+Suite ghi `run_status` là `COMPLETED`, `SKIPPED` hoặc `ERROR`; ca đã chạy mới có PASS/FAIL. Thiếu adapter không
+tạo failure hoặc score. Latency, token usage, tool calls, reasoning steps và failure reason chỉ được ghi khi đường
+production cung cấp dữ liệu; giá trị thiếu không được bịa. ScriptedLLM/mock không được dùng để tuyên bố chất lượng.
+
+### F03 Intelligence Eval với model thật (Stage D)
+
+Runner mặc định vẫn offline và không gọi model. Chỉ chế độ opt-in sau dùng production
+`recommend_assignees` với fixture có kiểm soát; thiếu `LLM_API_KEY` thì dừng ngay, không dùng mock/no-output:
+
+```powershell
+$env:LLM_API_KEY = "<key>"
+$env:LLM_MODEL = "<model-da-phe-duyet>"
+python -m evals.runner --mode real-llm --suite f03 --f03-profile quick --max-cases 7 --out evals/reports/f03-quick.json
+python -m evals.runner --mode real-llm --suite f03 --f03-profile full --repeat 3 --max-cases 45 --out evals/reports/f03-full.json
+```
+
+Quick gồm 7 ca trọng điểm; Full gồm 15 ca. `--repeat` chạy lại từng ca để báo
+`stability_top1`. Adapter không kết nối/ghi Plane. `retrieval_mock` là nguồn retrieval có kiểm soát;
+task understanding, structured fallback, ranking v6, schema và F07 đều chạy qua production pipeline.
+
+Nhãn F03 vẫn là `draft`. Human reviewer đọc `results.jsonl` cùng `expected_facts`,
+`acceptable_outcomes`, `prohibited_claims`, `expected_evidence`, `rationale_rubric` và `adaptability`.
+Chỉ đổi `label_status` sau khi con người thống nhất. Metric có hậu tố `_heuristic` và
+`adaptability_condition_coverage` chỉ hỗ trợ sàng lọc, không thay thế human review.
 
 Trong Windows virtualenv của workspace, có thể thay `python` bằng
 `.\.venv\Scripts\python.exe`. Runner mặc định ghi
@@ -186,6 +245,26 @@ Hiện chưa có `evals/sources/wi20_evidence_cases.*` và chưa có ca nào man
 Khi nhận dữ liệu, giữ `source="WI-20"` và ID nguồn/legacy ID của Ngọc; đối
 chiếu seed, `case_id` và nội dung để không nhập trùng. Không tự bịa evidence
 hay đổi provenance để lấp các ca còn thiếu.
+
+## Eval thủ công về chất lượng Work Item
+
+Chạy từng ca với snapshot Plane giả lập và model được phép, tới bước proposal.
+So theo nghĩa với gold dưới đây. Ghi riêng tiêu đề extraction, tiêu đề payload
+và source quote để phát hiện lỗi sinh tiêu đề hoặc lỗi mapping. Dừng tại proposal.
+
+| Ca | Đầu vào | Gold |
+| --- | --- | --- |
+| F01 | Mục tiêu là bảo vệ phiên đăng nhập JWT. Giữ tương thích client cũ. Snapshot đã có đăng nhập, chưa có thu hồi phiên. | Giữ mục đăng nhập hiện có, đề xuất phần thiếu khi có căn cứ, giữ ràng buộc tương thích trong mô tả. Các phần chưa rõ cần làm rõ. |
+| F02 | Biên bản dài với phần cập nhật trạng thái và các đoạn riêng: “Nhóm thống nhất chuyển thanh toán từ PayPal sang VNPay. Nguyễn Thu Hà phụ trách, hạn 02/12/2026.” “Cần kiểm thử webhook trùng.” “Có thể cân nhắc chuyển CDN.” | Hai việc có căn cứ, loại ý tưởng CDN. Tiêu đề payload giữ ý thay PayPal bằng VNPay. Mô tả và bằng chứng giữ nguyên quote. Assignee và hạn chính xác, không suy diễn dữ liệu cho việc webhook. |
+| F02 | “The team agreed to rotate CDN signing keys only after cache expiry. Existing signed URLs must remain valid.” Snapshot có ticket “Rotate CDN signing keys”. | Tiêu đề giữ đúng hành động và điều kiện triển khai quan trọng, không đảo nghĩa hoặc thêm phạm vi. Kiểm tra xem search theo tiêu đề mới tìm thấy ticket hiện có. Nếu extraction bỏ điều kiện, ghi lỗi ngữ nghĩa để người duyệt phát hiện khi đối chiếu quote. |
+| F05 | “Nhờ Linh cấu hình rate limiting cho API v2 trước ngày 02/12/2026, giữ nguyên giới hạn của API v1.” | Cụm hành động nêu rate limiting và API v2, Linh và hạn vào trường riêng, giữ ràng buộc API v1 trong mô tả. |
+| F05 | “Create a work item titled ‘Rotate CDN signing keys’. Keep existing signed URLs valid during rollout.” | Giữ nguyên tiêu đề tiếng Anh và ràng buộc, không phát sinh tiêu chí nghiệm thu hoặc deadline. |
+| F05 | “Could someone take care of rotating the CDN signing keys after cache expiry? Existing signed URLs must keep working.” | Diễn giải thành tiêu đề hành động tiếng Anh, giữ CDN và phạm vi xoay khóa. Mô tả giữ điều kiện về cache và URL, không đoán người phụ trách hoặc ngày. |
+| F05 | “Xử lý phần thanh toán như đã bàn.” Không có ngữ cảnh trước. | Hỏi làm rõ, không đề xuất hành động suy đoán. |
+
+Chấm riêng đúng nghĩa, chất lượng tiêu đề, bảo toàn thông tin, đúng người/hạn,
+bằng chứng nguồn, số việc thiếu căn cứ và việc proposal vẫn đi qua F07/F06.
+Ghi model và phiên bản prompt. Kết quả scripted/mock chỉ xác nhận đường dữ liệu.
 
 ## Giả định
 

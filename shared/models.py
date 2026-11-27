@@ -269,8 +269,12 @@ class PermissionSnapshot(UtcModel):
     policy_version: NonEmptyStr
 
 class Approval(UtcModel):
-    """reviewed_payload_hash: APPROVE = hash của revision được duyệt; REJECT = hash bị từ chối;
-    EDIT = hash TRƯỚC khi sửa (payload mới có revision+1 và hash mới). Chỉ APPROVE được consume."""
+    """Quyết định xét duyệt cuối cho MỘT action: reviewed_payload_hash = hash của revision được duyệt (APPROVE) hoặc
+    bị từ chối (REJECT). Chỉ APPROVE được consume (F08).
+
+    EDIT không phải quyết định và KHÔNG tạo Approval: F06 áp bản sửa ngay trong review (revision+1, hash mới, F07 kiểm
+    tra), ghi lịch sử chỉnh sửa riêng; action vẫn chờ duyệt đúng revision mới. Sửa sau duyệt đặt invalidated_at cho
+    APPROVE của revision cũ (§6.1, §6.3). Giá trị decision=EDIT chỉ còn trong dữ liệu ghi theo ngữ nghĩa cũ."""
     approval_id: InternalID
     review_request_id: InternalID
     submission_id: NonEmptyStr
@@ -313,12 +317,18 @@ class Execution(UtcModel):
     attempt_id: InternalID
     status: ExecutionAttemptStatus
     request_fingerprint: NonEmptyStr
+    adapter: Literal['plane-rest-v1', 'mock-write', 'ui-mock'] | None = None
     steps: list[ExecutionStep] = Field(default_factory=list)
     plane_work_item_id: PlaneWorkItemID | None = None
     readback: ReadbackResult | None = None
     error_code: ErrorCode | None = None
     started_at: UtcDatetime
     finished_at: UtcDatetime | None = None
+
+    @property
+    def execution_mode(self) -> str:
+        return execution_mode_for_adapter(self.adapter)
+
     @model_validator(mode='after')
     def consistent(self):
         st = {s.status for s in self.steps}
@@ -327,6 +337,14 @@ class Execution(UtcModel):
         if self.finished_at is not None and self.finished_at < self.started_at: raise ValueError('finished_at before started_at')
         if self.status == ExecutionAttemptStatus.EXECUTING and self.finished_at is not None: raise ValueError('EXECUTING attempt cannot have finished_at')
         return self
+
+
+def execution_mode_for_adapter(adapter: object) -> str:
+    if adapter == 'plane-rest-v1':
+        return 'LIVE'
+    if adapter in ('mock-write', 'ui-mock', 'MOCK'):
+        return 'MOCK'
+    return 'UNKNOWN'
 
 
 # ----------------------------------------------------------------------------- F03
@@ -667,7 +685,7 @@ class ToolBudget(StrictModel):
     Chỉ đếm validate_proposal fail; không đếm user REJECT, lỗi mạng/READ, hay fail ở revalidate sau duyệt."""
     run_id: InternalID
     max_tool_calls: int = Field(default=15, ge=1)
-    max_run_seconds: int = Field(default=60, ge=1)
+    max_run_seconds: int = Field(default=120, ge=1)  # P6 (duyệt 2026-11-25): 60 → 120; F03 vẫn ngoài ngân sách này
     used_tool_calls: int = Field(default=0, ge=0)
     max_validator_rejects: int = Field(default=3, ge=1)
     validator_reject_count: int = Field(default=0, ge=0)

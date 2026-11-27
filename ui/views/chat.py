@@ -14,8 +14,11 @@ Card dựng từ dữ liệu có cấu trúc (ActionView + trace `f06.review`), 
 """
 from __future__ import annotations
 
+import re
+
 import streamlit as st
 
+from shared.models import ActionStatus
 from ui.demo_backend import ActionView, BackendError
 from ui.views import common, layout
 from ui.views import ui_kit as ui
@@ -33,11 +36,16 @@ AGENT_EXAMPLES = [
     'Mục tiêu: hệ thống có giám sát lỗi production trước khi demo',
     'Biên bản họp 23/11\n1. Chốt: An hoàn thiện Dashboard trước 28/11.\n2. Đã thống nhất: viết tài liệu staging.',
 ]
-PROMPT_NEW = 'Nhập yêu cầu, mục tiêu hoặc dán biên bản họp — Agent tự nhận diện'
+PROMPT_NEW = 'Nhập yêu cầu, mục tiêu hoặc dán biên bản họp'
 PROMPT_REPLY = 'Trả lời câu hỏi của Agent (muốn gửi yêu cầu mới: bấm “Hủy câu hỏi”)'
 CHAT_PROPOSALS_SHOWN = 3          # số Proposal Summary Card trong khu vực chat (còn lại xem ở Phê duyệt)
-LONG_REPLY = 240                  # phản hồi Agent dài hơn → hiện đoạn đầu, nguyên văn trong expander
+LONG_REPLY = 240                  # tương thích consumer cũ; UI không còn cắt phản hồi theo ký tự
 VIEW_LABEL = 'Xem đề xuất'
+EMPTY_SUGGESTIONS = [
+    'Lập kế hoạch dự án từ mục tiêu của tôi',
+    'Xử lý biên bản họp và đề xuất công việc',
+    'Tìm người phù hợp cho công việc',
+]
 
 
 def chat_proposal_ids(res, actor) -> list[str]:
@@ -89,9 +97,10 @@ def _answer(backend, value: str) -> None:
 def _capability_note() -> None:
     """Thông tin (không phải lựa chọn): người dùng không phải chọn chức năng trước khi gửi."""
     if common.backend_mode() == 'agent':
-        ui.html(ui.note('<b>Một ô chat cho mọi yêu cầu.</b> Agent tự nhận diện: tạo một việc, mục tiêu cần phân rã '
-                        '(Goal-to-Work), biên bản họp (Meeting-to-Work — nhiều đề xuất trong một lô) hoặc câu hỏi về dữ '
-                        'liệu dự án. Mọi đề xuất qua F07 và phê duyệt từng action trước khi ghi.', 'info', 'info'))
+        ui.html(ui.note('<b>Một ô chat cho mọi yêu cầu.</b> TaskMate AI tự nhận diện: tạo một việc, mục tiêu cần phân '
+                        'rã thành công việc, biên bản họp (nhiều đề xuất trong một nhóm) hoặc câu hỏi về dữ liệu dự án. '
+                        'Mọi đề xuất đều qua kiểm tra an toàn và cần được phê duyệt trước khi ghi lên Plane.',
+                        'info', 'info'))
         return
     ui.html(ui.note('<b>Bản demo (Agent mock theo luật).</b> Chỉ xử lý tạo một việc và câu hỏi chỉ đọc; Goal-to-Work '
                     'và biên bản họp mới cần Agent thật (LangGraph). Sandbox có sẵn một lô F02 mẫu ở trang Phê duyệt.',
@@ -99,20 +108,71 @@ def _capability_note() -> None:
 
 
 def _render_message(m: dict) -> None:
-    """Hội thoại thông thường. Phản hồi dài của Agent: hiện đoạn đầu + nguyên văn trong expander (chỉ cắt theo độ dài,
-    không diễn giải nội dung). Mọi chữ đều escape (common.md)."""
+    """Hiển thị hội thoại; không cắt phản hồi nghiệp vụ theo giới hạn ký tự tùy ý.
+
+    Tin nhắn của trợ lý: chỉ diễn đạt lại các câu TRẠNG THÁI do hệ thống dựng (tiền tố, mã dừng) bằng ngôn ngữ nghiệp
+    vụ; câu trả lời của Agent giữ nguyên văn. Nguyên văn kỹ thuật vẫn xem được trong mục chẩn đoán (không bị che)."""
     content = m['content']
+    if m['role'] == 'ASSISTANT':
+        content, _ = common.agent_message(content)
     with st.chat_message(_ROLE.get(m['role'], 'assistant')):
-        if m['role'] != 'ASSISTANT' or len(content) <= LONG_REPLY:
-            st.markdown(common.md(content))
-            return
-        st.markdown(common.md(content[:LONG_REPLY].rstrip()) + ' …')
-        with st.expander('Nguyên văn phản hồi của Agent', icon=':material/notes:'):
-            st.markdown(common.md(content))
+        st.markdown(common.md(content))
+        if m.get('recommendation'):
+            _render_read_only_recommendation(m['recommendation'])
+
+
+def _render_read_only_recommendation(view: dict) -> None:
+    """Chi trinh bay du lieu F03 da validate; khong suy dien/rank lai va khong hien UUID noi bo."""
+    rec = view.get('recommendation') or {}
+    st.markdown('#### Gợi ý người thực hiện')
+    for candidate in rec.get('candidates') or []:
+        rank = candidate.get('rank')
+        name = candidate.get('display_name') or 'Thành viên'
+        fit = common.f03_fit_label(candidate.get('fit_level'))
+        with st.expander(f'#{rank} · {name} — {fit}', expanded=rank == 1):
+            # Cùng một hàm dựng nội dung với Phê duyệt / Chi tiết đề xuất; Chat không hiện ID nội bộ.
+            ui.html(common.f03_candidate_body_html(candidate, show_ids=False))
+    if rec.get('data_complete') is False:
+        st.warning('Dữ liệu gợi ý chưa đầy đủ. Hãy xác minh trước khi giao việc.')
+
+
+_SUMMARY_DESC_MAX = 320
+_UUID = re.compile(r'\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', re.I)
+
+
+def _clip(text: str, limit: int) -> str:
+    text = ' '.join(text.split())
+    return text if len(text) <= limit else text[:limit].rstrip() + '…'
+
+
+def _business_lines(av: ActionView) -> str:
+    """Nội dung nghiệp vụ THẬT của đề xuất (mô tả, căn cứ, người phụ trách / gợi ý) — HTML đã escape.
+
+    Chỉ dùng dữ liệu Agent đã tạo và đã qua kiểm tra (payload, evidence excerpt, Recommendation đã xác minh). Không suy
+    diễn thêm, không dùng ghi chú nội bộ của Agent."""
+    a, p = av.action, av.action.payload
+    rows = []
+    desc = getattr(p, 'description', None)
+    if desc:
+        rows.append(f'<div class="tm-cell-muted">{ui.esc(_clip(desc, _SUMMARY_DESC_MAX))}</div>')
+    basis = [ev.excerpt for ev in a.evidence_refs if ev.excerpt]
+    if basis:
+        rows.append(f'<div class="tm-cell-muted"><b>Căn cứ:</b> {ui.esc(_clip(basis[0], 200))}</div>')
+    if av.assignee_names:
+        rows.append(f'<div class="tm-cell-muted"><b>Người phụ trách:</b> {ui.esc(", ".join(av.assignee_names))}</div>')
+    elif av.recommendation is not None and av.recommendation.verified and av.recommendation.recommendation.candidates:
+        top = min(av.recommendation.recommendation.candidates, key=lambda c: c.rank)
+        fit = common.FIT_LABEL.get(top.fit_level.value, '')
+        why = f' — {_clip(_UUID.sub("thành viên", top.rationale), 180)}' if top.rationale else ''
+        rows.append(f'<div class="tm-cell-muted"><b>Gợi ý người phụ trách:</b> {ui.esc(top.display_name)} '
+                    f'({ui.esc(fit)}){ui.esc(why)}. Bạn chọn người khi phê duyệt.</div>')
+    else:
+        rows.append('<div class="tm-cell-muted"><b>Người phụ trách:</b> chưa phân công — chọn khi phê duyệt.</div>')
+    return ''.join(rows)
 
 
 def _summary_card(av: ActionView) -> None:
-    """Proposal Summary Card: tên công việc, loại thao tác, trạng thái dễ hiểu, nút “Xem đề xuất”."""
+    """Proposal Summary Card: tên công việc, loại thao tác, trạng thái dễ hiểu, nội dung nghiệp vụ, nút “Xem đề xuất”."""
     a = av.action
     op = a.operation.value
     with ui.card(f'ws_sum_{a.action_id}'):
@@ -121,7 +181,7 @@ def _summary_card(av: ActionView) -> None:
             ui.html(f'<div class="tm-sum"><span class="tm-sum__icon">{ui.icon("sparkles", size=18)}</span>'
                     f'<div class="tm-sum__body"><div class="tm-sum__title">{ui.esc(common.action_title(av))}</div>'
                     f'<div class="tm-proposal__meta">{ui.badge(common.OP_LABEL.get(op, op), "blue", title=op)}'
-                    f'{common.status_label_badge(a.status)}</div></div></div>')
+                    f'{common.status_label_badge(a.status)}</div>{_business_lines(av)}</div></div>')
         with btn:
             if st.button(VIEW_LABEL, key=f'tm_ws_view_{a.action_id}', type='primary', width='stretch',
                          icon=':material/arrow_forward:', icon_position='right'):
@@ -148,11 +208,73 @@ def _chat_proposals(backend, actor) -> None:
         return
     if not total:
         return
-    ui.html(f'<div class="tm-section-label">Đề xuất từ hội thoại ({total})</div>')
+    ui.html(f'<div class="tm-section-label">Các công việc đề xuất ({total})</div>')
     for av in found[:CHAT_PROPOSALS_SHOWN]:
         _summary_card(av)
     if total > CHAT_PROPOSALS_SHOWN:
         st.caption(f'Hiển thị {CHAT_PROPOSALS_SHOWN}/{total} đề xuất mới nhất — xem tất cả ở trang Phê duyệt.')
+    waiting = sum(1 for av in found if av.action.status == ActionStatus.PENDING_REVIEW)
+    if waiting:   # Bước tiếp theo — tách khỏi nội dung nghiệp vụ, dựng từ trạng thái thật
+        ui.html(ui.note(f'<b>Bước tiếp theo:</b> {waiting} đề xuất đang chờ bạn xem xét ở trang Phê duyệt. '
+                        'Chưa có thay đổi nào trên Plane.', 'info', 'info'))
+
+
+CONTEXT_COMMANDS = [
+    'Tóm tắt các Work Item còn lại trong dự án',
+    'Cho tôi xem các task sắp đến hạn',
+    'Ai đang có nhiều việc nhất trong dự án?',
+]
+
+
+def _fill_prompt(text: str) -> None:
+    """Đưa câu lệnh vào ô nhập (người dùng vẫn tự bấm gửi) — không tự gửi thay người dùng."""
+    st.session_state['tm_ws_chat_input'] = text
+
+
+def _chips() -> None:
+    with st.container(key='tm_chips'):
+        cols = st.columns(len(CONTEXT_COMMANDS), gap='small')
+        for i, (col, text) in enumerate(zip(cols, CONTEXT_COMMANDS)):
+            col.button(text, key=f'tm_chip_{i}', width='stretch', on_click=_fill_prompt, args=(text,))
+
+
+def _context_panel(backend) -> None:
+    """Cột ngữ cảnh (bố cục redesign) — CHỈ ĐỌC dữ liệu đã có (thẻ đề xuất của hội thoại, không đọc Plane thêm).
+    Không có nút Duyệt / Từ chối / Sửa: quyết định chỉ thực hiện ở Phê duyệt / Chi tiết đề xuất."""
+    session_views = getattr(backend, 'session_proposal_views', None)
+    proposals = []
+    if callable(session_views):
+        try:
+            proposals = session_views(common.token())
+        except BackendError as e:
+            common.handle_error(e)
+    chosen = next((av for av in proposals if av.action.status == ActionStatus.PENDING_REVIEW),
+                  proposals[0] if proposals else None)
+    from ui.components import ui_kit as kit
+    with kit.section_card('Đề xuất đang xem', key='ws_proposal_context'):
+        if chosen is None:
+            st.caption('Chưa có đề xuất nào trong cuộc trò chuyện này.')
+        else:
+            text, tone = common.action_state_text(chosen)
+            ui.html(f'<div class="tm-attn__name">{ui.esc(common.action_title(chosen))}</div>'
+                    f'<div class="tm-proposal__meta">{common.status_label_badge(chosen.action.status)}'
+                    f'{ui.badge("Cần vai trò " + chosen.required_role.value, "violet")}</div>'
+                    f'<div class="tm-cell-muted">{ui.esc(text)}</div>')
+            left, right = st.columns(2, gap='small')
+            if 'proposal' in common.pages() and left.button('Xem chi tiết', key='tm_ws_ctx_detail', width='stretch'):
+                common.open_proposal(chosen.action.action_id)
+            if 'review' in common.pages() and right.button('Đi tới Phê duyệt', key='tm_ws_ctx_review',
+                                                            type='primary', width='stretch'):
+                common.go('review')
+    with kit.section_card('Cycle', key='ws_sprint_context'):
+        cycle_id = getattr(chosen.action.payload, 'cycle_id', None) if chosen is not None else None
+        if cycle_id:
+            st.markdown(f'**{common.md_inline(chosen.cycle_name or "Chưa rõ tên Sprint")}**')
+        else:
+            st.markdown('Chưa chọn Cycle')
+    with kit.section_card('Lệnh gợi ý', key='ws_suggested_commands'):
+        for i, text in enumerate(CONTEXT_COMMANDS):
+            st.button(text, key=f'tm_ws_context_suggest_{i}', width='stretch', on_click=_fill_prompt, args=(text,))
 
 
 def _chat_panel(backend, actor) -> None:
@@ -162,19 +284,21 @@ def _chat_panel(backend, actor) -> None:
         common.handle_error(e)
         return
     with ui.card('ws_chat'):
-        ui.html(ui.card_head('Trò chuyện với Agent', 'bot',
-                             sub='Agent đọc dữ liệu dự án và lập đề xuất — mọi thay đổi chỉ thực hiện sau khi được '
-                                 'phê duyệt.'))
-        with st.container(height=460, border=False):
+        ui.html(ui.card_head('Trò chuyện với Agent', 'bot', sub='Đề xuất cần được phê duyệt trước khi ghi lên Plane.'))
+        with st.container(height=560, border=False, key='tm_ws_transcript'):
             if not messages:
-                ui.html(ui.empty('Chưa có tin nhắn', 'Thử một câu mẫu bên dưới, ví dụ “Tạo task …, ưu tiên cao”.'))
+                ui.html(ui.empty('Hôm nay bạn muốn làm gì?', ''))
+                cols = st.columns(3, gap='small')
+                for i, suggestion in enumerate(EMPTY_SUGGESTIONS):
+                    cols[i].button(suggestion, key=f'tm_ws_suggestion_{i}', width='stretch',
+                                   on_click=lambda value=suggestion: st.session_state.update(
+                                       tm_ws_chat_input=value))
             for m in messages:
                 _render_message(m)
+            _chat_proposals(backend, actor)
         pending = _render_clarification(backend)
-        _chat_proposals(backend, actor)
-        with st.expander('Câu mẫu để demo', icon=':material/lightbulb:'):
-            for ex in [*EXAMPLES, *(AGENT_EXAMPLES if common.backend_mode() == 'agent' else [])]:
-                st.code(ex, language=None)
+        if pending is None and messages:
+            _chips()
         # MỘT ô nhập duy nhất; không có mode/tab quyết định nghiệp vụ — Agent tự nhận diện. Mọi tin nhắn đi qua
         # backend.send_chat (đang có câu hỏi chờ → tiếp tục đúng thread đó; không → yêu cầu mới, thread mới).
         prompt = st.chat_input(PROMPT_REPLY if pending is not None else PROMPT_NEW, key='tm_ws_chat_input')
@@ -192,11 +316,66 @@ def _chat_panel(backend, actor) -> None:
         st.rerun()
 
 
+NEW_CONVERSATION_LABEL = 'Cuộc trò chuyện mới'
+
+
+def _new_conversation() -> None:
+    try:
+        common.get_backend().create_conversation(common.token())
+    except BackendError as e:
+        common.handle_error(e)
+
+
+def _conversation_subtitle(backend) -> str | None:
+    title_of = getattr(backend, 'current_conversation_title', None)
+    if not callable(title_of):
+        return None
+    try:
+        title = title_of(common.token())
+    except BackendError:
+        return None
+    return title or None
+
+
+def _conversation_switcher(backend) -> None:
+    """Danh sách hội thoại của bạn trong dự án này (redesign: quản lý phiên). Mở lại chỉ đọc lại transcript đã lưu."""
+    list_conversations = getattr(backend, 'list_conversations', None)
+    if not callable(list_conversations):
+        return
+    try:
+        items = list_conversations(common.token())
+    except BackendError as e:
+        common.handle_error(e)
+        return
+    if not items:
+        return
+    with st.expander(f'Các cuộc trò chuyện ({len(items)})', icon=':material/forum:'):
+        for c in items[:20]:
+            name, btn = st.columns([4, 1.3], vertical_alignment='center')
+            with name:
+                badge = ui.badge('Đang mở', 'green', dot=True) if c.is_active else ''
+                ui.html(f'<div class="tm-attn__name" title="{ui.esc(c.title)}">{ui.esc(c.title)}</div>'
+                        f'<div class="tm-attn__sub">{c.message_count} tin nhắn · '
+                        f'{ui.esc(ui.rel_time(c.updated_at))} {badge}</div>')
+            with btn:
+                if not c.is_active and st.button('Mở lại', key=f'tm_conv_open_{c.conversation_id}', type='tertiary'):
+                    common.open_conversation(c.conversation_id)
+
+
 def render() -> None:
-    actor = common.require_actor()
+    actor = common.require_project()
     backend = common.get_backend()
-    layout.page_header(actor, 'AI Workspace',
-                       'Trò chuyện với Agent để lập đề xuất Work Item. Mọi thay đổi chỉ được thực hiện sau khi phê duyệt.')
-    _capability_note()
+    actions = []
+    if callable(getattr(backend, 'create_conversation', None)):
+        actions.append({'label': NEW_CONVERSATION_LABEL, 'key': 'tm_ws_new', 'type': 'primary', 'icon': 'add',
+                        'on_click': _new_conversation})
+    if 'history' in common.pages():
+        actions.append({'label': 'Lịch sử', 'key': 'tm_ws_history', 'page': 'history', 'icon': 'history'})
+    layout.page_header(actor, 'AI Workspace', _conversation_subtitle(backend), icon_name='bot', actions=actions)
+    _conversation_switcher(backend)
     with st.container(key='tm_ws_main'):
-        _chat_panel(backend, actor)
+        chat_col, context_col = st.columns([2, 1], gap='large')
+        with chat_col:
+            _chat_panel(backend, actor)
+        with context_col:
+            _context_panel(backend)

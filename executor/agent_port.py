@@ -4,8 +4,8 @@
 cấu trúc (structural typing — không import agent/), bọc `executor.service.execute_approved_action`:
 
 1. Dependency contract của F08 (service.py §1): lưu action (APPROVED) + Approval vào ExecutorStore trước khi gọi.
-2. `revalidate_fn` BẮT BUỘC là F07 production, được TIÊM vào (`revalidate(action, approval, actor=..., now=...)`,
-   vd. runtime.F07ApprovalRevalidator.revalidate_approved_action) — executor/ không import validator/agent.
+2. Agent đã chạy F07 production ngay trước khi claim và truyền `validation` qua port. Adapter chuyển đúng
+   kết quả bất biến đó cho service (service vẫn kiểm tra action/revision/passed/errors), không đọc Plane lần hai.
 3. Kết quả không phải EXECUTED (REJECTED / DUPLICATE / INVALIDATED / BLOCKED: chưa ghi gì) → ném F08NotExecuted.
    ExecutorPort chỉ trả được Execution, nên graph Agent coi đó là UNKNOWN_RESULT (fail-safe: claim giữ STARTED,
    không retry, cần đối soát); kết quả thật nằm ở `F08NotExecuted.outcome` và ExecutorStore.
@@ -56,9 +56,12 @@ class F08Executor:
                                 actor: Any, now: datetime) -> Execution:
         self.store.save_action(action)
         self.store.save_approval(approval)
+        # `validation` là kết quả F07 production do graph vừa thực hiện cho chính approval này. Trước đây
+        # adapter bỏ qua nó và gọi F07 lần hai; hai snapshot liền nhau có thể khác completeness, làm
+        # approval hợp lệ bị INVALIDATED. Service vẫn fail-closed bằng baseline và _validate_f07_result.
         outcome = execute_approved_action(
             action, approval, store=self.store, write_adapter=self._write, read_adapter=self._read,
-            revalidate_fn=lambda a, p: self._revalidate(a, p, actor=actor, now=self._now()), clock=self._now)
+            revalidate_fn=lambda _a, _p: validation, clock=self._now)
         self.outcomes.append(outcome)
         if outcome.kind == 'EXECUTED' and outcome.execution is not None:
             return outcome.execution

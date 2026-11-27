@@ -30,8 +30,8 @@ SERVER_SESSION = 'server_session'
 # Plane: 20 = Admin, 15 = Member, 10 = Viewer (bản cũ), 5 = Guest. Viewer coi như guest (chỉ đọc).
 _PLANE_ROLE_ALIASES: dict[str, PlaneRole] = {
     'admin': 'admin', '20': 'admin', 'owner': 'admin',
-    'member': 'member', '15': 'member',
-    'viewer': 'guest', '10': 'guest', 'guest': 'guest', '5': 'guest',
+    'member': 'member', '15': 'member', 'contributor': 'member',
+    'viewer': 'guest', '10': 'guest', 'guest': 'guest', '5': 'guest', 'commenter': 'guest',
 }
 
 

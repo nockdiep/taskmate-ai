@@ -15,6 +15,8 @@ import re
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from plane.rest_read import get_page
+
 if TYPE_CHECKING:
     import httpx
 
@@ -48,7 +50,7 @@ class CloudWorkItemList:
             async with httpx.AsyncClient(headers={'X-Api-Key': self._key}, follow_redirects=False,
                                          transport=self._transport, timeout=5.0) as client:
                 for _ in range(MAX_PAGES):
-                    response = await client.get(url, params=params)
+                    response = await get_page(client, url, params)
                     if response.status_code != 200:
                         return None
                     page = response.json()

@@ -48,7 +48,7 @@ SPACE = {'xs': '4px', 'sm': '8px', 'md': '16px', 'lg': '24px', 'xl': '32px'}
 # Màu biểu đồ trạng thái Work Item — theo ảnh reference (xanh đậm / tím / xanh nhạt / xám).
 CHART = ['#2F5BEA', '#8B5CF6', '#8FCBF7', '#C4B5FD', '#DADDE6', '#F5A524', '#1FA45B']
 
-FONT_STACK = ("'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif")
+FONT_STACK = ("'Be Vietnam Pro', 'Inter', sans-serif")
 
 # ----------------------------------------------------------------------------- CSS
 
@@ -69,22 +69,25 @@ CSS = f"""
 [data-testid="stMainBlockContainer"] {{ padding: 2rem 2.4rem 3rem; max-width: 1480px; }}
 /* Typography đồng bộ (đăng nhập + toàn app): một font family, cỡ chữ và line-height cơ sở cho mọi chữ.
    Icon Material và code giữ font riêng. */
-.stApp {{ font-family: var(--tm-font); font-size: 15px; line-height: 1.55; }}
+.stApp {{ font-family: var(--tm-font); font-size: 14px; line-height: 1.55; font-weight: 400; }}
 /* Chỉ phần tử chữ — KHÔNG áp lên span/div chung vì icon Material của Streamlit là span chứa tên ligature. */
 .stApp :is(p, li, label, input, textarea, td, th, dt, dd, h1, h2, h3, h4, h5) {{ font-family: var(--tm-font); }}
 .stApp .tm-mi {{ font-family: 'Material Symbols Rounded' !important; }}
 .stApp :is(code, pre, kbd, [data-testid="stCode"] *, [data-testid="stJson"] *) {{
   font-family: 'Source Code Pro', ui-monospace, SFMono-Regular, Consolas, monospace !important; }}
 .stApp p, .stApp li {{ color: var(--tm-text); line-height: 1.6; }}
-.stApp [data-testid="stMarkdownContainer"] p {{ font-size: 0.97rem; }}
-.stApp label p {{ font-weight: 500; font-size: 0.92rem; }}
+.stApp [data-testid="stMarkdownContainer"] p {{ font-size: 14px; }}
+.stApp label p {{ font-weight: 400; font-size: 14px; }}
+[data-testid="stSidebar"] :is(p, label),
+.stApp :is(button, input, textarea, select),
+table.tm-table {{ font-size: 14px !important; }}
 [data-testid="stHeaderActionElements"] {{ display: none; }}
-h1 {{ font-size: 1.9rem !important; font-weight: 800 !important; color: var(--tm-navy) !important;
+h1 {{ font-size: 22px !important; font-weight: 700 !important; color: var(--tm-navy) !important;
       letter-spacing: -0.02em; padding: 0 0 0.2rem !important; line-height: 1.25 !important; }}
 h2, h3, h4 {{ color: var(--tm-navy) !important; letter-spacing: -0.01em; font-weight: 700 !important; }}
 h3 {{ font-size: 1.15rem !important; }}
 h4 {{ font-size: 1.02rem !important; }}
-[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {{ color: var(--tm-muted) !important; }}
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {{ color: var(--tm-muted) !important; font-size: 12px !important; }}
 code {{ color: #4338CA !important; background: #EEF0FF !important; border-radius: 6px; padding: 0.05rem 0.35rem; }}
 
 /* ---------- sidebar ---------- */
@@ -130,7 +133,7 @@ code {{ color: #4338CA !important; background: #EEF0FF !important; border-radius
 .tm-side-user {{ display: flex; align-items: center; gap: 0.7rem; padding: 0.7rem 0.8rem; border-radius: 12px;
   background: rgba(255, 255, 255, 0.05); margin-bottom: 0.55rem; min-width: 0; overflow: hidden; }}
 .tm-side-user__text {{ min-width: 0; flex: 1; }}
-.tm-side-user__name, .tm-side-user__meta {{ white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+.tm-side-user__name, .tm-side-user__meta {{ white-space: normal; overflow-wrap: anywhere; }}
 .tm-side-user__name {{ color: #FFFFFF; font-weight: 600; font-size: 0.93rem; line-height: 1.3; }}
 .tm-side-user__meta {{ color: #A9ABCF; font-size: 0.78rem; line-height: 1.4; }}
 .st-key-tm_nav_parent [data-testid="stPageLink-NavLink"] {{
@@ -168,7 +171,7 @@ code {{ color: #4338CA !important; background: #EEF0FF !important; border-radius
 .st-key-tm_prop_body, .st-key-tm_ws_main {{ width: 100%; }}
 .tm-prop-title {{ font-size: 1.45rem; font-weight: 800; color: var(--tm-navy); letter-spacing: -0.01em; line-height: 1.3;
   margin: 0.6rem 0 0.8rem; overflow-wrap: anywhere; }}
-.tm-section-label {{ font-size: 0.82rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+.tm-section-label {{ font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase;
   color: var(--tm-muted); margin: 0.9rem 0 0.4rem; }}
 .tm-sum {{ display: flex; gap: 0.8rem; align-items: center; min-width: 0; padding-bottom: 0.35rem; }}
 .tm-proposal__meta {{ row-gap: 0.35rem; }}
@@ -190,6 +193,13 @@ code {{ color: #4338CA !important; background: #EEF0FF !important; border-radius
 [data-testid="stChatMessage"] {{ background: var(--tm-surface); border: 1px solid var(--tm-divider); border-radius: 16px;
   padding: 0.85rem 1rem; }}
 [data-testid="stChatInput"] {{ border-radius: 14px; }}
+.st-key-tm_ws_main [data-testid="stChatMessage"] p {{ font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }}
+.st-key-tm_ws_main [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {{
+  width: fit-content; max-width: 90%; margin-inline-start: auto; background: #EEF0FF; }}
+.st-key-tm_ws_main {{ max-width: 1080px; margin-inline: auto; }}
+.st-key-tm_ws_main [data-testid="stChatMessage"] {{ box-shadow: none; border-color: #E3E6F0; }}
+.stMain button:focus-visible, [data-testid="stSidebar"] a:focus-visible {{
+  outline: 2px solid var(--tm-indigo); outline-offset: 3px; }}
 
 /* ---------- button ---------- */
 [data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primaryFormSubmit"] {{
@@ -219,7 +229,7 @@ code {{ color: #4338CA !important; background: #EEF0FF !important; border-radius
 
 /* ---------- component HTML (ui_kit) ---------- */
 .tm-card-head {{ display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.35rem; }}
-.tm-card-title {{ display: flex; align-items: center; gap: 0.6rem; font-size: 1.16rem; font-weight: 700; color: var(--tm-navy); }}
+.tm-card-title {{ display: flex; align-items: center; gap: 0.6rem; font-size: 16px; font-weight: 600; color: var(--tm-navy); }}
 .tm-card-title svg {{ color: #3F4468; }}
 .tm-card-sub {{ color: var(--tm-muted); font-size: 0.85rem; margin: 0 0 0.6rem; }}
 
@@ -229,9 +239,9 @@ code {{ color: #4338CA !important; background: #EEF0FF !important; border-radius
 .tm-kpi--violet {{ background: linear-gradient(135deg, #F6F1FF 0%, #FFFFFF 70%); }}
 .tm-kpi--orange {{ background: linear-gradient(135deg, #FFF6EB 0%, #FFFFFF 70%); }}
 .tm-kpi--green {{ background: linear-gradient(135deg, #EEFAF3 0%, #FFFFFF 70%); }}
-.tm-kpi__head {{ display: flex; align-items: center; gap: 0.7rem; font-weight: 600; color: var(--tm-navy); font-size: 1.02rem; }}
+.tm-kpi__head {{ display: flex; align-items: center; gap: 0.7rem; font-weight: 600; color: var(--tm-navy); font-size: 14px; }}
 .tm-kpi__icon {{ width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; flex: none; }}
-.tm-kpi__value {{ font-size: 2.35rem; font-weight: 800; color: var(--tm-navy); letter-spacing: -0.02em;
+.tm-kpi__value {{ font-size: 28px; font-weight: 700; color: var(--tm-navy); letter-spacing: -0.02em;
   margin: 0.65rem 0 0.15rem; line-height: 1.1; }}
 .tm-kpi__meta {{ color: var(--tm-muted); font-size: 0.84rem; line-height: 1.45; }}
 .tm-kpi__meta b {{ font-weight: 600; }}
@@ -239,7 +249,7 @@ code {{ color: #4338CA !important; background: #EEF0FF !important; border-radius
 .tm-kpi__bar > span {{ display: block; height: 100%; border-radius: 99px; }}
 
 .tm-badge {{ display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.16rem 0.6rem; border-radius: 8px;
-  font-size: 0.78rem; font-weight: 600; letter-spacing: 0.01em; line-height: 1.5; white-space: nowrap; }}
+  font-size: 11px; font-weight: 600; letter-spacing: 0.01em; line-height: 1.5; white-space: nowrap; }}
 .tm-badge--blue {{ background: {_C['blue_bg']}; color: #2E5BD8; }}
 .tm-badge--violet {{ background: {_C['violet_bg']}; color: #6D3FE0; }}
 .tm-badge--orange {{ background: {_C['orange_bg']}; color: #C56A00; }}
@@ -323,6 +333,19 @@ table.tm-table tbody tr:hover td {{ background: #FAFAFE; }}
 .tm-status-row {{ display: flex; flex-wrap: wrap; gap: 0.5rem 1.4rem; font-size: 0.9rem; color: var(--tm-muted); }}
 .tm-status-row b {{ color: var(--tm-navy); font-weight: 600; }}
 
+/* ---------- KPI card tương tác: nút thật phủ toàn card (bấm chuột / Tab + Enter) ---------- */
+[class*="st-key-tm_kpi_card_"] {{ position: relative; gap: 0 !important; }}
+[class*="st-key-tm_kpi_card_"] [data-testid="stElementContainer"]:has([data-testid="stButton"]) {{
+  position: absolute; inset: 0; margin: 0; z-index: 2; }}
+[class*="st-key-tm_kpi_card_"] [data-testid="stButton"],
+[class*="st-key-tm_kpi_card_"] [data-testid="stButton"] button {{ width: 100%; height: 100%; }}
+[class*="st-key-tm_kpi_card_"] [data-testid="stButton"] button {{ opacity: 0; cursor: pointer; border: 0; }}
+[class*="st-key-tm_kpi_card_"] .tm-kpi {{ transition: box-shadow .15s ease, transform .15s ease, border-color .15s; }}
+[class*="st-key-tm_kpi_card_"]:hover .tm-kpi {{ box-shadow: 0 8px 22px rgba(47,91,234,.14); transform: translateY(-2px);
+  border-color: #C7D2FE; }}
+[class*="st-key-tm_kpi_card_"]:has(button:focus-visible) .tm-kpi {{ outline: 2px solid #2F5BEA; outline-offset: 2px; }}
+[class*="st-key-tm_kpi_card_"] .tm-kpi__head::after {{ content: '→'; margin-left: auto; color: #9095B0; font-weight: 600; }}
+
 /* ---------- responsive ---------- */
 @media (max-width: 1200px) {{
   [data-testid="stMainBlockContainer"] {{ padding: 1.6rem 1.5rem 2.5rem; }}
@@ -335,7 +358,7 @@ table.tm-table tbody tr:hover td {{ background: #FAFAFE; }}
   .st-key-tm_header [data-testid="stColumn"]:first-child {{ flex: 1 1 100% !important; min-width: 100% !important; }}
   .st-key-tm_kpi_row [data-testid="stHorizontalBlock"] {{ flex-wrap: wrap; }}
   .st-key-tm_kpi_row [data-testid="stColumn"] {{ flex: 1 1 calc(50% - 1rem) !important; min-width: calc(50% - 1rem) !important; }}
-  .tm-kpi__value {{ font-size: 2rem; }}
+  .tm-kpi__value {{ font-size: 28px; }}
 }}
 @media (max-width: 768px) {{
   [data-testid="stMainBlockContainer"] {{ padding: 1.1rem 0.9rem 2rem; }}

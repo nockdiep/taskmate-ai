@@ -149,6 +149,10 @@ def test_chat_runs_real_agent_and_f07_then_pending_review(backend):
     assert b.get_chat(tok)[-1]['role'] == 'ASSISTANT'
 
 
+# test_expiry_boundary_dashboard_history_and_restart: chuyển sang tests/test_ui_agent_backend_expiry.py (import
+# executor.run_approved chỉ được phép trong tests/ theo kiểm tra tĩnh G07).
+
+
 def test_owner_approval_goes_through_f06_and_stops_at_approved_without_f08(backend):
     b = backend(ScriptedLLM(list(F05_ROUTE), [F05]))
     tok, _ = _propose(b)
@@ -339,7 +343,9 @@ def test_slow_llm_error_past_budget_reports_limit_kind_not_bare_limit_reached(tm
     class SlowFailingLLM(ScriptedLLM):
         def route(self, context, *, timeout_s=None):
             self.contexts.append(context)
-            clock.advance(61.8)
+            # P6: ngân sách Agent theo ToolBudget (120s) — lời gọi chậm vượt ngân sách thêm 1.8s như trace gốc.
+            from shared.models import ToolBudget
+            clock.advance(ToolBudget.model_fields['max_run_seconds'].default + 1.8)
             raise LLMUnavailableError('Claude API lỗi: APITimeoutError (1 lần thử, 61.8s)')
 
     llm = SlowFailingLLM([])
@@ -519,6 +525,9 @@ def test_streamlit_pages_render_against_agent_backend(agent_ui):
     assert any('AGENT' in m.value for m in settings.markdown)
 
     review = _view('review', tok)
+    decision = review.radio(key=f'tm_decision_{aid}_1')
+    assert decision.value is None
+    decision.set_value(decision.options[0])
     next(btn for btn in review.button if btn.label == 'Gửi quyết định').click().run()
     assert not review.exception
     assert b.get_result_view(tok).find(aid).action.status == ActionStatus.APPROVED

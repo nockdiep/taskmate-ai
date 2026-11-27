@@ -331,6 +331,83 @@ def _render_chat() -> None:
     chat.render()
 
 
+def _render_review() -> None:
+    from ui.views import review
+    review.render()
+
+
+def test_review_batch_progress_waits_for_second_decision(agent_ui, monkeypatch):
+    from ui.views import common, review
+
+    agent_ui['llm'] = ScriptedLLM(list(F02_ROUTE), f02=[{'items': F02_LLM['items'][:2]}])
+    backend = common.get_backend()
+    token = backend.login_sandbox(OWNER, P)
+    backend.send_chat(token, meeting_text())
+    [group] = backend.get_review_view(token).groups
+    assert group.batch is not None and len(group.actions) == 2
+    first, second = [av.action for av in group.actions]
+    submit = backend.submit_review_decisions
+    submissions = []
+
+    def counted_submit(token, body):
+        submissions.append(body)
+        return submit(token, body)
+
+    def unexpected_chat(*args):
+        pytest.fail('Thao tác UI đã gọi lại Agent')
+
+    monkeypatch.setattr(backend, 'submit_review_decisions', counted_submit)
+    monkeypatch.setattr(backend, 'send_chat', unexpected_chat)
+    page = st_testing.AppTest.from_function(_render_review, default_timeout=30)
+    page.session_state[common.TOKEN_KEY] = token
+    page.run()
+    assert not page.exception
+    assert len(page.get('progress')) == 1
+
+    def decide(action, option):
+        key = f'tm_decision_{action.action_id}_{action.revision}'
+        widget = page.radio(key=key)
+        assert widget.value is None
+        widget.set_value(widget.options[option])
+        form_id = f'tm_decide_{action.action_id}_{action.revision}'
+        next(b for b in page.button if b.label == review.SUBMIT_LABEL and b.proto.form_id == form_id).click().run()
+        assert not page.exception
+
+    decide(first, 0)
+    assert page.get('progress')[0].proto.text == '1/2 công việc đã có quyết định'
+    assert any('Còn 1 công việc trong nhóm' in m.value for m in page.info)
+    assert all(not r.key.startswith(f'tm_decision_{first.action_id}_') for r in page.radio)
+    page.run()
+    assert len(submissions) == 1
+
+    app = st_testing.AppTest.from_file(APP, default_timeout=30)
+    app.session_state[common.TOKEN_KEY] = token
+    app.run()
+    app.button(key='tm_dash_review').click().run()
+    rr_id = group.review.review_request_id
+    app.button(key=f'tm_review_toggle_{rr_id}').click().run()
+    assert not any(b.key == f'tm_review_detail_{rr_id}_{first.action_id}' for b in app.button)
+    app.button(key=f'tm_review_toggle_{rr_id}').click().run()
+    app.button(key=f'tm_review_detail_{rr_id}_{first.action_id}').click().run()
+    assert app.query_params[common.PROPOSAL_PARAM] == first.action_id
+    app.button(key='tm_prop_back').click().run()
+    assert not app.exception
+    assert app.query_params['scope'] == 'pending'
+    assert app.button(key=f'tm_review_toggle_{rr_id}').label == 'Thu gọn nhóm'
+    assert app.get('progress')[0].proto.text == '1/2 công việc đã có quyết định'
+    assert len(submissions) == 1 and backend.get_result_view(token).plane_writes == []
+
+    decide(second, 1)
+    assert page.get('progress')[0].proto.text == '2/2 công việc đã có quyết định'
+    assert any(m.value == 'Đã hoàn tất xét duyệt' for m in page.info)
+    assert any(m.value.startswith('Đã duyệt — chờ hệ thống thực thi') for m in page.caption)   # chưa claim → không "đang thực thi"
+    result = backend.get_result_view(token)
+    assert result.find(first.action_id).execution is None
+    assert result.find(second.action_id).action.status == ActionStatus.REJECTED
+    assert result.plane_writes == []
+    assert len(submissions) == 2
+
+
 def test_workspace_has_one_chat_input_and_meeting_rerun_does_not_resubmit(agent_ui):
     from ui.views import common
     agent_ui['llm'] = ScriptedLLM(list(F02_ROUTE), f02=[F02_LLM])
@@ -347,7 +424,8 @@ def test_workspace_has_one_chat_input_and_meeting_rerun_does_not_resubmit(agent_
     assert len(view.chat_input) == 1 and len(view.text_area) == 0 and len(view.button_group) == 0  # không mode/tab/form
     view.chat_input[0].set_value(meeting_text()).run()
     assert not view.exception
-    assert any('Đã lập 3 đề xuất' in m.value for m in view.markdown)
+    assert any('đã lập 3 đề xuất' in m.value for m in view.markdown)      # câu trạng thái diễn đạt cho người dùng
+    assert not any('[Agent]' in m.value or 'F07 đạt' in m.value for m in view.markdown)
     view.run()                                                       # rerun: không gửi lại tin nhắn
     view.run()
     assert not view.exception

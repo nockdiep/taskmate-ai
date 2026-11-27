@@ -56,6 +56,7 @@ class SearchWorkItemsArgs(StrictModel):
     project_id: NonEmptyStr
     query: str | None = None
     page_cursor: str | None = None
+    view: Literal['table'] | None = Field(default=None, description='table = giữ nguyên nội dung từng trường, dùng chung tiêu đề cột cho cả trang.')
 
 
 class GetWorkItemArgs(StrictModel):
@@ -68,11 +69,12 @@ class RecommendAssigneesArgs(StrictModel):
     người dùng nêu (deterministic); action_id/request_id do Agent cấp — LLM không tự điền các trường này.
 
     title/description (tùy chọn, SPEC §4.5 "F03 cho từng action chưa có assignee"): bản nháp của MỘT hạng mục F01 CREATE
-    mà LLM sắp đề xuất (không có F05). Chỉ dùng khi phiên không có F05/F02; khi BUILD_PROPOSAL, guard đối chiếu
-    recommendation_id của hạng mục với đúng title đã dùng để gọi F03."""
+    hoặc MỘT action F02 đã trích xuất. Guard đối chiếu title/description với đúng hạng mục hiện hành."""
     project_id: NonEmptyStr
     title: str | None = Field(default=None, max_length=300)
     description: str | None = Field(default=None, max_length=2000)
+    candidate_member_ids: list[NonEmptyStr] | None = Field(default=None, min_length=1, max_length=25,
+        description='Chỉ so sánh những thành viên này. Dùng ID từ list_members. null = xét toàn project.')
 
 
 @dataclass(frozen=True)
@@ -95,8 +97,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         ToolSpec('list_labels', ProjectPageArgs, 'plane', 'Label của project.'),
         ToolSpec('list_states', ProjectPageArgs, 'plane', 'State của project.'),
         ToolSpec('recommend_assignees', RecommendAssigneesArgs, 'f03',
-                 'F03: gợi ý tối đa 3 người cho Work Item đang soạn (kết quả F05), hoặc cho MỘT hạng mục F01 CREATE '
-                 '(truyền title/description của hạng mục). Không tự giao việc.',
+                 'F03: gợi ý tối đa 3 người cho Work Item đang soạn (kết quả F05), MỘT hạng mục F01 CREATE, hoặc MỘT '
+                 'action F02 chưa có người phụ trách (truyền title/description). Không tự giao việc.',
                  counts_agent_time=False),
     )
 }
@@ -112,6 +114,14 @@ def tool_catalog() -> list[dict[str, Any]]:
 
 
 def args_key(tool_name: str, args: dict[str, Any]) -> str:
+    if tool_name == 'search_work_items':
+        args = {k: v for k, v in args.items() if k != 'view'}  # presentation does not change the query
+    if tool_name == 'recommend_assignees':
+        # A shortlist is unordered. Preserve keys from checkpoints predating this optional argument.
+        args = dict(args)
+        scope = args.pop('candidate_member_ids', None)
+        if scope:
+            args['candidate_member_ids'] = sorted(set(scope))
     return tool_name + ':' + json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
 
 
@@ -141,6 +151,9 @@ class DispatchOutcome:
     attempts: list[AttemptRecord] = field(default_factory=list)
     agent_time_ms: int = 0
     excluded_time_s: float = 0.0
+    diagnostic: dict[str, Any] | None = None
+    """Chẩn đoán AN TOÀN của lời gọi F03 (recommender có `pop_diagnostic`, đã lọc whitelist ở f03.agent_adapter).
+    Lưu vào trace agent.tool.result và ContractError.details khi F03 lỗi; không đưa vào ngữ cảnh LLM."""
 
 
 class DispatchRequest(BaseModel):
@@ -150,6 +163,8 @@ class DispatchRequest(BaseModel):
     call_id: str
     remaining_agent_ms: int
     tool_calls_exhausted: bool
+    cache_scope: str | None = None
+    """Phạm vi cache đọc Plane của F03 (run + actor), chỉ truyền cho recommender có `recommend_assignees_scoped`."""
 
 
 def _error_result(tool_name: str, call_id: str, code: ErrorCode, now: datetime) -> ToolResult[Any]:
@@ -261,6 +276,10 @@ class ToolDispatcher:
             return DispatchOutcome(req.tool_name, None, counted=False, rejected_reason='AGENT_TIME_EXHAUSTED')
         if spec.target == 'f03' and (self._recommender is None or build_f03_input is None):
             return DispatchOutcome(req.tool_name, None, counted=False, rejected_reason='F03_UNAVAILABLE: chưa nối RecommenderPort')
+        if isinstance(args, RecommendAssigneesArgs) and args.candidate_member_ids and not callable(
+                getattr(self._recommender, 'recommend_assignees_for_members', None)):
+            return DispatchOutcome(req.tool_name, None, counted=False,
+                                   rejected_reason='F03_SCOPE_UNAVAILABLE: chưa thể so sánh đúng nhóm đã chọn')
 
         f03_input = build_f03_input(args) if spec.target == 'f03' else None
         outcome = DispatchOutcome(req.tool_name, req.call_id, counted=True, args=args.model_dump(mode='json'))
@@ -282,17 +301,17 @@ class ToolDispatcher:
                 timeout_s = f03_deadline - self._clock.monotonic()  # F03: phần ngân sách riêng còn lại
                 if timeout_s <= 0:
                     break
-            call: Callable[[], Any] = self._bind(spec, args, req.session_user_id, f03_input, timeout_s)
+            call: Callable[[], Any] = self._bind(spec, args, req.session_user_id, f03_input, timeout_s,
+                                                 cache_scope=req.cache_scope)
             t0 = self._clock.monotonic()
-            result = self._attempt(call, spec, req.call_id, timeout_s)
+            result, abandoned, saturated = self._attempt(call, spec, req.call_id, timeout_s)
             dt = self._clock.monotonic() - t0
             if spec.counts_agent_time:
                 agent_ms += int(round(dt * 1000))
             else:
                 excluded_s += dt
             outcome.attempts.append(AttemptRecord(attempt_no, result.status, result.error_code.value if result.error_code else None,
-                                                  int(round(dt * 1000)), abandoned=self._last_abandoned,
-                                                  saturated=self._last_saturated))
+                                                  int(round(dt * 1000)), abandoned=abandoned, saturated=saturated))
             if spec.counts_agent_time:
                 budget_left_ms = req.remaining_agent_ms - agent_ms
             else:
@@ -307,10 +326,34 @@ class ToolDispatcher:
                 agent_ms += int(round(slept * 1000))
             else:
                 excluded_s += slept  # backoff của F03 trừ vào ngân sách F03, không vào thời gian Agent
+        if (result is not None and isinstance(args, RecommendAssigneesArgs) and args.candidate_member_ids
+                and isinstance(result.data, Recommendation)
+                and any(c.member_id not in set(args.candidate_member_ids) for c in result.data.candidates)):
+            # Boundary check: a recommender that ignored the requested comparison group must not reach the user.
+            # Reject (no silent filtering) — same path as an invalid F03 output.
+            result = _error_result(spec.name, req.call_id, ErrorCode.VALIDATION_FAILED, self._clock.now()).model_copy(
+                update={'provenance': 'f03.scope'})
         outcome.result = result
         outcome.agent_time_ms = agent_ms
         outcome.excluded_time_s = excluded_s
+        if f03_input is not None:
+            outcome.diagnostic = self._f03_diagnostic(getattr(f03_input, 'request_id', None))
+            if result is not None and result.provenance == 'f03.scope':
+                outcome.diagnostic = {**(outcome.diagnostic or {}), 'stage': 'agent_scope_check',
+                                      'reason_code': 'candidate_outside_requested_scope'}
         return outcome
+
+    def _f03_diagnostic(self, request_id: str | None) -> dict[str, Any] | None:
+        """Lấy chẩn đoán của lời gọi F03 nếu recommender hỗ trợ (tùy chọn, không thuộc RecommenderPort). Lỗi khi lấy
+        chẩn đoán không bao giờ làm hỏng lời gọi tool."""
+        pop = getattr(self._recommender, 'pop_diagnostic', None)
+        if not request_id or not callable(pop):
+            return None
+        try:
+            value = pop(request_id)
+        except Exception:  # noqa: BLE001
+            return None
+        return dict(value) if isinstance(value, dict) else None
 
     # -- nội bộ
 
@@ -323,35 +366,39 @@ class ToolDispatcher:
             return False
         return remaining_ms > int(self._backoff_s * 1000)
 
-    def _attempt(self, call: Callable[[], Any], spec: ToolSpec, call_id: str, timeout_s: float) -> ToolResult[Any]:
-        self._last_abandoned = False
-        self._last_saturated = False
+    def _attempt(self, call: Callable[[], Any], spec: ToolSpec, call_id: str,
+                 timeout_s: float) -> tuple[ToolResult[Any], bool, bool]:
         try:
             raw = self.runner.run(call, timeout_s)
         except AdapterSaturated:
-            self._last_saturated = True
-            return _error_result(spec.name, call_id, ErrorCode.UPSTREAM_ERROR, self._clock.now())
+            return _error_result(spec.name, call_id, ErrorCode.UPSTREAM_ERROR, self._clock.now()), False, True
         except concurrent.futures.TimeoutError:
-            self._last_abandoned = True
-            return _error_result(spec.name, call_id, ErrorCode.TIMEOUT, self._clock.now())
+            return _error_result(spec.name, call_id, ErrorCode.TIMEOUT, self._clock.now()), True, False
         except Exception:  # noqa: BLE001 — lỗi lạ từ adapter không được làm sập run
-            return _error_result(spec.name, call_id, ErrorCode.UPSTREAM_ERROR, self._clock.now())
+            return _error_result(spec.name, call_id, ErrorCode.UPSTREAM_ERROR, self._clock.now()), False, False
         if not isinstance(raw, ToolResult):
-            return _error_result(spec.name, call_id, ErrorCode.UPSTREAM_ERROR, self._clock.now())
+            return _error_result(spec.name, call_id, ErrorCode.UPSTREAM_ERROR, self._clock.now()), False, False
         # Gắn đúng tool_name/call_id của lời gọi logic (adapter không tự sinh định danh trace).
-        return raw.model_copy(update={'tool_name': spec.name, 'call_id': call_id})
+        return raw.model_copy(update={'tool_name': spec.name, 'call_id': call_id}), False, False
 
-    def _bind(self, spec: ToolSpec, args: StrictModel, actor_scope: str, f03_input: Any, timeout_s: float) -> Callable[[], Any]:
+    def _bind(self, spec: ToolSpec, args: StrictModel, actor_scope: str, f03_input: Any, timeout_s: float,
+              *, cache_scope: str | None = None) -> Callable[[], Any]:
         p = self._plane
         t = timeout_s
         if spec.name == 'list_projects':
             return lambda: p.list_projects(actor_scope=actor_scope, page_cursor=args.page_cursor, timeout_s=t)
         if spec.name == 'list_members':
             return lambda: p.list_members(project_id=args.project_id, page_cursor=args.page_cursor, timeout_s=t)
-        if spec.name == 'search_work_items':
-            return lambda: p.search_work_items(project_id=args.project_id, query=args.query, page_cursor=args.page_cursor, timeout_s=t)
-        if spec.name == 'get_work_item':
-            return lambda: p.get_work_item(project_id=args.project_id, work_item_id=args.work_item_id, timeout_s=t)
+        if spec.name in ('search_work_items', 'get_work_item'):
+            method = getattr(p, spec.name)
+            kwargs = args.model_dump(exclude={'view'})
+            scope_context = getattr(p, 'read_snapshot_scope', None)
+            def read_items():
+                if cache_scope and callable(scope_context):
+                    with scope_context(cache_scope):
+                        return method(**kwargs, timeout_s=t)
+                return method(**kwargs, timeout_s=t)
+            return read_items
         if spec.name == 'list_cycles':
             return lambda: p.list_cycles(project_id=args.project_id, page_cursor=args.page_cursor, timeout_s=t)
         if spec.name == 'list_labels':
@@ -360,6 +407,12 @@ class ToolDispatcher:
             return lambda: p.list_states(project_id=args.project_id, page_cursor=args.page_cursor, timeout_s=t)
         if spec.name == 'recommend_assignees':
             r = self._recommender
+            if args.candidate_member_ids:
+                return lambda: r.recommend_assignees_for_members(
+                    f03_input, timeout_s=t, cache_scope=cache_scope, member_ids=frozenset(args.candidate_member_ids))
+            scoped = getattr(r, 'recommend_assignees_scoped', None)
+            if cache_scope and callable(scoped):   # tùy chọn, ngoài RecommenderPort (B1: cache trong cùng run+actor)
+                return lambda: scoped(f03_input, timeout_s=t, cache_scope=cache_scope)
             return lambda: r.recommend_assignees(f03_input, timeout_s=t)
         raise AssertionError(f'tool chưa được bind: {spec.name}')  # pragma: no cover
 
@@ -377,6 +430,8 @@ class ExtractedRecord:
 
 
 _UNTRUSTED_TEXT_LIMIT = 200
+_UNSEEN_IDS_SHOWN = 20   # số ID chưa thấy trọn nêu trong observation (phần còn lại: unseen_more)
+_FULL_TEXT_LIMIT = 4000  # per field upper bound when a whole list page fits observation_summary_max_chars
 
 
 def _clip(text: str | None, limit: int = _UNTRUSTED_TEXT_LIMIT) -> str | None:
@@ -393,6 +448,9 @@ def _work_item_business_fields(item: WorkItemSummary) -> dict[str, Any]:
         'priority': item.priority.value if item.priority is not None else None,
         'cycle_id': item.cycle_id,
         'label_ids': list(item.label_ids),
+        # Nhóm trạng thái Plane đã xác minh (StateGroup) do READ adapter map; None = nguồn không cung cấp. Không suy
+        # từ tên/ID state. Chỉ nói về trạng thái thực hiện của Work Item, không phải mức đáp ứng mục tiêu.
+        'state_group': item.state_group,
     }
 
 
@@ -421,7 +479,7 @@ def extract_records(result: ToolResult[Any]) -> list[ExtractedRecord]:
     return out
 
 
-def _summary_payload(result: ToolResult[Any]) -> tuple[dict[str, Any], bool]:
+def _summary_payload(result: ToolResult[Any], text_limit: int = _UNTRUSTED_TEXT_LIMIT) -> tuple[dict[str, Any], bool]:
     """(payload cho LLM, có trường văn bản nào bị cắt không). Bị cắt → LLM không thấy đủ nội dung để so trùng."""
     data = result.data
     payload: dict[str, Any] = {'status': result.status, 'read_complete': result.read_complete}
@@ -430,7 +488,7 @@ def _summary_payload(result: ToolResult[Any]) -> tuple[dict[str, Any], bool]:
         payload['error_code'] = result.error_code.value
     if isinstance(data, PaginatedResult):
         payload['next_cursor'] = data.next_cursor
-        views = [_item_view(i) for i in data.items]
+        views = [_item_view(i, text_limit) for i in data.items]
         payload['items'] = [v for v, _ in views]
         clipped = any(c for _, c in views)
         if clipped:
@@ -438,20 +496,28 @@ def _summary_payload(result: ToolResult[Any]) -> tuple[dict[str, Any], bool]:
     elif isinstance(data, Recommendation):
         payload['recommendation'] = {
             'recommendation_id': data.recommendation_id,
+            'project_id': data.project_id,
             'data_complete': data.data_complete,
+            'retrieval_complete': data.retrieval_coverage.read_complete,
             'limitations': data.limitations,
             'candidates': [{'member_id': c.member_id, 'display_name': c.display_name, 'rank': c.rank,
-                            'fit_level': c.fit_level.value} for c in data.candidates],
+                            'fit_level': c.fit_level.value, 'rationale': c.rationale,
+                            'workload': c.workload_snapshot.model_dump(mode='json'),
+                            'related_experience': c.related_experience,
+                            'evidence_work_item_ids': c.evidence_work_item_ids,
+                            'skill_evidence_refs': c.skill_evidence_refs,
+                            'gaps': c.gaps, 'limitations': c.limitations}
+                           for c in data.candidates],
         }
     elif data is not None:
-        view, clipped = _item_view(data)
+        view, clipped = _item_view(data, text_limit)
         payload['item'] = view
         if clipped:
             payload['clipped_fields'] = True
     return payload, clipped
 
 
-def _item_view(item: Any) -> tuple[dict[str, Any], bool]:
+def _item_view(item: Any, text_limit: int = _UNTRUSTED_TEXT_LIMIT) -> tuple[dict[str, Any], bool]:
     if isinstance(item, ProjectSummary):
         return {'project_id': item.project_id, 'name': item.name}, False
     if isinstance(item, MemberSummary):
@@ -459,8 +525,8 @@ def _item_view(item: Any) -> tuple[dict[str, Any], bool]:
                 'display_name': item.display_name, 'status': item.status, 'eligible': item.eligible}, False
     if isinstance(item, (WorkItemSummary, WorkItemDetail)):
         # title/description là nội dung từ Plane → dữ liệu không tin cậy (§7.2), cắt ngắn; bị cắt thì đánh dấu.
-        title, title_clipped = _clip(item.title), _clip(item.title) != item.title
-        desc, desc_clipped = _clip(item.description), _clip(item.description) != item.description
+        title, desc = _clip(item.title, text_limit), _clip(item.description, text_limit)
+        title_clipped, desc_clipped = title != item.title, desc != item.description
         return ({'work_item_id': item.work_item_id, 'title': title, 'description': desc,
                  'state_id': item.state_id, 'assignee_ids': list(item.assignee_ids),
                  **_work_item_business_fields(item)}, title_clipped or desc_clipped)
@@ -482,6 +548,33 @@ def _fit_summary(payload: dict[str, Any], max_chars: int) -> tuple[str, bool]:
     summary = _dumps(payload)
     if len(summary) <= max_chars:
         return summary, True
+    # Recommendation chi co toi da ba ung vien. Khong bo ca payload (va mat lien ket ung vien-bang chung)
+    # khi qua gioi han: cat cac truong text untrusted theo tung ung vien, giu nguyen ID/rank/ref va danh dau ro.
+    recommendation = payload.get('recommendation')
+    if isinstance(recommendation, dict) and isinstance(recommendation.get('candidates'), list):
+        compact = json.loads(json.dumps(payload, ensure_ascii=False, default=str))
+        for candidate in compact['recommendation']['candidates']:
+            candidate['rationale'] = _clip(str(candidate.get('rationale') or ''), 600)
+            for field in ('related_experience', 'gaps', 'limitations'):
+                candidate[field] = [_clip(str(value), 240) for value in candidate.get(field, [])[:8]]
+        compact['recommendation']['limitations'] = [
+            _clip(str(value), 240) for value in compact['recommendation'].get('limitations', [])[:8]
+        ]
+        compact['visible_complete'] = False
+        compact['clipped_fields'] = True
+        summary = _dumps(compact)
+        if len(summary) <= max_chars:
+            return summary, False
+        # Preserve identities, relative order and workload even when long evidence lists exceed the budget.
+        rec = compact['recommendation']
+        rec['limitations'] = rec['limitations'][:1]
+        rec['candidates'] = [
+            {k: c[k] for k in ('member_id', 'display_name', 'rank', 'fit_level', 'workload') if k in c}
+            for c in rec['candidates']
+        ]
+        summary = _dumps(compact)
+        if len(summary) <= max_chars:
+            return summary, False
     items = payload.get('items')
     if isinstance(items, list) and items:
         lo, hi = 0, len(items)  # tìm số item lớn nhất còn vừa
@@ -501,7 +594,7 @@ def _fit_summary(payload: dict[str, Any], max_chars: int) -> tuple[str, bool]:
     return _dumps(minimal), False
 
 
-def build_observation(result: ToolResult[Any], *, max_chars: int) -> tuple[ToolObservation, bool]:
+def build_observation(result: ToolResult[Any], *, max_chars: int, table: bool = False) -> tuple[ToolObservation, bool]:
     """D02: ToolResult (port) → ToolObservation (AgentState). Điểm chuyển đổi DUY NHẤT.
 
     Trả thêm visible_complete. Khi observation bị lược, complete của ToolObservation = False để LLM và
@@ -509,10 +602,48 @@ def build_observation(result: ToolResult[Any], *, max_chars: int) -> tuple[ToolO
     """
     records = extract_records(result)
     payload, clipped = _summary_payload(result)
+    if table and isinstance(result.data, PaginatedResult) and result.data.items:
+        # One header for the page. Never promote a clipped projection to complete.
+        full, _ = _summary_payload(result, text_limit=max_chars)
+        if not full.get('clipped_fields'):
+            views = full.pop('items')
+            columns = list(views[0])
+            packed = {**full, 'columns': columns, 'rows': [[row[k] for k in columns] for row in views]}
+            if len(json.dumps(packed, ensure_ascii=False, separators=(',', ':'))) <= max_chars:
+                payload, clipped = packed, False
+    if clipped and isinstance(result.data, (PaginatedResult, WorkItemSummary, WorkItemDetail)):
+        # Live F01 timeout: clipping every description >200 chars made a fully read list permanently "not visible",
+        # so re-reads could never satisfy the coverage guard. Show full text when the page still fits the SAME
+        # observation budget; otherwise keep the clipped, flagged view below (guard semantics unchanged).
+        full, full_clipped = _summary_payload(result, _FULL_TEXT_LIMIT)
+        if not full_clipped and len(_dumps(full)) <= max_chars:
+            payload, clipped = full, False
     if clipped:
         payload['visible_complete'] = False  # báo cho LLM: có title/description bị cắt, không đủ để kết luận "không trùng"
-    summary, fits = _fit_summary(payload, max_chars)
+    if 'columns' in payload:
+        summary, fits = json.dumps(payload, ensure_ascii=False, separators=(',', ':')), True
+    else:
+        summary, fits = _fit_summary(payload, max_chars)
     visible_complete = fits and not clipped
+    if not visible_complete and (unseen := unseen_work_item_ids(result, summary)):
+        # Nêu NGAY các Work Item LLM chưa thấy trọn (bị lược hoặc bị cắt) để LLM đọc bù bằng get_work_item trước khi
+        # đề xuất — không đợi guard F01 phủ quyết (live 01a217c6: chỉ đoán được mục bị lược, mất cả run). Chỉ dành
+        # đúng chỗ cho danh sách (ID dài nhất × số ID nêu) nên summary vẫn ≤ max_chars.
+        longest = max(len(i.work_item_id) for i in result.data.items)
+        for _ in range(4):
+            shown_n = min(len(unseen), _UNSEEN_IDS_SHOWN)
+            reserve = len(_dumps({'unseen_work_item_ids': ['x' * longest] * shown_n, 'unseen_more': 9999})) + 2
+            if max_chars <= reserve:
+                break
+            fitted, _ = _fit_summary(payload, max_chars - reserve)
+            refit = unseen_work_item_ids(result, fitted)
+            if min(len(refit), _UNSEEN_IDS_SHOWN) <= shown_n and fitted.endswith('}'):
+                extra = {'unseen_work_item_ids': refit[:shown_n]}
+                if len(refit) > shown_n:
+                    extra['unseen_more'] = len(refit) - shown_n
+                summary = fitted[:-1] + ', ' + _dumps(extra)[1:]
+                break
+            unseen = refit
     complete: bool | None
     if result.status == 'SUCCESS':
         complete = visible_complete
@@ -530,6 +661,25 @@ def build_observation(result: ToolResult[Any], *, max_chars: int) -> tuple[ToolO
         safe_error_code=result.error_code,
         summary=summary,
     ), visible_complete
+
+
+def unseen_work_item_ids(result: ToolResult[Any], summary: str) -> list[str]:
+    """Work Item của trang mà LLM KHÔNG thấy trọn trong observation `summary` (bị lược hoặc title/description bị cắt).
+    Live F01 (project 28 Work Item): trang đọc đủ nhưng vượt observation_summary_max_chars → guard "LLM thấy trọn"
+    không bao giờ đạt. Ghi lại đúng các ID này để LLM đọc bù bằng get_work_item (xem full_project_search_complete)."""
+    data = result.data
+    if result.status == 'ERROR' or not isinstance(data, PaginatedResult):
+        return []
+    if not data.items or not all(isinstance(i, (WorkItemSummary, WorkItemDetail)) for i in data.items):
+        return []
+    try:
+        shown_items = json.loads(summary).get('items')
+    except (ValueError, AttributeError):
+        shown_items = None
+    shown = {v.get('work_item_id'): v for v in shown_items or [] if isinstance(v, dict)}
+    return [i.work_item_id for i in data.items
+            if (v := shown.get(i.work_item_id)) is None
+            or v.get('title') != i.title or v.get('description') != i.description]
 
 
 def to_observation(result: ToolResult[Any], *, max_chars: int) -> ToolObservation:

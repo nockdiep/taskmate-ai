@@ -87,6 +87,7 @@ class UtcModel(StrictModel):
 
 class SourceFeature(str, Enum):
     F01='F01'; F02='F02'; F05='F05'
+    PROACTIVE='PROACTIVE'   # đề xuất lập từ khuyến nghị Proactive đã kiểm chứng (vẫn F07 → F06 → F08)
 class Operation(str, Enum):
     CREATE_WORK_ITEM='CREATE_WORK_ITEM'; UPDATE_WORK_ITEM='UPDATE_WORK_ITEM'; ASSIGN='ASSIGN'; ATTACH_CYCLE='ATTACH_CYCLE'
 class ActionStatus(str, Enum):
@@ -269,8 +270,12 @@ class PermissionSnapshot(UtcModel):
     policy_version: NonEmptyStr
 
 class Approval(UtcModel):
-    """reviewed_payload_hash: APPROVE = hash của revision được duyệt; REJECT = hash bị từ chối;
-    EDIT = hash TRƯỚC khi sửa (payload mới có revision+1 và hash mới). Chỉ APPROVE được consume."""
+    """Quyết định xét duyệt cuối cho MỘT action: reviewed_payload_hash = hash của revision được duyệt (APPROVE) hoặc
+    bị từ chối (REJECT). Chỉ APPROVE được consume (F08).
+
+    EDIT không phải quyết định và KHÔNG tạo Approval: F06 áp bản sửa ngay trong review (revision+1, hash mới, F07 kiểm
+    tra), ghi lịch sử chỉnh sửa riêng; action vẫn chờ duyệt đúng revision mới. Sửa sau duyệt đặt invalidated_at cho
+    APPROVE của revision cũ (§6.1, §6.3). Giá trị decision=EDIT chỉ còn trong dữ liệu ghi theo ngữ nghĩa cũ."""
     approval_id: InternalID
     review_request_id: InternalID
     submission_id: NonEmptyStr
@@ -313,12 +318,18 @@ class Execution(UtcModel):
     attempt_id: InternalID
     status: ExecutionAttemptStatus
     request_fingerprint: NonEmptyStr
+    adapter: Literal['plane-rest-v1', 'mock-write', 'ui-mock'] | None = None
     steps: list[ExecutionStep] = Field(default_factory=list)
     plane_work_item_id: PlaneWorkItemID | None = None
     readback: ReadbackResult | None = None
     error_code: ErrorCode | None = None
     started_at: UtcDatetime
     finished_at: UtcDatetime | None = None
+
+    @property
+    def execution_mode(self) -> str:
+        return execution_mode_for_adapter(self.adapter)
+
     @model_validator(mode='after')
     def consistent(self):
         st = {s.status for s in self.steps}
@@ -327,6 +338,14 @@ class Execution(UtcModel):
         if self.finished_at is not None and self.finished_at < self.started_at: raise ValueError('finished_at before started_at')
         if self.status == ExecutionAttemptStatus.EXECUTING and self.finished_at is not None: raise ValueError('EXECUTING attempt cannot have finished_at')
         return self
+
+
+def execution_mode_for_adapter(adapter: object) -> str:
+    if adapter == 'plane-rest-v1':
+        return 'LIVE'
+    if adapter in ('mock-write', 'ui-mock', 'MOCK'):
+        return 'MOCK'
+    return 'UNKNOWN'
 
 
 # ----------------------------------------------------------------------------- F03
@@ -615,12 +634,25 @@ class MemberSummary(UtcModel):
     member_id: PlaneMemberID
     project_id: PlaneProjectID
     display_name: NonEmptyStr
+    full_name: NonEmptyStr | None = None
+    """Plane profile full name. None means the READ source did not provide first/last name."""
     status: NonEmptyStr
     role: NonEmptyStr
     eligible: bool
     fetched_at: UtcDatetime
 
+    @property
+    def preferred_name(self) -> str:
+        """Human-facing name; assignment identity remains member_id."""
+        return self.full_name or self.display_name
+
+StateGroup = Literal['backlog', 'unstarted', 'started', 'completed', 'cancelled']
+"""Nhóm trạng thái Plane (Gate G03/G04 live: list_states trả đủ 5 nhóm; Work Item detail có `state_group`)."""
+
+
 class WorkItemSummary(UtcModel):
+    external_source: str | None = None
+    external_id: str | None = None
     work_item_id: PlaneWorkItemID
     project_id: PlaneProjectID
     title: NonEmptyStr
@@ -633,6 +665,12 @@ class WorkItemSummary(UtcModel):
     due_date: date | None = None
     created_at: UtcDatetime
     updated_at: UtcDatetime
+    state_group: StateGroup | None = None
+    """[Bổ sung, đã duyệt] tùy chọn, tương thích ngược: None = nguồn không cung cấp. Phục vụ F03 (§5.2/§5.3: phân biệt
+    việc mở/đã xong cho workload & lịch sử). KHÔNG thuộc before_state_fingerprint (danh sách include tường minh)."""
+    assignees_known: bool = True
+    """V3 WI-01: False = nguồn KHÔNG trả `assignees` (thiếu/null) → assignee_ids=[] chỉ là giá trị rỗng tương thích,
+    không phải "đã xác nhận chưa gán". Detector không phát P02 khi False. KHÔNG thuộc before_state_fingerprint."""
 
 class WorkItemDetail(WorkItemSummary):
     provenance: NonEmptyStr
@@ -651,7 +689,7 @@ class ToolBudget(StrictModel):
     Chỉ đếm validate_proposal fail; không đếm user REJECT, lỗi mạng/READ, hay fail ở revalidate sau duyệt."""
     run_id: InternalID
     max_tool_calls: int = Field(default=15, ge=1)
-    max_run_seconds: int = Field(default=60, ge=1)
+    max_run_seconds: int = Field(default=120, ge=1)  # P6 (duyệt 2026-11-25): 60 → 120; F03 vẫn ngoài ngân sách này
     used_tool_calls: int = Field(default=0, ge=0)
     max_validator_rejects: int = Field(default=3, ge=1)
     validator_reject_count: int = Field(default=0, ge=0)

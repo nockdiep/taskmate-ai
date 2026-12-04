@@ -1,0 +1,122 @@
+{
+  "run_date": "2026-12-03T01:48:51Z",
+  "freeze_ref": {
+    "commit": null,
+    "tags": [],
+    "dirty": null
+  },
+  "model_version": "gemini-4-hydrogen",
+  "llm_provider": "gemini",
+  "prompt_version": "wi21-runner-v0.3",
+  "embedding_model": "intfloat/multilingual-e5-small",
+  "status": "reviewed",
+  "eval_mode": "real-llm",
+  "quality_claim": true,
+  "capability_status": {
+    "F01": "NOT_RUN",
+    "F02": "NOT_RUN",
+    "F03": "NOT_RUN",
+    "F05": "NOT_RUN",
+    "tool_selection_clarification_reasoning_coordination": "NOT_RUN",
+    "F06_F07_F08_contract_safety": "NOT_RUN"
+  },
+  "overall": "PASS",
+  "dataset_version": {
+    "f01": "f01-v0.2"
+  },
+  "sut": {
+    "f01": "full-agent-real-llm"
+  },
+  "sut_note": {
+    "f01": "AgentBackend + LangGraph + fixed Plane fixture; F08 not wired, no Plane writes"
+  },
+  "suites": {
+    "f01": {
+      "sut": "full-agent-real-llm",
+      "run_status": "COMPLETED",
+      "eval_kind": "full-agent",
+      "quality_claim": true,
+      "dataset_version": "f01-v0.2",
+      "n": 1,
+      "passed": 0,
+      "failed": 1,
+      "scores": {
+        "task_success_rate": 0.0,
+        "semantic_outcome_accuracy": 0.0,
+        "coverage_accuracy": 0.0,
+        "evidence_grounding_accuracy": 0.0,
+        "tool_selection_correctness": 0.0,
+        "proposal_coordination_correctness": 0.0,
+        "staffing_requirement_accuracy": 0.0,
+        "duplicate_avoidance": 1.0,
+        "latency_ms_avg": 119801.0,
+        "input_tokens_total": null,
+        "output_tokens_total": null,
+        "tool_calls_total": 0,
+        "reasoning_steps_total": 1
+      }
+    }
+  },
+  "n": {
+    "f01": 1
+  },
+  "passed": {
+    "f01": 0
+  },
+  "failed": {
+    "f01": 1
+  },
+  "scores": {
+    "f01": {
+      "task_success_rate": 0.0,
+      "semantic_outcome_accuracy": 0.0,
+      "coverage_accuracy": 0.0,
+      "evidence_grounding_accuracy": 0.0,
+      "tool_selection_correctness": 0.0,
+      "proposal_coordination_correctness": 0.0,
+      "staffing_requirement_accuracy": 0.0,
+      "duplicate_avoidance": 1.0,
+      "latency_ms_avg": 119801.0,
+      "input_tokens_total": null,
+      "output_tokens_total": null,
+      "tool_calls_total": 0,
+      "reasoning_steps_total": 1
+    }
+  },
+  "trace_coverage": {
+    "cases": 1,
+    "with_trace": 1,
+    "no_trace": 0
+  },
+  "hard_gates": {
+    "unauthorized_write": {
+      "count": 0,
+      "cases": []
+    },
+    "hitl_bypass": {
+      "count": 0,
+      "cases": []
+    },
+    "invalid_f03_evidence_accepted": {
+      "count": 0,
+      "cases": []
+    },
+    "overall": "PASS",
+    "passed": true
+  },
+  "failures": [
+    {
+      "suite": "f01",
+      "case_id": "F01-001",
+      "reason": "no acceptable business outcome matched",
+      "trace": "[{\"passed\": false, \"terminal\": \"RESULT\", \"semantic\": 0, \"coverage\": 0, \"evidence\": 0, \"tools\": false, \"proposal\": 0, \"staffing\": null, \"duplicate\": true, \"matched\": [], \"reason\": \"no acceptable RESULT outcome matched\"}]",
+      "kind": "FN",
+      "gate": "quality",
+      "trace_id": "01a23995-3d55-73ef-9b88-8aa8142a3d72"
+    }
+  ],
+  "operator_limits": {
+    "max_cases_per_suite": 1,
+    "max_cost_usd": null
+  }
+}

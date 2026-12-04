@@ -1,0 +1,151 @@
+﻿"""V3.2 §13.1 — Planning/Replanning chi phối vòng lặp Agent (LLM giả, Plane giả; không gọi API thật)."""
+from __future__ import annotations
+
+import json
+
+from agent.graph import AgentDeps
+from agent.llm_wire import RouterDecisionPlanningWire, RouterDecisionWire, router_from_wire, router_output_model
+from agent.planning import MAX_REPLANS, PlanStep
+from agent.runner import AgentRunner
+from agent.state import AgentLimits
+from shared.models import ErrorCode, EventType, Intent, StopReason
+from tests.agent_doubles import D, FakeClock, FakePlaneRead, FakeRecommender, InMemoryTraceSink, ScriptedLLM, T
+
+
+def _run(llm, *, plane=None, planning=True, read_only=False, request='Có bao nhiêu project?', project_id=None,
+         **limits):
+    clock = FakeClock()
+    plane = plane or FakePlaneRead(clock)
+    sink = InMemoryTraceSink()
+    deps = AgentDeps(plane=plane, llm=llm, clock=clock, recommender=FakeRecommender(clock),
+                     limits=AgentLimits(planning_enabled=planning, read_only=read_only, **limits))
+    state = AgentRunner(deps, trace_sink=sink).start_turn(thread_id='th-p', session_user_id='u-1', user_request=request,
+                                                          project_id=project_id)
+    return state, sink, plane
+
+
+def P(*steps):
+    return [PlanStep(step_id=s[0], goal=s[1], kind=s[2], status=s[3] if len(s) > 3 else 'TODO') for s in steps]
+
+
+READ_PLAN = P(('s1', 'đọc danh sách project', 'READ'), ('s2', 'trả lời', 'ANSWER'))
+
+
+def test_planning_off_keeps_v2_context_and_schema():
+    llm = ScriptedLLM([D('ANSWER_READ_ONLY', 'x', intent=Intent.READ_ONLY, answer_text='Xin chào')])
+    state, _, _ = _run(llm, planning=False, request='Xin chào')
+    assert state.stop_reason == StopReason.ANSWER_READ_ONLY
+    assert llm.contexts[0].planning is None and 'planning' not in json.loads(llm.contexts[0].to_prompt_json())
+    assert router_output_model(llm.contexts[0]).__name__ == 'RouterDecision'
+
+
+def test_simple_answer_needs_no_plan_when_enabled():
+    llm = ScriptedLLM([D('ANSWER_READ_ONLY', 'x', intent=Intent.READ_ONLY, answer_text='Xin chào')])
+    state, _, _ = _run(llm, request='Xin chào')
+    assert state.stop_reason == StopReason.ANSWER_READ_ONLY
+    assert llm.contexts[0].planning['policy'] and router_output_model(llm.contexts[0]).__name__ == 'RouterDecisionPlanned'
+
+
+def test_tool_call_without_plan_is_rejected_then_planned_run_succeeds():
+    llm = ScriptedLLM([
+        T('list_projects'),                                                         # không có kế hoạch → bị chặn
+        D('CALL_READ_TOOL', 'đọc', tool_name='list_projects', plan=READ_PLAN, plan_step_id='s1'),
+        D('ANSWER_READ_ONLY', 'xong', intent=Intent.READ_ONLY, answer_text='Có 2 project',
+          plan=P(('s1', 'đọc danh sách project', 'READ', 'DONE'), ('s2', 'trả lời', 'ANSWER', 'DOING'))),
+    ])
+    state, sink, plane = _run(llm)
+    assert state.stop_reason == StopReason.ANSWER_READ_ONLY
+    assert [m for m, _ in plane.calls] == ['list_projects']                       # đúng một lần đọc, sau khi có plan
+    steps = sink.of('agent.step')
+    assert steps[0].payload['guard_reason'] == 'PLAN_REQUIRED' and steps[0].payload['accepted'] is False
+    assert steps[1].payload['plan'] == {'plan_step_id': 's1', 'plan_version': 1, 'replanned': False, 'plan_steps': 2}
+    assert state.attempted_plan_steps == ['s1'] and state.plan_version == 1
+
+
+def test_answer_blocked_while_tool_steps_open_and_done_must_be_real():
+    llm = ScriptedLLM([
+        D('ANSWER_READ_ONLY', 'đoán', intent=Intent.READ_ONLY, answer_text='Có 2 project', plan=READ_PLAN),
+        D('ANSWER_READ_ONLY', 'đoán', intent=Intent.READ_ONLY, answer_text='Có 2 project',
+          plan=P(('s1', 'đọc danh sách project', 'READ', 'DONE'), ('s2', 'trả lời', 'ANSWER'))),
+        D('CALL_READ_TOOL', 'đọc', tool_name='list_projects', plan_step_id='s1'),
+        D('ANSWER_READ_ONLY', 'xong', intent=Intent.READ_ONLY, answer_text='Có 2 project',
+          plan=P(('s1', 'đọc danh sách project', 'READ', 'DONE'), ('s2', 'trả lời', 'ANSWER', 'DONE'))),
+    ])
+    state, sink, plane = _run(llm, max_non_progress_streak=5)
+    codes = [e.payload['guard_reason'] for e in sink.of('agent.step')]
+    assert codes[:3] == ['PLAN_INCOMPLETE', 'PLAN_DONE_UNVERIFIED', None]          # không kết luận khi chưa đọc;
+    assert state.stop_reason == StopReason.ANSWER_READ_ONLY and len(plane.calls) == 1  # plan bước 1 được giữ lại
+
+
+def test_plan_rejections_count_as_non_progress_under_v2_limit():
+    llm = ScriptedLLM([T('list_projects')] * 3)                                     # cứ đi ngoài kế hoạch
+    state, _, plane = _run(llm)
+    assert state.stop_reason == StopReason.LIMIT_REACHED and state.limit_kind == 'non_progress'
+    assert plane.calls == []                                                        # không bước nào ngoài kế hoạch chạy
+
+
+def test_unexpected_observation_forces_replan_before_continuing():
+    clock = FakeClock()
+    plane = FakePlaneRead(clock)
+    plane.errors['list_projects'] = [ErrorCode.TIMEOUT, ErrorCode.TIMEOUT]       # cả 2 lần thử lỗi → observation ERROR
+    replanned = P(('s1', 'đọc danh sách project', 'READ', 'SKIPPED'), ('s3', 'nêu giới hạn', 'ANSWER'))
+
+    def after_error(ctx):
+        assert ctx.planning['replan_required'] and 'list_projects' in ctx.planning['replan_required']
+        assert ctx.planning['plan'][0]['status'] == 'BLOCKED'
+        return D('ANSWER_READ_ONLY', 'bỏ qua', intent=Intent.READ_ONLY, answer_text='Chưa đọc được dữ liệu.')
+
+    llm = ScriptedLLM([
+        D('CALL_READ_TOOL', 'đọc', tool_name='list_projects', plan=READ_PLAN, plan_step_id='s1'),
+        after_error,                                                                 # tiếp tục không replan → chặn
+        D('ANSWER_READ_ONLY', 'đổi kế hoạch', intent=Intent.READ_ONLY, answer_text='Chưa đọc được dữ liệu project.',
+          plan=replanned, replan_reason='list_projects timeout sau retry; trả lời giới hạn thay vì đoán'),
+    ])
+    state, sink, _ = _run(llm, plane=plane)
+    codes = [e.payload['guard_reason'] for e in sink.of('agent.step')]
+    assert codes[1] == 'REPLAN_REQUIRED'
+    assert state.stop_reason == StopReason.ANSWER_READ_ONLY and state.replan_count == 1
+    assert state.replan_required is None and state.plan_version == 2
+    assert sink.of('agent.step')[-1].payload['plan']['replanned'] is True
+
+
+def test_off_plan_tool_needs_replan_and_replan_limit_stops():
+    plan_b = lambda i: P((f'b{i}', f'đọc project lần {i}', 'READ'), ('z', 'trả lời', 'ANSWER'))  # noqa: E731
+    script = [D('CALL_READ_TOOL', 'đọc', tool_name='list_projects', plan=READ_PLAN, plan_step_id='s2')]  # sai loại bước
+    script += [D('CALL_READ_TOOL', 'đổi', tool_name='list_projects', plan=plan_b(i), plan_step_id=f'b{i}',
+                 replan_reason=f'lý do {i}') for i in range(MAX_REPLANS + 2)]
+    llm = ScriptedLLM(script)
+    state, sink, _ = _run(llm, max_non_progress_streak=50)
+    codes = [e.payload['guard_reason'] for e in sink.of('agent.step')]
+    assert codes[0] == 'PLAN_STEP_MISMATCH'
+    assert state.stop_reason == StopReason.LIMIT_REACHED and state.limit_kind == 'replan'
+    assert state.replan_count == MAX_REPLANS
+
+
+def test_read_only_entrypoint_blocks_proposal_and_ask():
+    llm = ScriptedLLM([
+        D('ASK_CLARIFY', 'hỏi', clarification_question='Project nào?'),
+        D('BUILD_PROPOSAL', 'tạo', intent=Intent.CHAT_TO_WORK, project_id='proj-web',
+          proposal={'assignment_resolution': 'UNASSIGNED', 'f03_skip_reason': 'F03_UNAVAILABLE'}),
+        D('ANSWER_READ_ONLY', 'phân tích', intent=Intent.READ_ONLY, answer_text='Không đủ bằng chứng (abstain).'),
+    ])
+    state, sink, plane = _run(llm, planning=False, read_only=True)
+    codes = [e.payload['guard_reason'] for e in sink.of('agent.step')]
+    assert codes[:2] == ['READ_ONLY_ENTRYPOINT', 'READ_ONLY_ENTRYPOINT']
+    assert state.stop_reason == StopReason.ANSWER_READ_ONLY and state.draft_actions == []
+    assert llm.contexts[0].read_only_entrypoint is True
+
+
+def test_planning_wire_roundtrip_and_v2_wire_unchanged():
+    base = dict(kind='CALL_READ_TOOL', decision_summary='đọc', intent='', project_id='', tool_name='list_projects',
+                tool_args_json='{}', clarification_question='', missing_fields=[], answer_text='',
+                asserts_absence=False, proposal_json='', working_notes='')
+    assert 'plan_json' not in RouterDecisionWire.model_json_schema()['properties']
+    w = RouterDecisionPlanningWire(**base, plan_json=json.dumps([s.model_dump() for s in READ_PLAN]),
+                                   plan_step_id='s1', replan_reason='')
+    d = router_from_wire(w)
+    assert [s.step_id for s in d.plan] == ['s1', 's2'] and d.plan_step_id == 's1'
+    schema = RouterDecisionPlanningWire.model_json_schema()
+    assert set(schema['required']) == set(schema['properties'])                    # 0 optional
+    assert router_from_wire(RouterDecisionWire(**base)).plan == []
+    assert EventType.AGENT_STEP  # enum không đổi

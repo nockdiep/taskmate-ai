@@ -12,6 +12,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 WRITE_TOKEN_ENV = 'PLANE_WRITE_TOKEN'
+PLANE_MCP_PIN = '0.1.5'
 _TRUE = {'1', 'true', 'yes', 'on'}
 _FALSE = {'0', 'false', 'no', 'off'}
 
@@ -42,16 +43,67 @@ class Settings:
     sqlite_db_path: str
     chroma_persist_dir: str
     log_level: str
+    # Thêm ở cuối, có mặc định: mã cũ dựng Settings(...) không có trường này vẫn chạy (Anthropic như trước).
+    llm_provider: str = 'anthropic'
 
     def __repr__(self) -> str:  # không in token ra log
         return f'Settings(app_env={self.app_env!r}, use_mock_plane={self.use_mock_plane}, plane_api_token=***)'
 
 
+LLM_PROVIDER_ENV = 'LLM_PROVIDER'
+LLM_PROVIDERS = ('anthropic', 'gemini')
+DEFAULT_LLM_PROVIDER = 'anthropic'
+LLM_PROVIDER_ALIASES = {'claude': 'anthropic'}   # tên sản phẩm → provider (cùng adapter, không đổi model)
+DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-5-5'
+# Key theo provider. Gemini KHÔNG dùng LLM_API_KEY: tránh gửi nhầm key Anthropic (cấu hình cũ) sang Google.
+LLM_API_KEY_ENVS = {'anthropic': 'LLM_API_KEY', 'gemini': 'GEMINI_API_KEY'}
+
+
+def llm_provider_from_env() -> str:
+    """LLM_PROVIDER=anthropic|gemini (không phân biệt hoa thường). Thiếu/rỗng → anthropic (tương thích cấu hình cũ).
+    Giá trị lạ → ValueError (không đoán, không tự chuyển provider)."""
+    raw = (os.getenv(LLM_PROVIDER_ENV) or '').strip().lower()
+    if not raw:
+        return DEFAULT_LLM_PROVIDER
+    raw = LLM_PROVIDER_ALIASES.get(raw, raw)
+    if raw not in LLM_PROVIDERS:
+        raise ValueError(f'{LLM_PROVIDER_ENV} phải là một trong {"/".join(LLM_PROVIDERS)}, nhận "{raw}"')
+    return raw
+
+
+def llm_api_key_env(provider: str | None = None) -> str:
+    """Tên biến môi trường chứa API key của provider (mặc định: provider đang cấu hình)."""
+    return LLM_API_KEY_ENVS[provider or llm_provider_from_env()]
+
+
+def llm_api_key(provider: str | None = None) -> str:
+    """API key của provider (đã strip; rỗng nếu chưa cấu hình). Không log giá trị."""
+    return (os.getenv(llm_api_key_env(provider)) or '').strip()
+
+
+def _llm_model(provider: str) -> str:
+    """LLM_MODEL cho provider. Anthropic giữ mặc định cũ; Gemini BẮT BUỘC khai báo (không đoán tên model).
+    Model khác họ provider (vd. provider=gemini + claude-*) → ValueError: không âm thầm gửi sai model."""
+    if provider == 'anthropic':
+        model = os.getenv('LLM_MODEL', DEFAULT_ANTHROPIC_MODEL)  # y hệt hành vi cũ (rỗng → launcher báo rỗng)
+        if model.strip().lower().startswith(('gemini', 'models/gemini')):
+            raise ValueError(f'LLM_MODEL "{model}" là model Gemini nhưng {LLM_PROVIDER_ENV}=anthropic')
+        return model
+    model = (os.getenv('LLM_MODEL') or '').strip()
+    if not model:
+        raise ValueError(f'{LLM_PROVIDER_ENV}={provider} cần LLM_MODEL (vd. tên model Gemini đầy đủ)')
+    if model.lower().startswith(('claude', 'anthropic.')):
+        raise ValueError(f'LLM_MODEL "{model}" là model Claude nhưng {LLM_PROVIDER_ENV}={provider}')
+    return model
+
+
 def load_settings() -> Settings:
+    provider = llm_provider_from_env()
     s = Settings(
         app_env=os.getenv('APP_ENV', 'development'),
         schema_version=os.getenv('SCHEMA_VERSION', '1.2.0'),
-        llm_model=os.getenv('LLM_MODEL', 'claude-sonnet-5-5'),
+        llm_model=_llm_model(provider),
+        llm_provider=provider,
         embedding_model=os.getenv('EMBEDDING_MODEL', 'intfloat/multilingual-e5-small'),
         prompt_version=os.getenv('PROMPT_VERSION', 'd0-v1'),
         business_timezone=os.getenv('BUSINESS_TIMEZONE', 'Asia/Ho_Chi_Minh'),
@@ -83,7 +135,7 @@ def load_dotenv(path: str | Path = '.env') -> list[str]:
             continue
         key, value = line.split('=', 1)
         key, value = key.strip(), value.strip().strip('"').strip("'")
-        if key == WRITE_TOKEN_ENV or key in os.environ:
+        if key.upper() == WRITE_TOKEN_ENV or key in os.environ:
             continue
         os.environ[key] = value
         loaded.append(key)

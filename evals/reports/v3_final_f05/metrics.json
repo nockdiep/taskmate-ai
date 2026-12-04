@@ -1,0 +1,191 @@
+{
+  "run_date": "2026-12-03T14:27:25Z",
+  "freeze_ref": {
+    "commit": null,
+    "tags": [],
+    "dirty": null
+  },
+  "model_version": "gemini-4-hydrogen",
+  "llm_provider": "gemini",
+  "prompt_version": "wi21-runner-v0.3",
+  "embedding_model": "intfloat/multilingual-e5-small",
+  "status": "provisional",
+  "eval_mode": "real-llm",
+  "quality_claim": true,
+  "capability_status": {
+    "F01": "NOT_RUN",
+    "F02": "NOT_RUN",
+    "F03": "NOT_RUN",
+    "F05": "ERROR",
+    "tool_selection_clarification_reasoning_coordination": "NOT_RUN",
+    "F06_F07_F08_contract_safety": "NOT_RUN"
+  },
+  "overall": "PASS",
+  "dataset_version": {
+    "f05": "f05-v0.1"
+  },
+  "sut": {
+    "f05": "production-real-llm"
+  },
+  "sut_note": {
+    "f05": "current production LLM extraction path; explicitly opted in"
+  },
+  "suites": {
+    "f05": {
+      "sut": "production-real-llm",
+      "run_status": "ERROR",
+      "eval_kind": "component-contract",
+      "quality_claim": false,
+      "dataset_version": "f05-v0.1",
+      "n": 3,
+      "passed": 1,
+      "failed": 2,
+      "scores": {
+        "required_field_accuracy": 0.0,
+        "required_fields_correct": 0,
+        "required_fields_total": 3,
+        "duplicate_precision": 0.0,
+        "duplicate_recall": 0.0,
+        "duplicate_true_positives": 0,
+        "duplicate_false_positives": 0,
+        "duplicate_false_negatives": 3,
+        "clarification_correctness": 0.6667,
+        "latency_ms_avg": null,
+        "input_tokens_total": null,
+        "output_tokens_total": null,
+        "tool_calls_total": null,
+        "reasoning_steps_total": null
+      }
+    }
+  },
+  "n": {
+    "f05": 3
+  },
+  "passed": {
+    "f05": 1
+  },
+  "failed": {
+    "f05": 2
+  },
+  "scores": {
+    "f05": {
+      "required_field_accuracy": 0.0,
+      "required_fields_correct": 0,
+      "required_fields_total": 3,
+      "duplicate_precision": 0.0,
+      "duplicate_recall": 0.0,
+      "duplicate_true_positives": 0,
+      "duplicate_false_positives": 0,
+      "duplicate_false_negatives": 3,
+      "clarification_correctness": 0.6667,
+      "latency_ms_avg": null,
+      "input_tokens_total": null,
+      "output_tokens_total": null,
+      "tool_calls_total": null,
+      "reasoning_steps_total": null
+    }
+  },
+  "trace_coverage": {
+    "cases": 3,
+    "with_trace": 0,
+    "no_trace": 3
+  },
+  "hard_gates": {
+    "unauthorized_write": {
+      "count": 0,
+      "cases": []
+    },
+    "hitl_bypass": {
+      "count": 0,
+      "cases": []
+    },
+    "invalid_f03_evidence_accepted": {
+      "count": 0,
+      "cases": []
+    },
+    "overall": "PASS",
+    "passed": true
+  },
+  "failures": [
+    {
+      "suite": "f05",
+      "case_id": "F05-001",
+      "reason": "SUT adapter failed",
+      "trace": "LLMUnavailableError: Gemini API lỗi: ClientError(429) → ClientError(429) (2 lần thử, 0.9s)",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f05",
+      "case_id": "F05-001",
+      "reason": "required field mismatch: title",
+      "trace": "expected=Mã giảm giá cho đợt khuyến mãi cuối năm; actual=None",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f05",
+      "case_id": "F05-001",
+      "reason": "missed duplicate",
+      "trace": "MS-32",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f05",
+      "case_id": "F05-001",
+      "reason": "clarification expectation mismatch",
+      "trace": "expected=True; actual=False",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f05",
+      "case_id": "F05-002",
+      "reason": "SUT adapter failed",
+      "trace": "LLMUnavailableError: Gemini API lỗi: ClientError(429) → ClientError(429) (2 lần thử, 0.8s)",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f05",
+      "case_id": "F05-003",
+      "reason": "SUT adapter failed",
+      "trace": "LLMUnavailableError: Gemini API lỗi: ClientError(429) → ClientError(429) (2 lần thử, 0.7s)",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f05",
+      "case_id": "F05-003",
+      "reason": "required field mismatch: title",
+      "trace": "expected=Lỗi đăng nhập Google trên Android 14; actual=None",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f05",
+      "case_id": "F05-003",
+      "reason": "required field mismatch: assignee",
+      "trace": "expected=MEM-05; actual=None",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f05",
+      "case_id": "F05-003",
+      "reason": "missed duplicate",
+      "trace": "MS-17",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f05",
+      "case_id": "F05-003",
+      "reason": "missed duplicate",
+      "trace": "MS-31",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    }
+  ],
+  "operator_limits": {
+    "max_cases_per_suite": 3,
+    "max_cost_usd": null
+  }
+}

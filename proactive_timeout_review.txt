@@ -1,0 +1,942 @@
+﻿"""Proactive service (V3.2 §7 Proactive loop, §8 budget):
+
+snapshot published → detector → upsert alert (P06) → job → Agent nền READ-only → validate evidence → ghi alert.
+
+- Agent nền = CÙNG lõi LangGraph (AgentRunner/graph) với AgentLimits(read_only=True): guard chặn BUILD_PROPOSAL/ASK/F02/
+  F05; runtime nền không có F06/F07/F08 (fail closed). Thread riêng `proactive:<alert>:<fp>`, checkpointer bộ nhớ —
+  không ghi vào checkpoint hội thoại của người dùng. session_user_id='system:proactive' (không giả danh MEMBER/OWNER).
+- Detector KHÔNG chọn giải pháp: yêu cầu gửi Agent chỉ mô tả phát hiện + bằng chứng; Agent tự quyết đọc gì, có gọi F03
+  (recommend_assignees) hay không (P02 không hardcode F03).
+- Budget: 1 job đồng thời, ≤5 job/chu kỳ, ≤60s/job (ToolBudget Agent), ≤2 lần thử; chat được ưu tiên
+  (interactive_busy → hoãn job chưa chạy). Hết budget/không có LLM → cảnh báo rule-based vẫn hiển thị, trạng thái
+  phân tích SKIPPED/FAILED.
+"""
+from __future__ import annotations
+
+import logging
+import re
+import threading
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from proactive.detectors import detect
+from proactive.store import AlertStore
+
+logger = logging.getLogger(__name__)
+
+MAX_JOBS_PER_CYCLE = 5
+JOB_TIMEOUT_S = 60
+SYSTEM_ACTOR = 'system:proactive'
+_RULE_TEXT = {'P01': 'Work Item quá hạn hoặc sắp đến hạn (≤2 ngày)', 'P02': 'Work Item đang mở chưa có người phụ trách',
+              'P03': 'chênh lệch số việc đang mở giữa các thành viên', 'P07': 'Work Item đang làm lâu không cập nhật'}
+
+
+def analysis_request(alert: dict[str, Any]) -> str:
+    """Yêu cầu cho Agent nền: dữ kiện phát hiện + giới hạn; KHÔNG chỉ định công cụ hay lời giải."""
+    ev = alert.get('evidence') or {}
+    return (f"[Phân tích nền – cảnh báo {alert['rule']}] Detector phát hiện: {_RULE_TEXT.get(alert['rule'], alert['rule'])}"
+            f" (đối tượng {alert['subject_id']}). Dữ kiện detector: {ev.get('evidence')}. "
+            'Hãy tự chọn dữ liệu cần đọc để kiểm chứng (dữ liệu có thể đã đổi), đánh giá mức ảnh hưởng và nêu hướng xử lý '
+            'khả thi cho người quản lý. Trả lời gồm: Dữ kiện (kèm ID đã đọc), Suy luận, Khuyến nghị. Không tạo đề xuất '
+            'ghi, không giao việc; thiếu bằng chứng thì nói rõ là chưa đủ căn cứ.')
+
+
+class AgentAnalyzer:
+    """Chạy một lượt Agent READ-only cho một alert. runner_factory() → AgentRunner nền (dựng sẵn, dùng lại)."""
+
+    def __init__(self, runner_factory: Callable[[], Any]):
+        self._factory = runner_factory
+        self._runner = None
+        self._lock = threading.Lock()
+
+    def __call__(self, alert: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if self._runner is None:
+                self._runner = self._factory()
+        state = self._runner.start_turn(thread_id=f"proactive:{alert['alert_id']}:{alert['fingerprint'][:12]}",
+                                        session_user_id=SYSTEM_ACTOR, user_request=analysis_request(alert),
+                                        project_id=alert['project_id'])
+        tools = [o.tool_contract for o in state.observations]
+        stop = state.stop_reason.value if state.stop_reason else None
+        if stop != 'ANSWER_READ_ONLY' or not (state.answer_text or '').strip():
+            return {'status': 'FAILED', 'stop_reason': stop, 'tools': tools, 'trace_id': state.trace_id}
+        text = state.answer_text
+        # Evidence hợp lệ = ID Agent ĐÃ THỰC SỰ đọc (observed_records) và được nêu trong câu trả lời. Token dạng UUID
+        # được nêu mà không có trong dữ liệu đã đọc → đếm là chưa xác minh (hiển thị cảnh báo, không thành evidence).
+        observed = {r.source_id for r in state.observed_records.values()}
+        verified = sorted(i for i in observed if i and i in text)
+        uuids = set(re.findall(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', text, re.I))
+        if not verified or uuids - observed:
+            return {
+                'status': 'FAILED',
+                'stop_reason': 'UNVERIFIED_EVIDENCE',
+                'evidence_refs': verified,
+                'unverified_ref_count': len(uuids - observed),
+                'tools': tools,
+                'trace_id': state.trace_id
+            }
+
+        return {'status': 'READY', 'answer': text[:4000], 'evidence_refs': verified,
+                'unverified_ref_count': len(uuids - observed), 'tools': tools,
+                'f03_called': 'recommend_assignees' in tools, 'stop_reason': stop, 'trace_id': state.trace_id,
+                'plan_version': state.plan_version, 'replans': state.replan_count}
+
+
+class ProactiveService:
+    def __init__(self, alerts: AlertStore, sync_store: Any, *, workspace: str,
+                 analyzer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+                 now: Callable[[], datetime] | None = None, interactive_busy: Callable[[], bool] | None = None,
+                 max_jobs_per_cycle: int = MAX_JOBS_PER_CYCLE):
+        self.alerts = alerts
+        self.sync_store = sync_store
+        self.workspace = workspace
+        self.analyzer = analyzer
+        self.now = now or (lambda: datetime.now(timezone.utc))
+        self.interactive_busy = interactive_busy or (lambda: False)
+        self.max_jobs = max_jobs_per_cycle
+        self.metrics: dict[str, Any] = {'detect_runs': 0, 'jobs_done': 0, 'jobs_failed': 0, 'deferred_busy': 0}
+
+    def on_snapshot_published(self, project_id: str, generation_id: str) -> dict[str, int]:
+        """Gọi từ SyncService.on_published: generation đã publish = đọc ĐẦY ĐỦ → được phép resolve."""
+        items, info = self.sync_store.entities(self.workspace, project_id, 'WORK_ITEM', generation_id)
+        members, _ = self.sync_store.entities(self.workspace, project_id, 'MEMBER', generation_id)
+        if info is None:
+            return {}
+        findings = detect(items, members, now=self.now())
+        self.metrics['detect_runs'] += 1
+        return self.alerts.upsert_findings(self.workspace, project_id, generation_id, findings, self.now())
+
+    def run_jobs(self) -> list[dict[str, Any]]:
+        done: list[dict[str, Any]] = []
+        for _ in range(self.max_jobs):
+            if self.interactive_busy():
+                self.metrics['deferred_busy'] += 1
+                break
+            job = self.alerts.claim_job(self.now())
+            if job is None:
+                break
+            alert = self.alerts.get(job['alert_id'])
+            if alert is None or alert['fingerprint'] != job['fingerprint']:
+                self.alerts.complete_job(job, {'status': 'SKIPPED'}, self.now())
+                continue
+            if self.analyzer is None:            # không có LLM nền: chỉ tín hiệu detector, không gọi là Agent
+                self.alerts.complete_job(job, {'status': 'SKIPPED', 'reason': 'BACKGROUND_AGENT_DISABLED'}, self.now())
+                continue
+            try:
+                result = self.analyzer(alert)
+            except Exception as exc:  # noqa: BLE001
+                state = self.alerts.fail_job(job, type(exc).__name__.upper()[:40], self.now())
+                self.metrics['jobs_failed'] += 1
+                done.append({'alert_id': alert['alert_id'], 'state': state})
+                continue
+            if result.get('status') != 'READY':
+                state = self.alerts.fail_job(job, str(result.get('stop_reason') or 'NO_ANSWER'), self.now())
+                self.metrics['jobs_failed'] += 1
+                done.append({'alert_id': alert['alert_id'], 'state': state})
+                continue
+            ok = self.alerts.complete_job(job, result, self.now())
+            self.metrics['jobs_done'] += ok
+            done.append({'alert_id': alert['alert_id'], 'state': 'SUCCEEDED' if ok else 'SUPERSEDED'})
+        return done
+
+
+class ProactiveWorker:
+    def __init__(self, service: ProactiveService, *, tick_s: float = 20.0):
+        self.service = service
+        self.tick_s = tick_s
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, name='taskmate-proactive', daemon=True)
+            self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.service.run_jobs()
+            except Exception:  # noqa: BLE001
+                logger.exception('proactive cycle failed')
+            self._stop.wait(self.tick_s)
+
+    def stop(self, timeout: float = 5.0) -> bool:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+            if self._thread.is_alive():
+                return False
+        return True
+"""AgentGraphState = AgentState (WI-06, giữ nguyên trường + validator) + trường runtime riêng của Agent.
+
+Quy tắc với LangGraph (đã kiểm chứng bằng spike khi bắt đầu WI-09):
+- Node nhận instance Pydantic, trả dict chứa phần thay đổi; invoke() trả dict.
+- Cập nhật sai đi thẳng tới END KHÔNG bị validate → mọi node phải trả qua apply_update().
+- Không sửa state tại chỗ: copy (model_copy(deep=True)) rồi mới gọi ToolBudget.record_tool_call().
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import Field
+
+from agent.f02 import F02Extraction, MeetingInput
+from agent.f05 import F05Extraction
+from agent.hitl import ReviewOutcome
+from agent.planning import PlanStep
+from agent.routing import RouterDecision
+from shared.models import (
+    AgentState,
+    ErrorCode,
+    EventEnvelope,
+    F01Result,
+    F02Result,
+    F05Result,
+    ProposalBatch,
+    ProposedAction,
+    ReviewRequest,
+    Execution,
+    ValidationResult,
+    InternalID,
+    NonEmptyStr,
+    Recommendation,
+    StopReason,
+    StrictModel,
+    ToolObservation,
+    UtcDatetime,
+)
+
+
+@dataclass(frozen=True)
+class AgentLimits:
+    """Giới hạn ngoài ToolBudget (15 calls / 60s / 3 rejects lấy từ shared ToolBudget, SPEC §3.2).
+
+    Nguồn từng giá trị (CONFIGURABLE DEFAULTS — không phải quy định của SPEC trừ khi ghi rõ):
+    - f03_timeout_s = 45: SPEC §3.2.
+    - max_read_attempts = 2 (gồm lần đầu): Leader duyệt.
+    - max_reasoning_steps / max_non_progress_streak / max_invalid_llm_outputs = 25/3/2: Leader duyệt, đo lại D2.
+    - max_clarification_rounds = 3 mỗi thread: quyết định MVP của Leader (không phải quy định gốc SPEC).
+    - F05 extraction KHÔNG tính vào 15 lời gọi tool (Leader quyết định tạm thời); vẫn tính bước reasoning và thời gian.
+    - read_tool_timeout_s = 10, retry_backoff_s = 0.5, max_inflight_adapter_calls = 4: mặc định kỹ thuật CHƯA được
+      duyệt; SPEC §9.1 chỉ yêu cầu "có timeout".
+    - observation_summary_max_chars = 12000 (P0 2026-11-23, duyệt A1; trước: 4000): giới hạn NGỮ CẢNH, không phải thời
+      gian. 4000 ký tự chỉ chứa ~10 Work Item (~366 ký tự/item) → project 16 item luôn bị lược, guard "LLM thấy trọn"
+      của F01/F02 không thể đạt → LIMIT_REACHED. 12000 chứa ~30 item; lớn hơn vẫn lược như cũ (visible_complete=False).
+    """
+    max_reasoning_steps: int = 25
+    max_non_progress_streak: int = 3
+    max_invalid_llm_outputs: int = 2
+    max_read_attempts: int = 2
+    max_clarification_rounds: int = 3
+    read_tool_timeout_s: float = 10.0
+    f03_timeout_s: float = 45.0
+    retry_backoff_s: float = 0.5
+    observation_summary_max_chars: int = 12000
+    max_inflight_adapter_calls: int = 4
+    planning_enabled: bool = False
+    """V3.2 §13.1: Planning/Replanning chi phối vòng lặp (cờ TASKMATE_PLANNING_ENABLED, mặc định tắt)."""
+    read_only: bool = False
+    """V3.2 §4: entrypoint Agent nền — chỉ đọc/phân tích; BUILD_PROPOSAL/ASK/F02/F05 bị guard chặn."""
+
+    def recursion_limit(self) -> int:
+        # Lưới an toàn cuối: mỗi vòng tối đa ~3 node (route → execute → observe) + node mở/đóng.
+        return self.max_reasoning_steps * 4 + 10
+
+
+ObservedKind = Literal['PROJECT', 'MEMBER', 'WORK_ITEM', 'CYCLE', 'LABEL', 'STATE', 'RECOMMENDATION']
+
+
+class ObservedRecord(StrictModel):
+    """Bản ghi tối thiểu của dữ liệu ĐÃ THỰC SỰ đọc qua tool — dùng để chống ID bịa và resolve tên."""
+    kind: ObservedKind
+    source_id: NonEmptyStr
+    project_id: str | None = None
+    name: str | None = None
+    call_id: InternalID
+    tool_contract: NonEmptyStr
+    observed_at: UtcDatetime
+    attrs: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolCallRecord(StrictModel):
+    call_id: InternalID
+    tool_contract: NonEmptyStr
+    args_key: str
+    status: Literal['SUCCESS', 'ERROR', 'INCOMPLETE']
+    complete: bool
+    """Dữ liệu trang này đủ theo adapter (ToolResult.read_complete)."""
+    visible_complete: bool = True
+    """LLM thấy đủ mọi item của trang (False khi observation phải lược bớt item vì giới hạn độ dài)."""
+    unseen_ids: list[str] = Field(default_factory=list)
+    """Khi visible_complete=False: Work Item của trang mà LLM KHÔNG thấy trọn (bị lược hoặc title/description bị cắt).
+    Rỗng = không xác định (bản ghi cũ) → không được coi là đã thấy bù qua get_work_item."""
+    chain_key: str = ''
+    """tool + tham số trừ page_cursor: các trang của cùng một truy vấn có cùng chain_key."""
+    page_cursor: str | None = None
+    next_cursor: str | None = None
+    draft_fp: str | None = None
+    """Fingerprint draft lúc gọi tool phụ thuộc nội dung task (search_work_items: 'duplicate', recommend_assignees: 'f03').
+    Bằng chứng chỉ được dùng khi khớp fingerprint của draft HIỆN HÀNH (C3/C4)."""
+    run_id: str | None = None
+    """Run đã thực hiện lời gọi (guard REPEATED_TIMEOUT chỉ xét trong CÙNG run). None = bản ghi cũ trước P0."""
+    attempt_count: int = Field(default=1, ge=1)
+    """Số lần thử vật lý của lời gọi logic (dispatcher tự retry lỗi đọc tạm thời)."""
+
+
+class PendingObservation(StrictModel):
+    observation: ToolObservation
+    records: list[ObservedRecord] = Field(default_factory=list)
+    call_record: ToolCallRecord
+    recommendation: Recommendation | None = None
+    recommendation_title: str | None = None
+    """Title bản nháp đã truyền cho recommend_assignees (hạng mục F01/F02); None = bản nháp F05."""
+
+
+class F03Outcome(StrictModel):
+    """Kết quả xử lý F03 cho proposal (B3). Ghi nhận cả khi KHÔNG gọi để có căn cứ audit/trace.
+
+    status: NOT_REQUIRED (assignee được chỉ định rõ), RECOMMENDED (có Recommendation; người dùng chọn ở F06),
+            FAILED (đã gọi nhưng lỗi), SKIPPED (không gọi, có skip_reason được backend kiểm chứng).
+    """
+    status: Literal['NOT_REQUIRED', 'RECOMMENDED', 'FAILED', 'SKIPPED']
+    skip_reason: str | None = None
+    error_code: ErrorCode | None = None
+    recommendation_id: InternalID | None = None
+    data_complete: bool | None = None
+    limitations: list[str] = Field(default_factory=list)
+
+
+class F02AssigneeTarget(StrictModel):
+    """Một assignee field thuộc đúng F02 extraction đang được hỏi trong clarification."""
+    extract_id: InternalID
+    candidate_member_ids: list[NonEmptyStr] = Field(default_factory=list)
+
+
+class F02GroundedAssignee(StrictModel):
+    """Mapping đã được backend đối chiếu với reply và member records đã đọc từ Plane."""
+    extract_id: InternalID
+    member_id: NonEmptyStr
+    clarification_id: InternalID
+    reply_id: NonEmptyStr
+    evidence_quote: NonEmptyStr
+
+
+class UserTurn(StrictModel):
+    """Câu trả lời của người dùng cho một Clarification (nội dung nằm trong checkpoint, không vào trace)."""
+    reply_id: NonEmptyStr
+    clarification_id: InternalID
+    text: NonEmptyStr
+    received_at: UtcDatetime
+    f02_assignee_extract_id: InternalID | None = None
+    # Field mới có default để checkpoint cũ (kể cả WAIT_USER) vẫn deserialize được.
+    f02_assignee_targets: list[F02AssigneeTarget] = Field(default_factory=list)
+
+
+class AgentGraphState(AgentState):
+    run_id: InternalID
+    trace_id: InternalID
+    user_request: NonEmptyStr
+    previous_exchange: list[dict[str, str]] = Field(default_factory=list)
+    parent_run_id: InternalID | None = None
+
+    pending_clarification_id: InternalID | None = None
+    pending_f02_assignee_extract_id: InternalID | None = None
+    pending_f02_assignee_targets: list[F02AssigneeTarget] = Field(default_factory=list)
+    f02_grounded_assignees: dict[str, F02GroundedAssignee] = Field(default_factory=dict)
+    clarification_rounds: int = Field(default=0, ge=0)
+    user_turns: list[UserTurn] = Field(default_factory=list)
+    processed_reply_ids: list[str] = Field(default_factory=list)
+    continuation_run_id: InternalID | None = None
+    """run_id của continuation, sinh CÙNG LÚC với việc ghi nhận reply (wait_user) → nếu process chết trước khi
+    start_continuation xong, chạy lại vẫn ra đúng một continuation logic."""
+    recommendation_draft_fp: str | None = None
+    """Fingerprint ('f03') của draft mà Recommendation hiện có được tính cho (SR3/C4)."""
+    f05_turns_seen: int | None = None
+    """Số user_turns tại thời điểm trích xuất F05; có câu trả lời mới thì được trích xuất lại."""
+
+    active_elapsed_ms: int = Field(default=0, ge=0)
+    reasoning_steps: int = Field(default=0, ge=0)
+    non_progress_streak: int = Field(default=0, ge=0)
+    invalid_llm_outputs: int = Field(default=0, ge=0)
+    physical_attempts: int = Field(default=0, ge=0)
+
+    pending_decision: RouterDecision | None = None
+    queued_reads: list[RouterDecision] = Field(default_factory=list)
+    pending_stop: StopReason | None = None
+    limit_kind: str | None = None
+
+    pending_observation: PendingObservation | None = None
+    """Kết quả execute_read_tool đã chuẩn hóa (không dùng ToolResult generic trong state: checkpoint không
+    khôi phục được kiểu generic). observe đưa vào ngữ cảnh rồi xóa."""
+    tool_calls: list[ToolCallRecord] = Field(default_factory=list)
+    observed_records: dict[str, ObservedRecord] = Field(default_factory=dict)
+    guard_feedback: list[str] = Field(default_factory=list)
+
+    f05_extraction: F05Extraction | None = None
+    f05_result: F05Result | None = None
+    planned_action_id: InternalID | None = None
+    recommendation: Recommendation | None = None
+    item_recommendations: dict[str, Recommendation] = Field(default_factory=dict)
+    """F03 cho TỪNG hạng mục F01/F02 (SPEC §4.5), khóa recommendation_id. Chỉ chứa Recommendation F03 đã trả hợp lệ
+    (F07 verify bên trong F03 đạt). Không thay `recommendation` (luồng F05)."""
+    item_recommendation_titles: dict[str, str] = Field(default_factory=dict)
+    """recommendation_id → title bản nháp (đã chuẩn hóa) dùng khi gọi F03 — guard F01/F02 đối chiếu đúng hạng mục."""
+    f03_available: bool = True
+    f03_outcome: F03Outcome | None = None
+    working_notes: str = ''
+    """Ghi chú làm việc gần nhất của LLM (RouterDecision.working_notes): mang tính liên tục giữa các lượt suy luận."""
+    # V3.2 Planning/Replanning (agent/planning.py) — mặc định rỗng: checkpoint cũ và planning tắt không đổi hành vi.
+    plan: list[PlanStep] = Field(default_factory=list)
+    plan_version: int = 0
+    replan_count: int = 0
+    replan_history: list[str] = Field(default_factory=list)
+    replan_required: str | None = None
+    active_plan_step: str | None = None
+    attempted_plan_steps: list[str] = Field(default_factory=list)
+    verified_plan_steps: dict[str, list[str]] = Field(default_factory=dict)
+    plan_observations_seen: int = 0
+    last_rejected_proposal: dict[str, Any] | None = None
+    """Proposal gần nhất bị guard/F07 từ chối (đã kèm lý do trong guard_feedback) — để LLM sửa đúng phần lỗi."""
+    answer_text: str | None = None
+    answer_recommendation_id: InternalID | None = None
+    answer_basis: Literal['LLM_NO_READ', 'LLM_VERIFIED_READ', 'BACKEND_UNVERIFIED_READ', 'F03_VERIFIED_RECOMMENDATION'] | None = None
+    """B2: nguồn của câu trả lời hiển thị. BACKEND_UNVERIFIED_READ = có lần đọc chưa xác minh được → câu trả lời do
+    backend dựng từ trạng thái READ, KHÔNG dùng văn bản của LLM."""
+    answer_limitations: list[dict[str, str]] = Field(default_factory=list)
+
+    # ---- ngày 3: phạm vi tin cậy, F02, ProposalBatch, HITL
+    project_scope_locked: bool = False
+    """True khi project_id do server session cấp: LLM không được đổi sang project khác (guard PROJECT_SCOPE_LOCKED)."""
+    session_member_id: str | None = None
+    """Plane member ID của người yêu cầu do server ánh xạ từ phiên (không từ LLM/client)."""
+    meeting_input: MeetingInput | None = None
+    meeting_source_registrable: bool = False
+    """Có kho nguồn biên bản phía server (AgentDeps.meeting_sources) → LLM được chọn REGISTER_MEETING_SOURCE để biến
+    tin nhắn chat thành nguồn F02. False → guard từ chối (F07 không thể kiểm MEETING_SPAN)."""
+    f02_extraction: F02Extraction | None = None
+    f02_result: F02Result | None = None
+    f01_result: F01Result | None = None
+    """F01 Goal-to-Work (§4.1): kết quả đối chiếu KEEP/PARTIAL/CREATE/CLARIFY của lần BUILD_PROPOSAL F01 gần nhất."""
+    proposal_batch: ProposalBatch | None = None
+    validation_results: list[ValidationResult] = Field(default_factory=list)
+    validator_rejected_actions: list[ProposedAction] = Field(default_factory=list)
+    review_request: ReviewRequest | None = None
+    review_outcome: ReviewOutcome | None = None
+    executions: list[Execution] = Field(default_factory=list)
+
+    trace_outbox: list[EventEnvelope] = Field(default_factory=list)
+
+
+def record_key(kind: str, source_id: str, project_id: str | None = None) -> str:
+    if kind == 'MEMBER':
+        return f'{kind}:' + json.dumps([project_id, source_id], ensure_ascii=False)
+    return f'{kind}:{source_id}'
+
+
+def apply_update(state: AgentGraphState, update: dict[str, Any]) -> dict[str, Any]:
+    """Validate TOÀN BỘ state sau cập nhật ngay tại node (gồm validator chéo của AgentState) rồi trả update."""
+    cls = type(state)
+    merged = {name: getattr(state, name) for name in cls.model_fields}
+    merged.update(update)
+    cls.model_validate(merged)
+    return update
+
+
+class NodeTimer:
+    """Đo thời gian chạy trong MỘT node bằng đồng hồ monotonic của process hiện tại.
+
+    Thời gian Agent tích lũy nằm ở state.active_elapsed_ms (lưu được qua checkpoint); không so sánh
+    monotonic giữa các process.
+    """
+
+    def __init__(self, clock: Any):
+        self._clock = clock
+        self._start = clock.monotonic()
+        self._excluded = 0.0
+
+    def exclude(self, seconds: float) -> None:
+        """Trừ khoảng thời gian không tính vào ngân sách Agent (thời gian chạy bên trong F03, §3.2)."""
+        self._excluded += max(0.0, seconds)
+
+    def elapsed_ms(self) -> int:
+        return max(0, int(round((self._clock.monotonic() - self._start - self._excluded) * 1000)))
+
+
+def agent_time_ms(state: AgentGraphState, timer: NodeTimer) -> int:
+    return state.active_elapsed_ms + timer.elapsed_ms()
+
+
+def time_exhausted(state: AgentGraphState, timer: NodeTimer) -> bool:
+    return agent_time_ms(state, timer) >= state.tool_budget.max_run_seconds * 1000
+
+
+def latest_observation_time(state: AgentGraphState) -> datetime | None:
+    times = [o.observed_at for o in state.observations]
+    return max(times) if times else None
+
+
+def conversation_text(state: AgentGraphState) -> str:
+    """Yêu cầu gốc + các câu trả lời làm rõ (đầu vào F05 sau khi resume)."""
+    return '\n'.join([state.user_request, *(t.text for t in state.user_turns)])
+"""Điểm vào của Agent cho backend/UI: start_turn() và resume_user_reply().
+
+- Mỗi run có run_id/trace_id (UUIDv7) và ToolBudget.for_run(run_id) (D16, ToolBudget docstring).
+- Graph chạy với checkpointer (SPEC §6.1). Mặc định InMemorySaver; production truyền
+  agent.checkpoint.open_sqlite_checkpointer(path) để khôi phục được sau restart (A15).
+- WAIT_USER: graph dừng ở interrupt; resume_user_reply() tiếp tục CÙNG thread_id (quyết định MVP của Leader:
+  run_id continuation mới, giữ ngữ cảnh, ngân sách mới, tối đa 3 lần làm rõ mỗi thread).
+  Chống resume lặp: khóa theo thread (trong process) + reply_id đã xử lý lưu trong checkpoint.
+- Sau mỗi bước graph, event mới trong trace_outbox được đẩy ra TraceSink. Sau restart, runner đẩy lại từ đầu
+  outbox; sink bỏ trùng theo event_id (UNIQUE(event_id), EventEnvelope docstring).
+- recursion_limit là lưới an toàn cuối; chạm thì runner tự kết thúc run LIMIT_REACHED và ghi lại vào checkpoint.
+
+Quyết định Leader (MVP): một AgentRunner dùng chung trong một process backend; chưa hỗ trợ đa worker
+(khóa thread là khóa trong process).
+"""
+from __future__ import annotations
+
+import logging
+import threading
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from langgraph.errors import GraphRecursionError
+from langgraph.types import Command
+
+from agent import trace
+from agent.checkpoint import memory_checkpointer
+from agent.f02 import MeetingInput
+from agent.graph import AgentDeps, build_graph
+from agent.hitl import PreparedEdit, ReviewerContext, ReviewResumePayload, revise_action
+from agent.ids import new_id
+from agent.ports import TraceSink, UserReply
+from agent.state import AgentGraphState
+from shared.models import (
+    ContractError,
+    ErrorCode,
+    MessageRef,
+    ReviewDecision,
+    ReviewDecisionInput,
+    ReviewDecisionResponse,
+    StopReason,
+    ToolBudget,
+    ValidationResult,
+    WaitState,
+)
+
+log = logging.getLogger(__name__)
+
+
+class ThreadBusyError(RuntimeError):
+    """Thread đang chờ câu trả lời (WAIT_USER); phải resume, không bắt đầu turn mới đè lên."""
+
+
+@dataclass(frozen=True)
+class ResumeResult:
+    status: Literal['RESUMED', 'ALREADY_PROCESSED', 'REJECTED']
+    state: AgentGraphState | None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class ReviewSubmitResult:
+    """RESUMED: review đã có kết quả cuối, graph chạy tiếp (đúng 1 lần). WAITING: còn action chưa quyết định.
+    NOT_WAITING: graph không còn chờ review (đã xử lý trước đó). REJECTED: bị chặn trước khi tới service."""
+    status: Literal['RESUMED', 'WAITING', 'NOT_WAITING', 'REJECTED']
+    response: ReviewDecisionResponse | None
+    state: AgentGraphState | None
+    reason: str | None = None
+
+
+class AgentRunner:
+    def __init__(self, deps: AgentDeps, *, trace_sink: TraceSink | None = None, checkpointer: Any | None = None):
+        self.deps = deps
+        self.sink = trace_sink
+        self.checkpointer = checkpointer if checkpointer is not None else memory_checkpointer()
+        self.graph = build_graph(deps, checkpointer=self.checkpointer)
+        self._locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
+
+    # ------------------------------------------------------------------ API
+
+    def start_turn(self, *, thread_id: str, session_user_id: str, user_request: str,
+                   project_id: str | None = None, session_member_id: str | None = None,
+                   previous_exchange: list[dict[str, str]] | None = None) -> AgentGraphState:
+        """F05/chat. session_user_id, project_id và session_member_id (nếu có) phải lấy từ phiên phía server,
+        không từ LLM/client. Có project_id → phạm vi project bị khóa (LLM không đổi được project)."""
+        with self._lock(thread_id):
+            self._ensure_idle(thread_id)
+            return self._start(thread_id, session_user_id=session_user_id, user_request=user_request,
+                               project_id=project_id, session_member_id=session_member_id,
+                               previous_exchange=previous_exchange)
+
+    def start_meeting(self, *, thread_id: str, session_user_id: str, project_id: str, source_ref: str,
+                      meeting_text: str, session_member_id: str | None = None) -> AgentGraphState:
+        """F02 Meeting-to-Work (Contracts §4: meeting_text, project_id, source_ref). project_id BẮT BUỘC từ phiên;
+        source_hash do server tính (D11). meeting_text chỉ đi vào F02 extraction như dữ liệu không tin cậy."""
+        if not project_id:
+            raise ValueError('F02 cần project_id từ server session')
+        meeting = MeetingInput.build(source_ref=source_ref, meeting_text=meeting_text)
+        with self._lock(thread_id):
+            self._ensure_idle(thread_id)
+            return self._start(thread_id, session_user_id=session_user_id,
+                               user_request=f'Chuyển biên bản họp {source_ref} thành đề xuất công việc (F02)',
+                               project_id=project_id, session_member_id=session_member_id, meeting=meeting)
+
+    def submit_review(self, *, thread_id: str, reviewer: ReviewerContext,
+                      decision: ReviewDecisionInput) -> ReviewSubmitResult:
+        """POST /reviews/{id}/decisions phía Agent (Contracts §6, §12; D25). reviewer do backend dựng từ server session.
+
+        Thứ tự: (1) thread tồn tại và có review service, (2) review_request_id thuộc thread này, (3) service kiểm
+        scope/quyền/revision/hash/trạng thái/hết hạn + idempotency submission_id, (4) CHỈ khi service báo review đã có
+        kết quả cuối VÀ graph đang dừng ở wait_review thì resume (một lần duy nhất; khóa thread chống chạy song song).
+        Quyết định trùng / sai không bao giờ làm graph chạy lại."""
+        review = self.deps.review
+        with self._lock(thread_id):
+            snapshot = self.graph.get_state(self._config(thread_id))
+            if review is None or not snapshot.values:
+                return ReviewSubmitResult('REJECTED', None, None, 'thread hoặc review service không tồn tại')
+            state = AgentGraphState.model_validate(snapshot.values)
+            if state.review_request_id is None or decision.review_request_id != state.review_request_id:
+                return ReviewSubmitResult('REJECTED', None, None, 'review_request_id không thuộc thread')
+            if reviewer.project_id != state.project_id:
+                # Không gọi service với reviewer khác project; không trả state cho reviewer ngoài phạm vi.
+                return ReviewSubmitResult('REJECTED', None, None, 'reviewer khác project (SCOPE_VIOLATION)')
+            now = self.deps.clock.now()
+            prepared = self._prepare_edits(state, decision, now)
+            if prepared is None:
+                response = review.submit_decisions(decision, reviewer=reviewer, now=now)
+            else:
+                # EDIT không phải quyết định cuối: service áp bản sửa ĐÃ QUA F07 ngay trong review đang mở (kiểm lại
+                # revision/hash trong transaction) và review vẫn chờ → không resume, không F08.
+                response = review.submit_decisions(decision, reviewer=reviewer, now=now, prepared_edits=prepared,
+                                                   requester_member_id=state.session_member_id)
+            waiting = 'wait_review' in snapshot.next
+            outcome = review.get_outcome(state.review_request_id)
+            if waiting and outcome is not None:  # review đã có kết quả cuối (lần gửi này hoặc trước đó) → resume đúng 1 lần
+                final = self._drive(thread_id, Command(resume=ReviewResumePayload(
+                    review_request_id=state.review_request_id, submission_id=decision.submission_id).model_dump()), state)
+                return ReviewSubmitResult('RESUMED', response, final)
+            return ReviewSubmitResult('WAITING' if waiting else 'NOT_WAITING', response, state)
+
+    def _prepare_edits(self, state: AgentGraphState, decision: ReviewDecisionInput,
+                       now) -> dict[str, PreparedEdit] | None:
+        """Dựng revision mới cho từng EDIT từ bản HIỆN TẠI trong F06 và chạy F07 validate_proposal trên ĐÚNG bản đó
+        (ngoài khóa service). None = không có EDIT. Không có bản chuẩn bị cho một EDIT → service từ chối (fail closed).
+        Service kiểm lại trong transaction rằng bản gốc chưa đổi, nên F07 gắn chính xác payload + revision được lưu."""
+        edits = [d for d in decision.decisions if d.decision == ReviewDecision.EDIT]
+        if not edits:
+            return None
+        current_of = getattr(self.deps.review, 'current_actions', None)
+        current = current_of(decision.review_request_id) if callable(current_of) else {}
+        # Một bản đọc Plane MỚI cho mọi EDIT của lần gửi này (như build_proposal): F07 không đọc lại roster/danh sách
+        # cho từng action; vẫn là dữ liệu đọc ngay lúc gửi, không dùng lại bản đọc của lần dựng trang.
+        for_batch = getattr(self.deps.validator, 'for_batch', None)
+        validate = for_batch(state.project_id) if callable(for_batch) else self.deps.validator.validate_proposal
+        out: dict[str, PreparedEdit] = {}
+        for item in edits:
+            cur = current.get(item.action_id)
+            if (cur is None or item.edited_payload is None or cur.revision != item.revision
+                    or cur.payload_hash != item.reviewed_payload_hash or item.edited_payload.operation != cur.operation):
+                continue
+            try:
+                candidate = revise_action(cur, item.edited_payload)
+            except Exception:  # noqa: BLE001 — payload không tạo được revision hợp lệ → service từ chối
+                continue
+            try:
+                vr = validate(
+                    candidate, session_user_id=state.session_user_id, session_member_id=state.session_member_id,
+                    project_id=state.project_id, now=now)
+            except Exception as exc:  # noqa: BLE001 — F07 lỗi → không bao giờ coi là đạt
+                out[item.action_id] = PreparedEdit(candidate, None, (ContractError(
+                    code=ErrorCode.UPSTREAM_ERROR, retryable=False,
+                    safe_message=f'Không kiểm tra được bản sửa ({type(exc).__name__}); bản trước đó được giữ nguyên.'),))
+                continue
+            if not isinstance(vr, ValidationResult):
+                out[item.action_id] = PreparedEdit(candidate, None, (ContractError(
+                    code=ErrorCode.UPSTREAM_ERROR, retryable=False,
+                    safe_message='Kết quả kiểm tra bản sửa không hợp lệ; bản trước đó được giữ nguyên.'),))
+                continue
+            out[item.action_id] = PreparedEdit(candidate, vr, tuple(vr.errors))
+        return out
+
+    def expire_review(self, *, thread_id: str) -> ReviewSubmitResult:
+        """Job phía server (D20): review quá 24h → EXPIRED; graph tiếp tục, action EXPIRED (không write)."""
+        review = self.deps.review
+        with self._lock(thread_id):
+            snapshot = self.graph.get_state(self._config(thread_id))
+            if review is None or not snapshot.values:
+                return ReviewSubmitResult('REJECTED', None, None, 'thread hoặc review service không tồn tại')
+            state = AgentGraphState.model_validate(snapshot.values)
+            if 'wait_review' not in snapshot.next or state.review_request_id is None or not hasattr(review, 'expire_if_due'):
+                return ReviewSubmitResult('NOT_WAITING', None, state)
+            if not review.expire_if_due(state.review_request_id, self.deps.clock.now()):
+                return ReviewSubmitResult('WAITING', None, state)
+            final = self._drive(thread_id, Command(resume=ReviewResumePayload(
+                review_request_id=state.review_request_id, submission_id='system:expiry').model_dump()), state)
+            return ReviewSubmitResult('RESUMED', None, final)
+
+    def resume_user_reply(self, *, thread_id: str, session_user_id: str, reply: UserReply) -> ResumeResult:
+        """Thứ tự kiểm tra: (1) thread tồn tại, (2) ACTOR — trước mọi dedup/flush/trả state, (3) reply đã nhận?
+        (4) đang chờ đúng câu hỏi? Actor sai / thread không tồn tại: không trả state, không đẩy event."""
+        with self._lock(thread_id):
+            snapshot = self.graph.get_state(self._config(thread_id))
+            if not snapshot.values:
+                return ResumeResult('REJECTED', None, 'thread không tồn tại')
+            state = AgentGraphState.model_validate(snapshot.values)
+            if session_user_id != state.session_user_id:
+                return ResumeResult('REJECTED', None, 'actor không có quyền với thread')
+            if reply.reply_id in state.processed_reply_ids:
+                if snapshot.next and 'wait_user' not in snapshot.next and 'wait_review' not in snapshot.next:
+                    # Reply ĐÃ NHẬN (checkpoint sau wait_user) nhưng continuation CHƯA HOÀN TẤT (process chết giữa
+                    # các node) → chạy tiếp từ checkpoint, không ghi reply lần hai, không tạo continuation thứ hai.
+                    final = self._drive(thread_id, None, state)
+                    return ResumeResult('RESUMED', final, 'recovered_after_restart')
+                self._flush(state, 0)  # đẩy lại outbox (sink bỏ trùng theo event_id)
+                return ResumeResult('ALREADY_PROCESSED', state)
+            if 'wait_user' not in snapshot.next or state.wait_state != WaitState.WAIT_USER:
+                return ResumeResult('REJECTED', state, 'thread không ở trạng thái WAIT_USER')
+            if reply.clarification_id != state.pending_clarification_id:
+                return ResumeResult('REJECTED', state, 'clarification_id không khớp câu hỏi đang chờ')
+            final = self._drive(thread_id, Command(resume=reply.model_dump(mode='json')), state)
+            return ResumeResult('RESUMED', final)
+
+    def get_state(self, thread_id: str) -> AgentGraphState | None:
+        snapshot = self.graph.get_state(self._config(thread_id))
+        return AgentGraphState.model_validate(snapshot.values) if snapshot.values else None
+
+    # ------------------------------------------------------------------ nội bộ
+
+    def _ensure_idle(self, thread_id: str) -> None:
+        snapshot = self.graph.get_state(self._config(thread_id))
+        if snapshot.next:
+            raise ThreadBusyError(f'thread {thread_id} đang chờ ở {snapshot.next}; dùng resume_user_reply/submit_review')
+
+    def _start(self, thread_id: str, *, session_user_id: str, user_request: str, project_id: str | None,
+               session_member_id: str | None, meeting: MeetingInput | None = None,
+               previous_exchange: list[dict[str, str]] | None = None) -> AgentGraphState:
+        run_id = new_id()
+        now = self.deps.clock.now()
+        initial = AgentGraphState(
+            thread_id=thread_id,
+            session_user_id=session_user_id,
+            project_id=project_id,
+            project_scope_locked=project_id is not None,
+            session_member_id=session_member_id,
+            meeting_input=meeting,
+            previous_exchange=previous_exchange or [],
+            messages=[MessageRef(message_id=new_id(), role='USER',
+                                 content_ref='meeting_input' if meeting else 'user_request', created_at=now)],
+            tool_budget=ToolBudget.for_run(run_id),
+            run_id=run_id,
+            trace_id=new_id(),
+            user_request=user_request,
+        )
+        return self._drive(thread_id, initial, initial)
+
+    def _config(self, thread_id: str) -> dict[str, Any]:
+        return {'recursion_limit': self.deps.limits.recursion_limit(), 'configurable': {'thread_id': thread_id}}
+
+    def _lock(self, thread_id: str) -> threading.Lock:
+        with self._locks_guard:
+            return self._locks.setdefault(thread_id, threading.Lock())
+
+    def _drive(self, thread_id: str, graph_input: Any, before: AgentGraphState) -> AgentGraphState:
+        config = self._config(thread_id)
+        last = before
+        emitted = 0
+        try:
+            # durability='sync': checkpoint của mỗi bước được ghi XONG trước bước sau và trước khi runner đẩy trace
+            # → không có event nào cho state chưa được lưu, và crash giữa hai node để lại checkpoint xác định.
+            for values in self.graph.stream(graph_input, config=config, stream_mode='values', durability='sync'):
+                if not isinstance(values, dict) or '__interrupt__' in values:
+                    continue
+                last = AgentGraphState.model_validate(values)
+                emitted = self._flush(last, emitted)
+        except GraphRecursionError:
+            last = self._recursion_stop(last)
+            self.graph.update_state(config, {k: getattr(last, k) for k in AgentGraphState.model_fields}, as_node='finish')
+            emitted = self._flush(last, emitted)
+        snapshot = self.graph.get_state(config)
+        if snapshot.values:
+            last = AgentGraphState.model_validate(snapshot.values)
+            self._flush(last, emitted)
+        return last
+
+    def _flush(self, state: AgentGraphState, emitted: int) -> int:
+        if self.sink is None:
+            return len(state.trace_outbox)
+        for index, ev in enumerate(state.trace_outbox[emitted:], start=emitted):
+            try:
+                self.sink.emit(ev)
+            except Exception:  # noqa: BLE001 — trace không thay thế audit (§10.1), không đổi kết quả Agent
+                log.warning('TraceSink.emit lỗi cho event %s (%s)', ev.event_id, ev.event_type.value, exc_info=True)
+                return index
+        return len(state.trace_outbox)
+
+    def _recursion_stop(self, state: AgentGraphState) -> AgentGraphState:
+        waiting = state.wait_state != WaitState.NONE
+        stop = None if waiting else StopReason.LIMIT_REACHED
+        base = state.model_copy(update={'pending_stop': None, 'pending_decision': None, 'limit_kind': 'recursion_limit'})
+        ev = trace.run_finished(base, self.deps.clock.now(), stop_reason=stop, wait_state=state.wait_state,
+                                limit_kind='recursion_limit', action_ids=[a.action_id for a in state.draft_actions])
+        return AgentGraphState.model_validate({
+            **{k: getattr(base, k) for k in AgentGraphState.model_fields},
+            'stop_reason': stop,
+            'trace_outbox': [*state.trace_outbox, ev],
+        })
+"""Ghép các tầng V3.2 theo cờ (mặc định TẮT — không cờ nào bật thì runtime y hệt V2):
+
+- TASKMATE_CACHE_ENABLED     → SyncStore + CachedPlaneRead (PREFER_LOCAL) cho Agent/F03 và view Dashboard/Work Items.
+- TASKMATE_SYNC_ENABLED      → SyncWorker nền (FAST 300s, FULL 900s, ≤3 project song song, nhường chat).
+- TASKMATE_PROACTIVE_ENABLED → detector sau mỗi lần publish + ProactiveWorker (Agent nền READ-only, cùng provider LLM).
+- TASKMATE_PLANNING_ENABLED  → Planning/Replanning (runtime/wiring.build_runtime).
+
+Worker chạy dưới dạng thread trong process UI/backend (process này vốn chỉ có READ credential — G07). Tách process
+riêng là bước sau (ghi rõ trong báo cáo). F07/F08 không bao giờ dùng cache.
+"""
+from __future__ import annotations
+
+import os
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+
+class InteractiveGate:
+    """Đếm lượt tương tác đang chạy (chat/F02/trả lời/quyết định) — worker nền hoãn việc mới khi > 0 (ưu tiên chat)."""
+
+    _WRAPPED = ('start_turn', 'start_meeting', 'resume_user_reply', 'submit_review')
+
+    def __init__(self) -> None:
+        self._n = 0
+        self._lock = threading.Lock()
+
+    def busy(self) -> bool:
+        return self._n > 0
+
+    def __enter__(self):
+        with self._lock:
+            self._n += 1
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        with self._lock:
+            self._n -= 1
+
+    def wrap(self, runner: Any) -> None:
+        for name in self._WRAPPED:
+            orig = getattr(runner, name, None)
+            if orig is None:
+                continue
+
+            def wrapped(*a: Any, _orig=orig, **k: Any):
+                with self:
+                    return _orig(*a, **k)
+            setattr(runner, name, wrapped)
+
+
+def flag(name: str) -> bool:
+    return (os.getenv(name) or '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+@dataclass
+class V3Services:
+    workspace: str
+    gateway: Any = None
+    sync_store: Any = None
+    sync_service: Any = None
+    sync_worker: Any = None
+    alerts: Any = None
+    proactive: Any = None
+    proactive_worker: Any = None
+    flags: dict[str, bool] = field(default_factory=dict)
+
+    @property
+    def any_enabled(self) -> bool:
+        return any(v for k, v in self.flags.items() if not k.startswith('_'))
+
+    def wiring(self) -> dict[str, str]:
+        out = {f'v3_{k}': ('ON' if v else 'OFF') for k, v in self.flags.items() if not k.startswith('_')}
+        if self.gateway is not None:
+            out['v3_cache_stats'] = str(self.gateway.stats)
+        return out
+
+    def start(self) -> None:
+        if self.sync_worker is not None:
+            self.sync_worker.start()
+        if self.proactive_worker is not None:
+            self.proactive_worker.start()
+
+    def close(self) -> None:
+        if self.flags.get('_closed'):
+            return
+        stopped = True
+        for worker in (self.sync_worker, self.proactive_worker):
+            if worker is not None:
+                if worker.stop() is False:
+                    stopped = False
+        if not stopped:
+            raise RuntimeError('V3_WORKERS_STILL_RUNNING')
+        for store in (self.alerts, self.sync_store):
+            if store is not None:
+                store.close()
+        self.flags['_closed'] = True
+
+
+def build_v3(*, data_dir: str | Path, live_plane: Any, project_ids: Callable[[], Iterable[str]],
+             interactive_busy: Callable[[], bool], workspace: str | None = None,
+             analyzer_factory: Callable[[Any], Callable[[dict], dict] | None] | None = None) -> V3Services:
+    """analyzer_factory(gateway_or_live_plane) → analyzer cho job nền (None = chỉ tín hiệu detector)."""
+    flags = {'cache': flag('TASKMATE_CACHE_ENABLED'), 'sync': flag('TASKMATE_SYNC_ENABLED'),
+             'proactive': flag('TASKMATE_PROACTIVE_ENABLED'), 'planning': flag('TASKMATE_PLANNING_ENABLED')}
+    ws = workspace or os.getenv('PLANE_WORKSPACE_SLUG') or 'local'
+    v3 = V3Services(workspace=ws, flags=flags)
+    if not (flags['cache'] or flags['sync'] or flags['proactive']):
+        return v3
+    from sync.read_adapter import CachedPlaneRead
+    from sync.service import SyncService, SyncWorker
+    from sync.store import SyncStore
+
+    data = Path(data_dir)
+    v3.sync_store = SyncStore(data / 'v3_sync.sqlite3')
+    if flags['cache']:
+        v3.gateway = CachedPlaneRead(live_plane, v3.sync_store, workspace=ws, mode='PREFER_LOCAL')
+    on_published = None
+    if flags['proactive']:
+        from proactive.service import ProactiveService, ProactiveWorker
+        from proactive.store import AlertStore
+        v3.alerts = AlertStore(data / 'v3_alerts.sqlite3')
+        analyzer = analyzer_factory(v3.gateway or live_plane) if analyzer_factory is not None else None
+        v3.proactive = ProactiveService(v3.alerts, v3.sync_store, workspace=ws, analyzer=analyzer,
+                                        interactive_busy=interactive_busy)
+        v3.proactive_worker = ProactiveWorker(v3.proactive)
+        on_published = v3.proactive.on_snapshot_published
+    if flags['sync'] or flags['proactive'] or flags['cache']:   # cache không có sync = không bao giờ có snapshot
+        v3.sync_service = SyncService(v3.sync_store, live_plane, workspace=ws, project_ids=project_ids,
+                                      interactive_busy=interactive_busy, on_published=on_published)
+        if flags['sync']:
+            v3.sync_worker = SyncWorker(v3.sync_service)
+    return v3
+
+
+def background_analyzer_factory(llm: Any, recommender_factory: Callable[[Any], Any] | None):
+    """Agent nền = cùng lõi LangGraph, cùng provider LLM của runtime, entrypoint READ-only, checkpointer riêng (bộ nhớ)."""
+    def make(plane: Any):
+        from agent.graph import AgentDeps
+        from agent.runner import AgentRunner
+        from agent.state import AgentLimits
+        from proactive.service import AgentAnalyzer
+        from runtime.wiring import SystemClock
+
+        def runner():
+            rec = recommender_factory(plane) if recommender_factory is not None else None
+            deps = AgentDeps(plane=plane, llm=llm, clock=SystemClock(), recommender=rec,
+                             limits=AgentLimits(read_only=True, planning_enabled=flag('TASKMATE_PLANNING_ENABLED')))
+            return AgentRunner(deps)       # không validator/review/executor: BUILD_PROPOSAL fail closed
+        return AgentAnalyzer(runner)
+    return make

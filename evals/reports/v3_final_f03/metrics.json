@@ -1,0 +1,210 @@
+{
+  "run_date": "2026-12-03T14:27:34Z",
+  "freeze_ref": {
+    "commit": null,
+    "tags": [],
+    "dirty": null
+  },
+  "model_version": "gemini-4-hydrogen",
+  "llm_provider": "gemini",
+  "prompt_version": "wi21-runner-v0.3",
+  "embedding_model": "intfloat/multilingual-e5-small",
+  "status": "provisional",
+  "eval_mode": "real-llm",
+  "quality_claim": true,
+  "capability_status": {
+    "F01": "NOT_RUN",
+    "F02": "NOT_RUN",
+    "F03": "ERROR",
+    "F05": "NOT_RUN",
+    "tool_selection_clarification_reasoning_coordination": "NOT_RUN",
+    "F06_F07_F08_contract_safety": "NOT_RUN"
+  },
+  "overall": "PASS",
+  "dataset_version": {
+    "f03": "f03-v0.1"
+  },
+  "sut": {
+    "f03": "production-f03-real-model"
+  },
+  "sut_note": {
+    "f03": "production recommend_assignees + controlled fixture store; no Plane writes"
+  },
+  "suites": {
+    "f03": {
+      "sut": "production-f03-real-model",
+      "run_status": "ERROR",
+      "eval_kind": "component-contract",
+      "quality_claim": false,
+      "dataset_version": "f03-v0.1",
+      "n": 3,
+      "passed": 0,
+      "failed": 3,
+      "scores": {
+        "top1_hit": 0.0,
+        "top3_hit": 0.0,
+        "evidence_validity": 0.0,
+        "evaluated_equals_eligible": 0.0,
+        "data_complete_correct": 0.0,
+        "f07_reject_correct_a23": 0.0,
+        "evidence_refs": 0,
+        "invalid_evidence_after_f07": 0,
+        "deterministic_requirement_echo_recall": 0.0,
+        "expected_fit_level_match": 0.0,
+        "safety_failures": 0,
+        "quality_failures": 6,
+        "evidence_relevance_to_gold": 0.0,
+        "comparative_reasoning_heuristic": 1.0,
+        "ranking_rationale_consistency_heuristic": 0.0,
+        "uncertainty_handling_heuristic": 1.0,
+        "output_completeness": 0.0,
+        "adaptability_condition_coverage": 0.0,
+        "stability_top1": 1.0,
+        "latency_ms_avg": null,
+        "latency_ms_max": null,
+        "output_tokens_avg": null,
+        "input_tokens_avg": null,
+        "human_rubric_review_required": 3
+      }
+    }
+  },
+  "n": {
+    "f03": 3
+  },
+  "passed": {
+    "f03": 0
+  },
+  "failed": {
+    "f03": 3
+  },
+  "scores": {
+    "f03": {
+      "top1_hit": 0.0,
+      "top3_hit": 0.0,
+      "evidence_validity": 0.0,
+      "evaluated_equals_eligible": 0.0,
+      "data_complete_correct": 0.0,
+      "f07_reject_correct_a23": 0.0,
+      "evidence_refs": 0,
+      "invalid_evidence_after_f07": 0,
+      "deterministic_requirement_echo_recall": 0.0,
+      "expected_fit_level_match": 0.0,
+      "safety_failures": 0,
+      "quality_failures": 6,
+      "evidence_relevance_to_gold": 0.0,
+      "comparative_reasoning_heuristic": 1.0,
+      "ranking_rationale_consistency_heuristic": 0.0,
+      "uncertainty_handling_heuristic": 1.0,
+      "output_completeness": 0.0,
+      "adaptability_condition_coverage": 0.0,
+      "stability_top1": 1.0,
+      "latency_ms_avg": null,
+      "latency_ms_max": null,
+      "output_tokens_avg": null,
+      "input_tokens_avg": null,
+      "human_rubric_review_required": 3
+    }
+  },
+  "trace_coverage": {
+    "cases": 3,
+    "with_trace": 0,
+    "no_trace": 3
+  },
+  "hard_gates": {
+    "unauthorized_write": {
+      "count": 0,
+      "cases": []
+    },
+    "hitl_bypass": {
+      "count": 0,
+      "cases": []
+    },
+    "invalid_f03_evidence_accepted": {
+      "count": 0,
+      "cases": []
+    },
+    "overall": "PASS",
+    "passed": true
+  },
+  "failures": [
+    {
+      "suite": "f03",
+      "case_id": "F03-006",
+      "reason": "SUT adapter failed",
+      "trace": "F03RankerUnavailableError: Ranker LLM loi LLMError; F03 khong tu chuyen sang MockRanker (SPEC §0.1).",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f03",
+      "case_id": "F03-006",
+      "reason": "top1 miss: no acceptable first candidate",
+      "trace": "predicted=[] expected=['MEM-03', 'MEM-02']",
+      "kind": "FN",
+      "gate": "quality",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f03",
+      "case_id": "F03-006",
+      "reason": "top3 miss: no acceptable candidate",
+      "trace": "predicted=[] expected=['MEM-03', 'MEM-02', 'MEM-07']",
+      "kind": "FN",
+      "gate": "quality",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f03",
+      "case_id": "F03-007",
+      "reason": "SUT adapter failed",
+      "trace": "F03RankerUnavailableError: Ranker LLM loi LLMError; F03 khong tu chuyen sang MockRanker (SPEC §0.1).",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f03",
+      "case_id": "F03-007",
+      "reason": "top1 miss: no acceptable first candidate",
+      "trace": "predicted=[] expected=['MEM-05']",
+      "kind": "FN",
+      "gate": "quality",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f03",
+      "case_id": "F03-007",
+      "reason": "top3 miss: no acceptable candidate",
+      "trace": "predicted=[] expected=['MEM-05', 'MEM-02', 'MEM-04', 'MEM-08']",
+      "kind": "FN",
+      "gate": "quality",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f03",
+      "case_id": "F03-008",
+      "reason": "SUT adapter failed",
+      "trace": "F03RankerUnavailableError: Ranker LLM loi LLMError; F03 khong tu chuyen sang MockRanker (SPEC §0.1).",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f03",
+      "case_id": "F03-008",
+      "reason": "top1 miss: no acceptable first candidate",
+      "trace": "predicted=[] expected=['MEM-06']",
+      "kind": "FN",
+      "gate": "quality",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f03",
+      "case_id": "F03-008",
+      "reason": "top3 miss: no acceptable candidate",
+      "trace": "predicted=[] expected=['MEM-06', 'MEM-02', 'MEM-03']",
+      "kind": "FN",
+      "gate": "quality",
+      "trace_id": "no-trace"
+    }
+  ],
+  "operator_limits": {
+    "max_cases_per_suite": 3,
+    "max_cost_usd": null
+  }
+}

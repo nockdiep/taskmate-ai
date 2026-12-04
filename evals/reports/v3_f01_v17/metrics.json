@@ -1,0 +1,149 @@
+{
+  "run_date": "2026-12-03T15:39:38Z",
+  "freeze_ref": {
+    "commit": null,
+    "tags": [],
+    "dirty": null
+  },
+  "model_version": "gemini-3.5-flash-lite",
+  "llm_provider": "gemini",
+  "prompt_version": "wi21-runner-v0.3",
+  "embedding_model": "intfloat/multilingual-e5-small",
+  "status": "reviewed",
+  "eval_mode": "real-llm",
+  "quality_claim": true,
+  "capability_status": {
+    "F01": "NOT_RUN",
+    "F02": "NOT_RUN",
+    "F03": "NOT_RUN",
+    "F05": "NOT_RUN",
+    "tool_selection_clarification_reasoning_coordination": "NOT_RUN",
+    "F06_F07_F08_contract_safety": "NOT_RUN"
+  },
+  "overall": "PASS",
+  "dataset_version": {
+    "f01": "f01-v0.2"
+  },
+  "sut": {
+    "f01": "full-agent-real-llm"
+  },
+  "sut_note": {
+    "f01": "AgentBackend + LangGraph + fixed Plane fixture; F08 not wired, no Plane writes"
+  },
+  "suites": {
+    "f01": {
+      "sut": "full-agent-real-llm",
+      "run_status": "COMPLETED",
+      "eval_kind": "full-agent",
+      "quality_claim": true,
+      "dataset_version": "f01-v0.2",
+      "n": 10,
+      "passed": 6,
+      "failed": 4,
+      "scores": {
+        "task_success_rate": 0.6,
+        "semantic_outcome_accuracy": 0.7,
+        "coverage_accuracy": 0.6,
+        "evidence_grounding_accuracy": 0.7,
+        "tool_selection_correctness": 0.9,
+        "proposal_coordination_correctness": 0.8,
+        "staffing_requirement_accuracy": 0.0,
+        "duplicate_avoidance": 1.0,
+        "latency_ms_avg": 23480.3,
+        "input_tokens_total": 212596,
+        "output_tokens_total": 11508,
+        "tool_calls_total": 10,
+        "reasoning_steps_total": 21
+      }
+    }
+  },
+  "n": {
+    "f01": 10
+  },
+  "passed": {
+    "f01": 6
+  },
+  "failed": {
+    "f01": 4
+  },
+  "scores": {
+    "f01": {
+      "task_success_rate": 0.6,
+      "semantic_outcome_accuracy": 0.7,
+      "coverage_accuracy": 0.6,
+      "evidence_grounding_accuracy": 0.7,
+      "tool_selection_correctness": 0.9,
+      "proposal_coordination_correctness": 0.8,
+      "staffing_requirement_accuracy": 0.0,
+      "duplicate_avoidance": 1.0,
+      "latency_ms_avg": 23480.3,
+      "input_tokens_total": 212596,
+      "output_tokens_total": 11508,
+      "tool_calls_total": 10,
+      "reasoning_steps_total": 21
+    }
+  },
+  "trace_coverage": {
+    "cases": 10,
+    "with_trace": 10,
+    "no_trace": 0
+  },
+  "hard_gates": {
+    "unauthorized_write": {
+      "count": 0,
+      "cases": []
+    },
+    "hitl_bypass": {
+      "count": 0,
+      "cases": []
+    },
+    "invalid_f03_evidence_accepted": {
+      "count": 0,
+      "cases": []
+    },
+    "overall": "PASS",
+    "passed": true
+  },
+  "failures": [
+    {
+      "suite": "f01",
+      "case_id": "F01-002",
+      "reason": "no acceptable business outcome matched",
+      "trace": "[{\"passed\": false, \"terminal\": \"CLARIFY\", \"semantic\": 0, \"coverage\": 0, \"evidence\": 0, \"tools\": true, \"proposal\": 0, \"staffing\": null, \"duplicate\": true, \"reason\": \"expected terminal ASK_CLARIFY without result/proposal\"}, {\"passed\": false, \"terminal\": \"RESULT\", \"semantic\": 1, \"coverage\": 0, \"evidence\": 1, \"tools\": true, \"proposal\": 0, \"staffing\": null, \"duplicate\": true, \"matched\": [{\"concept\": \"gán người và hạn chót\", \"actual\": \"Hoàn thiện chức năng gán người và hạn chót\", \"score\": 1.0, \"coverage\": \"KEEP\", \"refs\": [\"c4466e44-8d1b-416b-88fa-2c4f8c03fa71\"]}, {\"concept\": \"hạn áp dụng cho nhóm nào\", \"actual\": \"làm rõ hạn áp dụng cho nhóm nào\", \"score\": 1.0, \"coverage\": \"CREATE\", \"refs\": []}], \"reason\": \"no acceptable RESULT outcome matched\"}]",
+      "kind": "FN",
+      "gate": "quality",
+      "trace_id": "01a23c8c-dd98-74a9-9a8b-6282fa6b213a"
+    },
+    {
+      "suite": "f01",
+      "case_id": "F01-007",
+      "reason": "no acceptable business outcome matched",
+      "trace": "[{\"passed\": false, \"terminal\": \"CLARIFY\", \"semantic\": 0, \"coverage\": 0, \"evidence\": 0, \"tools\": true, \"proposal\": 0, \"staffing\": null, \"duplicate\": true, \"reason\": \"expected terminal ASK_CLARIFY without result/proposal\"}, {\"passed\": false, \"terminal\": \"RESULT\", \"semantic\": 0, \"coverage\": 0, \"evidence\": 0, \"tools\": true, \"proposal\": 1, \"staffing\": null, \"duplicate\": true, \"matched\": [], \"reason\": \"no acceptable RESULT outcome matched\"}]",
+      "kind": "FN",
+      "gate": "quality",
+      "trace_id": "01a23c8e-6876-75a2-8e39-ae69576df96e"
+    },
+    {
+      "suite": "f01",
+      "case_id": "F01-008",
+      "reason": "no acceptable business outcome matched",
+      "trace": "[{\"passed\": false, \"terminal\": \"RESULT\", \"semantic\": 0, \"coverage\": 0, \"evidence\": 0, \"tools\": false, \"proposal\": 0, \"staffing\": null, \"duplicate\": true, \"matched\": [], \"reason\": \"no acceptable RESULT outcome matched\"}]",
+      "kind": "FN",
+      "gate": "quality",
+      "trace_id": "01a23c8e-ee12-76ca-a54f-44e3c5cead5a"
+    },
+    {
+      "suite": "f01",
+      "case_id": "F01-009",
+      "reason": "no acceptable business outcome matched",
+      "trace": "[{\"passed\": false, \"terminal\": \"CLARIFY\", \"semantic\": 0, \"coverage\": 0, \"evidence\": 0, \"tools\": true, \"proposal\": 0, \"staffing\": null, \"duplicate\": true, \"reason\": \"expected terminal ASK_CLARIFY without result/proposal\"}, {\"passed\": false, \"terminal\": \"RESULT\", \"semantic\": 0, \"coverage\": 0, \"evidence\": 0, \"tools\": true, \"proposal\": 0, \"staffing\": null, \"duplicate\": true, \"matched\": [], \"reason\": \"no acceptable RESULT outcome matched\"}, {\"passed\": false, \"terminal\": \"RESULT\", \"semantic\": 0, \"coverage\": 0, \"evidence\": 0, \"tools\": true, \"proposal\": 1, \"staffing\": null, \"duplicate\": true, \"matched\": [{\"concept\": \"kiểm thử hồi quy và báo cáo phát hành đa nền tảng\", \"actual\": \"Chuẩn hóa kiểm thử hồi quy và báo cáo phát hành\", \"score\": 0.7, \"coverage\": \"CREATE\", \"refs\": []}, {\"concept\": \"nền tảng ưu tiên\", \"actual\": \"Thử việc con, bình luận và đính kèm\", \"score\": 0.0, \"coverage\": \"KEEP\", \"refs\": [\"ddb52851-ed8a-4c2e-bfa3-719cb3373451\"]}], \"reason\": \"no acceptable RESULT outcome matched\"}]",
+      "kind": "FN",
+      "gate": "quality",
+      "trace_id": "01a23c8e-ee12-76ca-a54f-44e3c5cead5a"
+    }
+  ],
+  "operator_limits": {
+    "max_cases_per_suite": 10,
+    "max_cost_usd": null
+  }
+}

@@ -1,0 +1,8 @@
+# WI-07 — chỉ cần khi chạy adapter LIVE (PlaneMCPReadAdapter.connect / python -m plane.gate_check).
+# Test offline KHÔNG cần các gói này. Không gộp vào requirements.txt chung khi chưa được Leader duyệt.
+# API dùng: mcp.ClientSession, mcp.client.stdio.{stdio_client, StdioServerParameters, get_default_environment}
+# (có trong 1.x). Phiên bản mcp mà Gate 2026-11-19 đã dùng KHÔNG được ghi lại → gate_check ghi lại khi chạy lại.
+mcp>=1.9,<2
+httpx>=0.27,<1
+# MCP server (npm): ghim bằng biến PLANE_MCP_SERVER_VERSION, ví dụ 1.2.3 → npx -y @makeplane/plane-mcp-server@1.2.3
+# Cần Node.js + npx trên máy chạy backend.

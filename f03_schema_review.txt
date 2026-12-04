@@ -1,0 +1,172 @@
+﻿
+> shared\models.py:383:class RetrievalCoverage(StrictModel):
+  shared\models.py:384:    read_complete: bool
+  shared\models.py:385:    members_with_evidence: int = Field(ge=0)
+  shared\models.py:386:    members_attempted: int = Field(ge=0)
+  shared\models.py:387:    source_counts: dict[str, Annotated[int, Field(ge=0)]] = Field(default_factory=dict)
+  shared\models.py:388:    limitations: list[str] = Field(default_factory=list)
+  shared\models.py:389:    @model_validator(mode='after')
+  shared\models.py:390:    def counts(self):
+  shared\models.py:391:        if self.members_with_evidence > self.members_attempted: raise ValueError('members_with_evidence > members_attempted')
+  shared\models.py:392:        return self
+  shared\models.py:393:
+  shared\models.py:394:class RecommendationCandidate(StrictModel):
+  shared\models.py:395:    member_id: PlaneMemberID
+  shared\models.py:396:    display_name: NonEmptyStr
+  shared\models.py:397:    rank: int = Field(ge=1,le=3)
+  shared\models.py:398:    fit_level: FitLevel
+  shared\models.py:399:    rationale: NonEmptyStr
+  shared\models.py:400:    skill_evidence_refs: list[InternalID] = Field(default_factory=list)
+  shared\models.py:401:    evidence_work_item_ids: list[PlaneWorkItemID] = Field(default_factory=list)
+  shared\models.py:402:    related_experience: list[str] = Field(default_factory=list)
+  shared\models.py:403:    gaps: list[str] = Field(default_factory=list)
+  shared\models.py:404:    limitations: list[str] = Field(default_factory=list)
+  shared\models.py:405:    workload_snapshot: WorkloadSnapshot
+  shared\models.py:406:    @model_validator(mode='after')
+  shared\models.py:407:    def no_duplicate_refs(self):
+  shared\models.py:408:        if len(set(self.evidence_work_item_ids)) != len(self.evidence_work_item_ids): raise ValueError('duplicate 
+evidence_work_item_ids')
+  shared\models.py:409:        if len(set(self.skill_evidence_refs)) != len(self.skill_evidence_refs): raise ValueError('duplicate skill_evidence_refs')
+  shared\models.py:410:        return self
+  shared\models.py:411:
+> shared\models.py:412:class Recommendation(UtcModel):
+  shared\models.py:413:    schema_version: NonEmptyStr = SCHEMA_VERSION
+  shared\models.py:414:    recommendation_id: InternalID
+  shared\models.py:415:    project_id: PlaneProjectID
+  shared\models.py:416:    work_item_ref: str | None = None
+  shared\models.py:417:    requirements: list[str]
+  shared\models.py:418:    candidates: list[RecommendationCandidate] = Field(max_length=3)
+  shared\models.py:419:    eligible_member_ids: list[PlaneMemberID]
+  shared\models.py:420:    evaluated_member_ids: list[PlaneMemberID]
+  shared\models.py:421:    data_complete: bool
+  shared\models.py:422:    retrieval_coverage: RetrievalCoverage
+  shared\models.py:423:    limitations: list[str] = Field(default_factory=list)
+  shared\models.py:424:    model_version: NonEmptyStr
+  shared\models.py:425:    prompt_version: NonEmptyStr
+  shared\models.py:426:    embedding_model: NonEmptyStr
+  shared\models.py:427:    evidence_snapshot_at: UtcDatetime
+  shared\models.py:428:    @model_validator(mode='after')
+  shared\models.py:429:    def validate_ranking(self):
+  shared\models.py:430:        ranks=[c.rank for c in self.candidates]
+  shared\models.py:431:        ids=[c.member_id for c in self.candidates]
+  shared\models.py:432:        if sorted(ranks)!=list(range(1,len(ranks)+1)): raise ValueError('ranks must be consecutive 1..N')
+  shared\models.py:433:        if len(set(ids))!=len(ids): raise ValueError('duplicate candidate')
+  shared\models.py:434:        if len(set(self.eligible_member_ids)) != len(self.eligible_member_ids): raise ValueError('duplicate eligible_member_ids')
+  shared\models.py:435:        if any(x not in self.eligible_member_ids for x in ids): raise ValueError('candidate not eligible')
+  shared\models.py:436:        if any(x not in self.eligible_member_ids for x in self.evaluated_member_ids): raise ValueError('evaluated member not 
+eligible')
+  shared\models.py:437:        if self.data_complete and set(self.eligible_member_ids)!=set(self.evaluated_member_ids): raise ValueError('complete data 
+requires all eligible members evaluated')
+  shared\models.py:438:        if not self.data_complete and not self.limitations: raise ValueError('data_complete=false requires limitations (spec 
+§5.7)')
+  shared\models.py:439:        return self
+  shared\models.py:440:
+  shared\models.py:441:
+  shared\models.py:442:# ----------------------------------------------------------------------------- F01 / F02 / F05
+  shared\models.py:443:
+  shared\models.py:444:class GoalCoverageItem(StrictModel):
+  shared\models.py:445:    goal_ref: NonEmptyStr
+  shared\models.py:446:    goal_text: NonEmptyStr
+  shared\models.py:447:    coverage: Literal['KEEP','PARTIAL','CREATE','CLARIFY']
+  shared\models.py:448:    work_item_refs: list[PlaneWorkItemID] = Field(default_factory=list)
+  shared\models.py:449:    rationale: NonEmptyStr
+  shared\models.py:450:    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
+  shared\models.py:451:    proposed_action_id: InternalID | None = None
+  shared\models.py:452:    @model_validator(mode='after')
+  shared\models.py:453:    def action_only_for_create(self):
+  shared\models.py:454:        if self.proposed_action_id is not None and self.coverage != 'CREATE': raise ValueError('proposed_action_id only for 
+coverage=CREATE')
+  shared\models.py:455:        return self
+  shared\models.py:456:
+  shared\models.py:457:class F01Result(StrictModel):
+  shared\models.py:458:    project_id: PlaneProjectID
+  shared\models.py:459:    goal_text: NonEmptyStr
+  shared\models.py:460:    items: list[GoalCoverageItem]
+  shared\models.py:461:    read_complete: bool
+  shared\models.py:462:    batch_id: InternalID | None = None
+  shared\models.py:463:    @model_validator(mode='after')
+  shared\models.py:464:    def no_create_on_incomplete_read(self):
+  shared\models.py:465:        if not self.read_complete and any(i.coverage == 'CREATE' for i in self.items):
+  shared\models.py:466:            raise ValueError('spec §4.1: read_complete=false cannot conclude CREATE')
+  shared\models.py:467:        return self
+  shared\models.py:468:
+  shared\models.py:469:class MeetingExtract(StrictModel):
+  shared\models.py:470:    """is_finalized=true chỉ nghĩa biên bản đã chốt nội dung; KHÔNG cấp quyền WRITE.
+  shared\models.py:471:    decision_owner_text / assignee_text là văn bản, không phải Plane member ID."""
+  shared\models.py:472:    extract_id: InternalID
+  shared\models.py:473:    source_id: NonEmptyStr
+  shared\models.py:474:    source_hash: Sha256Hex
+  shared\models.py:475:    category: Literal['ACTION','DECISION','STATUS','ISSUE','PROPOSAL','REJECTED']
+  shared\models.py:476:    text: NonEmptyStr
+  shared\models.py:477:    source_span: EvidenceRef
+> shared\models.py:705:class ToolObservation(UtcModel):
+  shared\models.py:706:    tool_contract: NonEmptyStr
+  shared\models.py:707:    call_id: InternalID
+  shared\models.py:708:    status: Literal['SUCCESS','ERROR','INCOMPLETE']
+  shared\models.py:709:    observed_at: UtcDatetime
+  shared\models.py:710:    source_ids: list[str] = Field(default_factory=list)
+  shared\models.py:711:    complete: bool | None = None
+  shared\models.py:712:    safe_error_code: ErrorCode | None = None
+  shared\models.py:713:    summary: str
+  shared\models.py:714:    @model_validator(mode='after')
+  shared\models.py:715:    def consistent(self):
+  shared\models.py:716:        if self.status == 'ERROR' and self.safe_error_code is None: raise ValueError('ERROR requires safe_error_code')
+  shared\models.py:717:        if self.status == 'INCOMPLETE' and self.complete is True: raise ValueError('INCOMPLETE cannot be complete=true')
+  shared\models.py:718:        return self
+  shared\models.py:719:
+  shared\models.py:720:class MessageRef(UtcModel):
+  shared\models.py:721:    message_id: InternalID
+  shared\models.py:722:    role: Literal['USER','ASSISTANT','TOOL','SYSTEM']
+  shared\models.py:723:    content_ref: NonEmptyStr
+  shared\models.py:724:    created_at: UtcDatetime
+  shared\models.py:725:
+  shared\models.py:726:class AgentState(StrictModel):
+  shared\models.py:727:    thread_id: InternalID
+  shared\models.py:728:    session_user_id: NonEmptyStr
+  shared\models.py:729:    messages: list[MessageRef] = Field(default_factory=list)
+  shared\models.py:730:    project_id: PlaneProjectID | None = None
+  shared\models.py:731:    intent: Intent | None = None
+  shared\models.py:732:    observations: list[ToolObservation] = Field(default_factory=list)
+  shared\models.py:733:    tool_budget: ToolBudget
+  shared\models.py:734:    draft_actions: list[ProposedAction] = Field(default_factory=list)
+  shared\models.py:735:    clarification: Clarification | None = None
+  shared\models.py:736:    errors: list[ContractError] = Field(default_factory=list)
+  shared\models.py:737:    wait_state: WaitState = WaitState.NONE
+  shared\models.py:738:    review_request_id: InternalID | None = None
+  shared\models.py:739:    stop_reason: StopReason | None = None
+  shared\models.py:740:    @model_validator(mode='after')
+  shared\models.py:741:    def wait_constraints(self):
+  shared\models.py:742:        if self.wait_state == WaitState.PENDING_REVIEW and not self.review_request_id: raise ValueError('PENDING_REVIEW requires 
+review_request_id')
+  shared\models.py:743:        if self.wait_state == WaitState.WAIT_USER and self.clarification is None: raise ValueError('WAIT_USER requires 
+clarification')
+  shared\models.py:744:        if self.wait_state != WaitState.NONE and self.stop_reason is not None: raise ValueError('wait_state and stop_reason are 
+mutually exclusive')
+  shared\models.py:745:        return self
+  shared\models.py:746:
+  shared\models.py:747:
+  shared\models.py:748:# ----------------------------------------------------------------------------- trace / audit
+  shared\models.py:749:
+  shared\models.py:750:class EventEnvelope(UtcModel):
+  shared\models.py:751:    """event_id duy nhất cho một sự kiện logic; retry cùng sự kiện giữ event_id; DB đặt UNIQUE(event_id)."""
+  shared\models.py:752:    event_id: InternalID
+  shared\models.py:753:    schema_version: NonEmptyStr = SCHEMA_VERSION
+  shared\models.py:754:    event_type: EventType
+  shared\models.py:755:    occurred_at: UtcDatetime
+  shared\models.py:756:    trace_id: InternalID
+  shared\models.py:757:    run_id: InternalID
+  shared\models.py:758:    span_id: str | None = None
+  shared\models.py:759:    thread_id: str | None = None
+  shared\models.py:760:    action_id: str | None = None
+  shared\models.py:761:    project_id: PlaneProjectID | None = None
+  shared\models.py:762:    actor_ref: str | None = None
+  shared\models.py:763:    payload: dict[str,Any] = Field(default_factory=dict)
+  shared\models.py:764:    @model_validator(mode='after')
+  shared\models.py:765:    def run_finished_shape(self):
+  shared\models.py:766:        if self.event_type == EventType.AGENT_RUN_FINISHED:
+  shared\models.py:767:            stop = self.payload.get('stop_reason')
+  shared\models.py:768:            wait = self.payload.get('wait_state', WaitState.NONE.value)
+  shared\models.py:769:            if stop is not None: StopReason(stop)
+  shared\models.py:770:            WaitState(wait)
+
+

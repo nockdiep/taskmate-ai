@@ -1,0 +1,30 @@
+{
+  "schema": "taskmate.f03.skill_profiles/v1",
+  "project_id": "<UUID project Plane — chữ thường, ví dụ dạng xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx>",
+  "profiles": [
+    {
+      "skill_id": "",
+      "member_id": "<UUID thành viên Plane — lấy bằng: python -m f03.skill_import --list-members --project-id <UUID>>",
+      "skill": "<tên kỹ năng, ví dụ: REST API>",
+      "level": "<một trong: BEGINNER | INTERMEDIATE | ADVANCED | EXPERT | UNSPECIFIED>",
+      "provenance": "<self_reported (thành viên tự khai) | verified (đã được quản lý xác nhận)>",
+      "updated_at": "<thời điểm ISO có múi giờ, ví dụ 2026-11-24T00:00:00Z>",
+      "evidence": [
+        {
+          "kind": "PLANE_WORK_ITEM",
+          "source_id": "<UUID Work Item THẬT trong project, được giao cho CHÍNH thành viên này>",
+          "excerpt": "<tùy chọn: mô tả ngắn phần việc chứng minh kỹ năng>",
+          "provenance": "<ai xác nhận bằng chứng này>",
+          "captured_at": "<thời điểm ISO có múi giờ>"
+        },
+        {
+          "kind": "OTHER",
+          "source_id": "<mã chứng chỉ / dự án trước / tài liệu>",
+          "excerpt": "<BẮT BUỘC: mô tả ngắn bằng chứng>",
+          "provenance": "<nguồn của bằng chứng>",
+          "captured_at": "<thời điểm ISO có múi giờ>"
+        }
+      ]
+    }
+  ]
+}

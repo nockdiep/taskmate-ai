@@ -1,0 +1,788 @@
+{
+  "schema": "taskmate.f03.skill_profiles/v1",
+  "project_id": "9157857c-39e9-443f-ac09-e0b3d03ca9b3",
+  "profiles": [
+    {
+      "skill_id": "",
+      "member_id": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+      "skill": "Project Management",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Trần Quốc Hưng. Kỹ năng khai báo: Project Management. Kinh nghiệm tổng quan: Có 7 năm kinh nghiệm quản lý dự án. Đã quản lý 3 dự án thương mại điện tử với nhóm 6-10 người theo mô hình Scrum, sử dụng Sprint 2 tuần. Có chứng chỉ Professional Scrum Master I. Đã điều phối Sprint 10-12 của dự án MiniShop và chuẩn bị kế hoạch Sprint 13. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Project Management, Sprint Planning, Scrum, Business Analysis, Documentation.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+      "skill": "Agile Scrum",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Trần Quốc Hưng. Kỹ năng khai báo: Agile Scrum. Kinh nghiệm tổng quan: Có 7 năm kinh nghiệm quản lý dự án. Đã quản lý 3 dự án thương mại điện tử với nhóm 6-10 người theo mô hình Scrum, sử dụng Sprint 2 tuần. Có chứng chỉ Professional Scrum Master I. Đã điều phối Sprint 10-12 của dự án MiniShop và chuẩn bị kế hoạch Sprint 13. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Project Management, Sprint Planning, Scrum, Business Analysis, Documentation.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+      "skill": "Sprint Planning",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Trần Quốc Hưng. Kỹ năng khai báo: Sprint Planning. Kinh nghiệm tổng quan: Có 7 năm kinh nghiệm quản lý dự án. Đã quản lý 3 dự án thương mại điện tử với nhóm 6-10 người theo mô hình Scrum, sử dụng Sprint 2 tuần. Có chứng chỉ Professional Scrum Master I. Đã điều phối Sprint 10-12 của dự án MiniShop và chuẩn bị kế hoạch Sprint 13. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Project Management, Sprint Planning, Scrum, Business Analysis, Documentation.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+      "skill": "Business Analysis",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Trần Quốc Hưng. Kỹ năng khai báo: Business Analysis. Kinh nghiệm tổng quan: Có 7 năm kinh nghiệm quản lý dự án. Đã quản lý 3 dự án thương mại điện tử với nhóm 6-10 người theo mô hình Scrum, sử dụng Sprint 2 tuần. Có chứng chỉ Professional Scrum Master I. Đã điều phối Sprint 10-12 của dự án MiniShop và chuẩn bị kế hoạch Sprint 13. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Project Management, Sprint Planning, Scrum, Business Analysis, Documentation.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+      "skill": "Requirement Analysis",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-bf4d48e5-667b-4bd1-89c5-c90b3f79f6b3",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Trần Quốc Hưng. Kỹ năng khai báo: Requirement Analysis. Kinh nghiệm tổng quan: Có 7 năm kinh nghiệm quản lý dự án. Đã quản lý 3 dự án thương mại điện tử với nhóm 6-10 người theo mô hình Scrum, sử dụng Sprint 2 tuần. Có chứng chỉ Professional Scrum Master I. Đã điều phối Sprint 10-12 của dự án MiniShop và chuẩn bị kế hoạch Sprint 13. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Project Management, Sprint Planning, Scrum, Business Analysis, Documentation.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "2404ae55-90fb-4a9d-93a9-f8b1b1cfd869",
+      "skill": "Node.js",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-2404ae55-90fb-4a9d-93a9-f8b1b1cfd869",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Nguyễn Thu Hà. Kỹ năng khai báo: Node.js. Kinh nghiệm tổng quan: Có 5 năm kinh nghiệm Backend Development. Đã xây dựng API đặt vé và thanh toán bằng Node.js, PostgreSQL cho hệ thống đặt vé online. Từng thiết kế cơ sở dữ liệu 25 bảng và tối ưu chỉ mục cho hệ thống quản lý kho. Đã hoàn thành 4 công việc trong MiniShop, tất cả đều đúng hạn, bao gồm thiết kế schema, API đăng nhập, API giỏ hàng và tích hợp VNPay. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Backend, Database, API Development, Payment Integration.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "2404ae55-90fb-4a9d-93a9-f8b1b1cfd869",
+      "skill": "PostgreSQL",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-2404ae55-90fb-4a9d-93a9-f8b1b1cfd869",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Nguyễn Thu Hà. Kỹ năng khai báo: PostgreSQL. Kinh nghiệm tổng quan: Có 5 năm kinh nghiệm Backend Development. Đã xây dựng API đặt vé và thanh toán bằng Node.js, PostgreSQL cho hệ thống đặt vé online. Từng thiết kế cơ sở dữ liệu 25 bảng và tối ưu chỉ mục cho hệ thống quản lý kho. Đã hoàn thành 4 công việc trong MiniShop, tất cả đều đúng hạn, bao gồm thiết kế schema, API đăng nhập, API giỏ hàng và tích hợp VNPay. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Backend, Database, API Development, Payment Integration.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "2404ae55-90fb-4a9d-93a9-f8b1b1cfd869",
+      "skill": "REST API",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-2404ae55-90fb-4a9d-93a9-f8b1b1cfd869",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Nguyễn Thu Hà. Kỹ năng khai báo: REST API. Kinh nghiệm tổng quan: Có 5 năm kinh nghiệm Backend Development. Đã xây dựng API đặt vé và thanh toán bằng Node.js, PostgreSQL cho hệ thống đặt vé online. Từng thiết kế cơ sở dữ liệu 25 bảng và tối ưu chỉ mục cho hệ thống quản lý kho. Đã hoàn thành 4 công việc trong MiniShop, tất cả đều đúng hạn, bao gồm thiết kế schema, API đăng nhập, API giỏ hàng và tích hợp VNPay. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Backend, Database, API Development, Payment Integration.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "2404ae55-90fb-4a9d-93a9-f8b1b1cfd869",
+      "skill": "Payment Integration",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-2404ae55-90fb-4a9d-93a9-f8b1b1cfd869",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Nguyễn Thu Hà. Kỹ năng khai báo: Payment Integration. Kinh nghiệm tổng quan: Có 5 năm kinh nghiệm Backend Development. Đã xây dựng API đặt vé và thanh toán bằng Node.js, PostgreSQL cho hệ thống đặt vé online. Từng thiết kế cơ sở dữ liệu 25 bảng và tối ưu chỉ mục cho hệ thống quản lý kho. Đã hoàn thành 4 công việc trong MiniShop, tất cả đều đúng hạn, bao gồm thiết kế schema, API đăng nhập, API giỏ hàng và tích hợp VNPay. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Backend, Database, API Development, Payment Integration.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "2404ae55-90fb-4a9d-93a9-f8b1b1cfd869",
+      "skill": "Database Design",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-2404ae55-90fb-4a9d-93a9-f8b1b1cfd869",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Nguyễn Thu Hà. Kỹ năng khai báo: Database Design. Kinh nghiệm tổng quan: Có 5 năm kinh nghiệm Backend Development. Đã xây dựng API đặt vé và thanh toán bằng Node.js, PostgreSQL cho hệ thống đặt vé online. Từng thiết kế cơ sở dữ liệu 25 bảng và tối ưu chỉ mục cho hệ thống quản lý kho. Đã hoàn thành 4 công việc trong MiniShop, tất cả đều đúng hạn, bao gồm thiết kế schema, API đăng nhập, API giỏ hàng và tích hợp VNPay. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Backend, Database, API Development, Payment Integration.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "2404ae55-90fb-4a9d-93a9-f8b1b1cfd869",
+      "skill": "SQL",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-2404ae55-90fb-4a9d-93a9-f8b1b1cfd869",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Nguyễn Thu Hà. Kỹ năng khai báo: SQL. Kinh nghiệm tổng quan: Có 5 năm kinh nghiệm Backend Development. Đã xây dựng API đặt vé và thanh toán bằng Node.js, PostgreSQL cho hệ thống đặt vé online. Từng thiết kế cơ sở dữ liệu 25 bảng và tối ưu chỉ mục cho hệ thống quản lý kho. Đã hoàn thành 4 công việc trong MiniShop, tất cả đều đúng hạn, bao gồm thiết kế schema, API đăng nhập, API giỏ hàng và tích hợp VNPay. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Backend, Database, API Development, Payment Integration.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+      "skill": "Python",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Lê Quang Khoa. Kỹ năng khai báo: Python. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm Backend và DevOps. Đã triển khai CI/CD bằng GitLab, đóng gói ứng dụng bằng Docker và sử dụng Redis Cache giúp giảm thời gian phản hồi API khoảng 40% trong dự án nền tảng học trực tuyến. Có chứng chỉ AWS Cloud Practitioner. Đã thực hiện các công việc thiết lập pipeline CI/CD và tối ưu cache trong MiniShop. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Backend, DevOps, Database Optimization, CI/CD, Infrastructure.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+      "skill": "Django",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Lê Quang Khoa. Kỹ năng khai báo: Django. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm Backend và DevOps. Đã triển khai CI/CD bằng GitLab, đóng gói ứng dụng bằng Docker và sử dụng Redis Cache giúp giảm thời gian phản hồi API khoảng 40% trong dự án nền tảng học trực tuyến. Có chứng chỉ AWS Cloud Practitioner. Đã thực hiện các công việc thiết lập pipeline CI/CD và tối ưu cache trong MiniShop. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Backend, DevOps, Database Optimization, CI/CD, Infrastructure.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+      "skill": "Redis",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Lê Quang Khoa. Kỹ năng khai báo: Redis. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm Backend và DevOps. Đã triển khai CI/CD bằng GitLab, đóng gói ứng dụng bằng Docker và sử dụng Redis Cache giúp giảm thời gian phản hồi API khoảng 40% trong dự án nền tảng học trực tuyến. Có chứng chỉ AWS Cloud Practitioner. Đã thực hiện các công việc thiết lập pipeline CI/CD và tối ưu cache trong MiniShop. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Backend, DevOps, Database Optimization, CI/CD, Infrastructure.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+      "skill": "CI/CD",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Lê Quang Khoa. Kỹ năng khai báo: CI/CD. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm Backend và DevOps. Đã triển khai CI/CD bằng GitLab, đóng gói ứng dụng bằng Docker và sử dụng Redis Cache giúp giảm thời gian phản hồi API khoảng 40% trong dự án nền tảng học trực tuyến. Có chứng chỉ AWS Cloud Practitioner. Đã thực hiện các công việc thiết lập pipeline CI/CD và tối ưu cache trong MiniShop. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Backend, DevOps, Database Optimization, CI/CD, Infrastructure.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+      "skill": "Docker",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Lê Quang Khoa. Kỹ năng khai báo: Docker. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm Backend và DevOps. Đã triển khai CI/CD bằng GitLab, đóng gói ứng dụng bằng Docker và sử dụng Redis Cache giúp giảm thời gian phản hồi API khoảng 40% trong dự án nền tảng học trực tuyến. Có chứng chỉ AWS Cloud Practitioner. Đã thực hiện các công việc thiết lập pipeline CI/CD và tối ưu cache trong MiniShop. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Backend, DevOps, Database Optimization, CI/CD, Infrastructure.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+      "skill": "SQL Optimization",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Lê Quang Khoa. Kỹ năng khai báo: SQL Optimization. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm Backend và DevOps. Đã triển khai CI/CD bằng GitLab, đóng gói ứng dụng bằng Docker và sử dụng Redis Cache giúp giảm thời gian phản hồi API khoảng 40% trong dự án nền tảng học trực tuyến. Có chứng chỉ AWS Cloud Practitioner. Đã thực hiện các công việc thiết lập pipeline CI/CD và tối ưu cache trong MiniShop. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Backend, DevOps, Database Optimization, CI/CD, Infrastructure.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+      "skill": "AWS",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-ec8c65f6-d4a8-4601-afd3-bdf89163b5fc",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Lê Quang Khoa. Kỹ năng khai báo: AWS. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm Backend và DevOps. Đã triển khai CI/CD bằng GitLab, đóng gói ứng dụng bằng Docker và sử dụng Redis Cache giúp giảm thời gian phản hồi API khoảng 40% trong dự án nền tảng học trực tuyến. Có chứng chỉ AWS Cloud Practitioner. Đã thực hiện các công việc thiết lập pipeline CI/CD và tối ưu cache trong MiniShop. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Backend, DevOps, Database Optimization, CI/CD, Infrastructure.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "fb735a63-d889-45e2-a3ae-ac8c320e728e",
+      "skill": "React",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-fb735a63-d889-45e2-a3ae-ac8c320e728e",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Phạm Bảo Anh. Kỹ năng khai báo: React. Kinh nghiệm tổng quan: Có 3 năm kinh nghiệm Frontend Development. Đã phát triển giao diện React và TypeScript responsive cho cổng thông tin bán hàng, xây dựng dashboard biểu đồ bằng Chart.js và thực hiện 8 trang tĩnh cho landing page chiến dịch. Trong MiniShop đã hoàn thành các chức năng hiển thị sản phẩm và giao diện giỏ hàng, thanh toán đúng hạn. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Frontend, UI, Responsive Design, Dashboard, Data Visualization.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "fb735a63-d889-45e2-a3ae-ac8c320e728e",
+      "skill": "TypeScript",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-fb735a63-d889-45e2-a3ae-ac8c320e728e",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Phạm Bảo Anh. Kỹ năng khai báo: TypeScript. Kinh nghiệm tổng quan: Có 3 năm kinh nghiệm Frontend Development. Đã phát triển giao diện React và TypeScript responsive cho cổng thông tin bán hàng, xây dựng dashboard biểu đồ bằng Chart.js và thực hiện 8 trang tĩnh cho landing page chiến dịch. Trong MiniShop đã hoàn thành các chức năng hiển thị sản phẩm và giao diện giỏ hàng, thanh toán đúng hạn. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Frontend, UI, Responsive Design, Dashboard, Data Visualization.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "fb735a63-d889-45e2-a3ae-ac8c320e728e",
+      "skill": "HTML",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-fb735a63-d889-45e2-a3ae-ac8c320e728e",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Phạm Bảo Anh. Kỹ năng khai báo: HTML. Kinh nghiệm tổng quan: Có 3 năm kinh nghiệm Frontend Development. Đã phát triển giao diện React và TypeScript responsive cho cổng thông tin bán hàng, xây dựng dashboard biểu đồ bằng Chart.js và thực hiện 8 trang tĩnh cho landing page chiến dịch. Trong MiniShop đã hoàn thành các chức năng hiển thị sản phẩm và giao diện giỏ hàng, thanh toán đúng hạn. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Frontend, UI, Responsive Design, Dashboard, Data Visualization.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "fb735a63-d889-45e2-a3ae-ac8c320e728e",
+      "skill": "CSS",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-fb735a63-d889-45e2-a3ae-ac8c320e728e",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Phạm Bảo Anh. Kỹ năng khai báo: CSS. Kinh nghiệm tổng quan: Có 3 năm kinh nghiệm Frontend Development. Đã phát triển giao diện React và TypeScript responsive cho cổng thông tin bán hàng, xây dựng dashboard biểu đồ bằng Chart.js và thực hiện 8 trang tĩnh cho landing page chiến dịch. Trong MiniShop đã hoàn thành các chức năng hiển thị sản phẩm và giao diện giỏ hàng, thanh toán đúng hạn. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Frontend, UI, Responsive Design, Dashboard, Data Visualization.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "fb735a63-d889-45e2-a3ae-ac8c320e728e",
+      "skill": "Responsive Design",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-fb735a63-d889-45e2-a3ae-ac8c320e728e",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Phạm Bảo Anh. Kỹ năng khai báo: Responsive Design. Kinh nghiệm tổng quan: Có 3 năm kinh nghiệm Frontend Development. Đã phát triển giao diện React và TypeScript responsive cho cổng thông tin bán hàng, xây dựng dashboard biểu đồ bằng Chart.js và thực hiện 8 trang tĩnh cho landing page chiến dịch. Trong MiniShop đã hoàn thành các chức năng hiển thị sản phẩm và giao diện giỏ hàng, thanh toán đúng hạn. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Frontend, UI, Responsive Design, Dashboard, Data Visualization.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "fb735a63-d889-45e2-a3ae-ac8c320e728e",
+      "skill": "Chart.js",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-fb735a63-d889-45e2-a3ae-ac8c320e728e",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Phạm Bảo Anh. Kỹ năng khai báo: Chart.js. Kinh nghiệm tổng quan: Có 3 năm kinh nghiệm Frontend Development. Đã phát triển giao diện React và TypeScript responsive cho cổng thông tin bán hàng, xây dựng dashboard biểu đồ bằng Chart.js và thực hiện 8 trang tĩnh cho landing page chiến dịch. Trong MiniShop đã hoàn thành các chức năng hiển thị sản phẩm và giao diện giỏ hàng, thanh toán đúng hạn. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Frontend, UI, Responsive Design, Dashboard, Data Visualization.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "fb735a63-d889-45e2-a3ae-ac8c320e728e",
+      "skill": "Frontend Development",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-fb735a63-d889-45e2-a3ae-ac8c320e728e",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Phạm Bảo Anh. Kỹ năng khai báo: Frontend Development. Kinh nghiệm tổng quan: Có 3 năm kinh nghiệm Frontend Development. Đã phát triển giao diện React và TypeScript responsive cho cổng thông tin bán hàng, xây dựng dashboard biểu đồ bằng Chart.js và thực hiện 8 trang tĩnh cho landing page chiến dịch. Trong MiniShop đã hoàn thành các chức năng hiển thị sản phẩm và giao diện giỏ hàng, thanh toán đúng hạn. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Frontend, UI, Responsive Design, Dashboard, Data Visualization.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+      "skill": "React Native",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Võ Thanh Tùng. Kỹ năng khai báo: React Native. Kinh nghiệm tổng quan: Có 3 năm kinh nghiệm Mobile Development. Đã phát triển ứng dụng React Native trên Android cho dự án giao đồ ăn, tích hợp đăng nhập Google và thông báo đẩy Firebase. Đã đăng tải 2 ứng dụng lên Google Play. Trong MiniShop đã hoàn thành màn hình đăng nhập, đăng ký và chức năng thông báo đẩy cho khách hàng. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Mobile, Android, React Native, Authentication, Push Notification.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+      "skill": "Android",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Võ Thanh Tùng. Kỹ năng khai báo: Android. Kinh nghiệm tổng quan: Có 3 năm kinh nghiệm Mobile Development. Đã phát triển ứng dụng React Native trên Android cho dự án giao đồ ăn, tích hợp đăng nhập Google và thông báo đẩy Firebase. Đã đăng tải 2 ứng dụng lên Google Play. Trong MiniShop đã hoàn thành màn hình đăng nhập, đăng ký và chức năng thông báo đẩy cho khách hàng. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Mobile, Android, React Native, Authentication, Push Notification.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+      "skill": "Mobile Development",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Võ Thanh Tùng. Kỹ năng khai báo: Mobile Development. Kinh nghiệm tổng quan: Có 3 năm kinh nghiệm Mobile Development. Đã phát triển ứng dụng React Native trên Android cho dự án giao đồ ăn, tích hợp đăng nhập Google và thông báo đẩy Firebase. Đã đăng tải 2 ứng dụng lên Google Play. Trong MiniShop đã hoàn thành màn hình đăng nhập, đăng ký và chức năng thông báo đẩy cho khách hàng. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Mobile, Android, React Native, Authentication, Push Notification.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+      "skill": "Firebase",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Võ Thanh Tùng. Kỹ năng khai báo: Firebase. Kinh nghiệm tổng quan: Có 3 năm kinh nghiệm Mobile Development. Đã phát triển ứng dụng React Native trên Android cho dự án giao đồ ăn, tích hợp đăng nhập Google và thông báo đẩy Firebase. Đã đăng tải 2 ứng dụng lên Google Play. Trong MiniShop đã hoàn thành màn hình đăng nhập, đăng ký và chức năng thông báo đẩy cho khách hàng. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Mobile, Android, React Native, Authentication, Push Notification.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+      "skill": "Push Notification",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Võ Thanh Tùng. Kỹ năng khai báo: Push Notification. Kinh nghiệm tổng quan: Có 3 năm kinh nghiệm Mobile Development. Đã phát triển ứng dụng React Native trên Android cho dự án giao đồ ăn, tích hợp đăng nhập Google và thông báo đẩy Firebase. Đã đăng tải 2 ứng dụng lên Google Play. Trong MiniShop đã hoàn thành màn hình đăng nhập, đăng ký và chức năng thông báo đẩy cho khách hàng. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Mobile, Android, React Native, Authentication, Push Notification.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+      "skill": "OAuth",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Võ Thanh Tùng. Kỹ năng khai báo: OAuth. Kinh nghiệm tổng quan: Có 3 năm kinh nghiệm Mobile Development. Đã phát triển ứng dụng React Native trên Android cho dự án giao đồ ăn, tích hợp đăng nhập Google và thông báo đẩy Firebase. Đã đăng tải 2 ứng dụng lên Google Play. Trong MiniShop đã hoàn thành màn hình đăng nhập, đăng ký và chức năng thông báo đẩy cho khách hàng. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Mobile, Android, React Native, Authentication, Push Notification.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+      "skill": "Google Login",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-9fe4ed1e-ca35-4e32-908e-47a17e6aad96",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Võ Thanh Tùng. Kỹ năng khai báo: Google Login. Kinh nghiệm tổng quan: Có 3 năm kinh nghiệm Mobile Development. Đã phát triển ứng dụng React Native trên Android cho dự án giao đồ ăn, tích hợp đăng nhập Google và thông báo đẩy Firebase. Đã đăng tải 2 ứng dụng lên Google Play. Trong MiniShop đã hoàn thành màn hình đăng nhập, đăng ký và chức năng thông báo đẩy cho khách hàng. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Mobile, Android, React Native, Authentication, Push Notification.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+      "skill": "Software Testing",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Đặng Mai Phương. Kỹ năng khai báo: Software Testing. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm QA Engineer. Đã viết khoảng 120 test case và tự động hóa kiểm thử API bằng Postman/Newman cho hệ thống đặt vé online. Từng thực hiện kiểm thử hiệu năng bằng k6 cho dự án ngân hàng số. Có chứng chỉ ISTQB Foundation. Trong MiniShop đã hoàn thành bộ test case đăng nhập và tự động hóa kiểm thử API đúng hạn. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): QA, Testing, Test Case, API Testing, Automation Testing, Performance Testing.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+      "skill": "Test Case Design",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Đặng Mai Phương. Kỹ năng khai báo: Test Case Design. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm QA Engineer. Đã viết khoảng 120 test case và tự động hóa kiểm thử API bằng Postman/Newman cho hệ thống đặt vé online. Từng thực hiện kiểm thử hiệu năng bằng k6 cho dự án ngân hàng số. Có chứng chỉ ISTQB Foundation. Trong MiniShop đã hoàn thành bộ test case đăng nhập và tự động hóa kiểm thử API đúng hạn. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): QA, Testing, Test Case, API Testing, Automation Testing, Performance Testing.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+      "skill": "Postman",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Đặng Mai Phương. Kỹ năng khai báo: Postman. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm QA Engineer. Đã viết khoảng 120 test case và tự động hóa kiểm thử API bằng Postman/Newman cho hệ thống đặt vé online. Từng thực hiện kiểm thử hiệu năng bằng k6 cho dự án ngân hàng số. Có chứng chỉ ISTQB Foundation. Trong MiniShop đã hoàn thành bộ test case đăng nhập và tự động hóa kiểm thử API đúng hạn. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): QA, Testing, Test Case, API Testing, Automation Testing, Performance Testing.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+      "skill": "Newman",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Đặng Mai Phương. Kỹ năng khai báo: Newman. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm QA Engineer. Đã viết khoảng 120 test case và tự động hóa kiểm thử API bằng Postman/Newman cho hệ thống đặt vé online. Từng thực hiện kiểm thử hiệu năng bằng k6 cho dự án ngân hàng số. Có chứng chỉ ISTQB Foundation. Trong MiniShop đã hoàn thành bộ test case đăng nhập và tự động hóa kiểm thử API đúng hạn. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): QA, Testing, Test Case, API Testing, Automation Testing, Performance Testing.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+      "skill": "Automated Testing",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Đặng Mai Phương. Kỹ năng khai báo: Automated Testing. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm QA Engineer. Đã viết khoảng 120 test case và tự động hóa kiểm thử API bằng Postman/Newman cho hệ thống đặt vé online. Từng thực hiện kiểm thử hiệu năng bằng k6 cho dự án ngân hàng số. Có chứng chỉ ISTQB Foundation. Trong MiniShop đã hoàn thành bộ test case đăng nhập và tự động hóa kiểm thử API đúng hạn. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): QA, Testing, Test Case, API Testing, Automation Testing, Performance Testing.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+      "skill": "Performance Testing",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Đặng Mai Phương. Kỹ năng khai báo: Performance Testing. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm QA Engineer. Đã viết khoảng 120 test case và tự động hóa kiểm thử API bằng Postman/Newman cho hệ thống đặt vé online. Từng thực hiện kiểm thử hiệu năng bằng k6 cho dự án ngân hàng số. Có chứng chỉ ISTQB Foundation. Trong MiniShop đã hoàn thành bộ test case đăng nhập và tự động hóa kiểm thử API đúng hạn. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): QA, Testing, Test Case, API Testing, Automation Testing, Performance Testing.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+      "skill": "k6",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-be8e33c3-85ac-4fe6-909c-806bc6b928b1",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Đặng Mai Phương. Kỹ năng khai báo: k6. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm QA Engineer. Đã viết khoảng 120 test case và tự động hóa kiểm thử API bằng Postman/Newman cho hệ thống đặt vé online. Từng thực hiện kiểm thử hiệu năng bằng k6 cho dự án ngân hàng số. Có chứng chỉ ISTQB Foundation. Trong MiniShop đã hoàn thành bộ test case đăng nhập và tự động hóa kiểm thử API đúng hạn. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): QA, Testing, Test Case, API Testing, Automation Testing, Performance Testing.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+      "skill": "Business Analysis",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Nguyễn Bảo Anh. Kỹ năng khai báo: Business Analysis. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm Business Analyst trong các dự án phát triển phần mềm. Đã thực hiện thu thập yêu cầu, phân tích nghiệp vụ, xây dựng User Story, Use Case và mô hình hóa quy trình bằng BPMN. Có kinh nghiệm làm việc với Product Owner và Development Team để làm rõ Acceptance Criteria. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Business Analysis, Requirement Analysis, Documentation, User Story, Product Backlog.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+      "skill": "Requirement Engineering",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Nguyễn Bảo Anh. Kỹ năng khai báo: Requirement Engineering. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm Business Analyst trong các dự án phát triển phần mềm. Đã thực hiện thu thập yêu cầu, phân tích nghiệp vụ, xây dựng User Story, Use Case và mô hình hóa quy trình bằng BPMN. Có kinh nghiệm làm việc với Product Owner và Development Team để làm rõ Acceptance Criteria. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Business Analysis, Requirement Analysis, Documentation, User Story, Product Backlog.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+      "skill": "User Story",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Nguyễn Bảo Anh. Kỹ năng khai báo: User Story. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm Business Analyst trong các dự án phát triển phần mềm. Đã thực hiện thu thập yêu cầu, phân tích nghiệp vụ, xây dựng User Story, Use Case và mô hình hóa quy trình bằng BPMN. Có kinh nghiệm làm việc với Product Owner và Development Team để làm rõ Acceptance Criteria. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Business Analysis, Requirement Analysis, Documentation, User Story, Product Backlog.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+      "skill": "Use Case",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Nguyễn Bảo Anh. Kỹ năng khai báo: Use Case. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm Business Analyst trong các dự án phát triển phần mềm. Đã thực hiện thu thập yêu cầu, phân tích nghiệp vụ, xây dựng User Story, Use Case và mô hình hóa quy trình bằng BPMN. Có kinh nghiệm làm việc với Product Owner và Development Team để làm rõ Acceptance Criteria. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Business Analysis, Requirement Analysis, Documentation, User Story, Product Backlog.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+      "skill": "BPMN",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Nguyễn Bảo Anh. Kỹ năng khai báo: BPMN. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm Business Analyst trong các dự án phát triển phần mềm. Đã thực hiện thu thập yêu cầu, phân tích nghiệp vụ, xây dựng User Story, Use Case và mô hình hóa quy trình bằng BPMN. Có kinh nghiệm làm việc với Product Owner và Development Team để làm rõ Acceptance Criteria. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Business Analysis, Requirement Analysis, Documentation, User Story, Product Backlog.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+      "skill": "UML",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Nguyễn Bảo Anh. Kỹ năng khai báo: UML. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm Business Analyst trong các dự án phát triển phần mềm. Đã thực hiện thu thập yêu cầu, phân tích nghiệp vụ, xây dựng User Story, Use Case và mô hình hóa quy trình bằng BPMN. Có kinh nghiệm làm việc với Product Owner và Development Team để làm rõ Acceptance Criteria. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Business Analysis, Requirement Analysis, Documentation, User Story, Product Backlog.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "skill_id": "",
+      "member_id": "94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+      "skill": "Agile Scrum",
+      "level": "UNSPECIFIED",
+      "provenance": "self_reported",
+      "updated_at": "2026-11-24T00:00:00Z",
+      "evidence": [
+        {
+          "kind": "OTHER",
+          "source_id": "member-profile-94b48640-ecd9-4cbd-ba5e-fcc17faa15e7",
+          "excerpt": "Hồ sơ cung cấp (chưa xác minh): Nguyễn Bảo Anh. Kỹ năng khai báo: Agile Scrum. Kinh nghiệm tổng quan: Có 4 năm kinh nghiệm Business Analyst trong các dự án phát triển phần mềm. Đã thực hiện thu thập yêu cầu, phân tích nghiệp vụ, xây dựng User Story, Use Case và mô hình hóa quy trình bằng BPMN. Có kinh nghiệm làm việc với Product Owner và Development Team để làm rõ Acceptance Criteria. Công việc ưu tiên (sở thích, không phải bằng chứng năng lực): Business Analysis, Requirement Analysis, Documentation, User Story, Product Backlog.",
+          "provenance": "Hồ sơ Json member.docx do người dùng cung cấp; chưa xác minh",
+          "captured_at": "2026-11-24T00:00:00Z"
+        }
+      ]
+    }
+  ]
+}

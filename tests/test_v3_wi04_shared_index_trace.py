@@ -162,7 +162,15 @@ def test_background_run_writes_real_agent_trace_and_grounding():
     for t in ('agent.run.started', 'agent.step', 'agent.tool.called', 'agent.tool.result', 'agent.llm.usage',
               'agent.run.finished'):
         assert t in types, t                                 # trace thực tế, không chỉ trace_id
-    assert {e.thread_id for e in events} == {f"proactive:{ALERT['alert_id']}:{'f' * 12}"}   # tách khỏi reactive
+    expected_thread = (
+        f"proactive:{ALERT['alert_id']}:"
+        f"{ALERT['fingerprint']}:"
+        f"{ALERT.get('analysis_generation') or ''}"
+)
+
+    assert {e.thread_id for e in events} == {
+        expected_thread
+}
     assert len({e.run_id for e in events}) == 1
     tool = next(e for e in events if e.event_type.value == 'agent.tool.result')
     assert tool.payload['tool_contract'] == 'get_work_item' and 'wi-103' in tool.payload['source_ids']

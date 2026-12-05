@@ -598,6 +598,27 @@ _NO_SAMPLING_MODEL_PREFIXES = (
 )
 
 
+F03_EFFORT_ENV = "F03_LLM_EFFORT"
+F03_DEFAULT_EFFORT = "medium"
+_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+def f03_effort() -> str | None:
+    """Muc effort cua ranker F03 (output_config.effort): F03_LLM_EFFORT, mac dinh 'medium'. 'default' -> khong gui
+    (API dung muc mac dinh). Gia tri la -> ValueError (bao som, khong doan)."""
+    raw = (os.getenv(F03_EFFORT_ENV) or F03_DEFAULT_EFFORT).strip().lower()
+    if raw in ("default", "none", ""):
+        return None
+    if raw not in _EFFORT_LEVELS:
+        raise ValueError(f"{F03_EFFORT_ENV} phai la mot trong {', '.join(_EFFORT_LEVELS)} hoac 'default'")
+    return raw
+
+
+def f03_prompt_cache() -> bool:
+    """Dung chung cong tac LLM_PROMPT_CACHE voi router (mac dinh bat)."""
+    return (os.getenv("LLM_PROMPT_CACHE") or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
 def sends_temperature(model: str) -> bool:
     """True neu request cho `model` duoc phep gui temperature khac mac dinh."""
     name = (model or "").strip().lower()
@@ -819,15 +840,13 @@ def _stop_reason(data: Any) -> dict[str, str]:
 
 def _response_meta(data: Any) -> dict[str, Any]:
     """Metadata AN TOAN cua response de phan biet output bi cat (stop_reason=max_tokens) voi output sai schema:
-    stop_reason, usage token counts, loai content block. Khong co noi dung text/thinking."""
+    stop_reason, usage token counts (gom cache read/write), loai content block. Khong co noi dung text/thinking."""
     meta: dict[str, Any] = dict(_stop_reason(data))
     usage = data.get("usage") if isinstance(data, dict) else None
-    tokens = usage.get("output_tokens") if isinstance(usage, dict) else None
-    if isinstance(tokens, int) and not isinstance(tokens, bool):
-        meta["output_tokens"] = tokens
-    input_tokens = usage.get("input_tokens") if isinstance(usage, dict) else None
-    if isinstance(input_tokens, int) and not isinstance(input_tokens, bool):
-        meta["input_tokens"] = input_tokens
+    for key in ("output_tokens", "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+        value = usage.get(key) if isinstance(usage, dict) else None
+        if isinstance(value, int) and not isinstance(value, bool):
+            meta[key] = value
     content = data.get("content") if isinstance(data, dict) else None
     if isinstance(content, list):
         meta["content_types"] = _content_types(content)
@@ -885,6 +904,7 @@ class ClaudeClient:
         self._timeout_s = timeout_s
         self._transport = transport or _default_transport
         self.last_response_meta: dict[str, Any] = {}
+        self.last_usage: dict[str, Any] = {}
 
     @property
     def model_version(self) -> str:
@@ -897,6 +917,8 @@ class ClaudeClient:
 
         Toi da CLAUDE_MAX_ATTEMPTS lan trong CUNG mot han chot (khong cap them thoi gian): chi thu lai loi tam thoi
         (xem retry_reason). Da thu lai -> chan doan/metadata co 'attempts' va 'retried_after' (ma ly do)."""
+        self.last_usage = {}
+        self.last_response_meta = {}
         timeout = self._timeout_s if timeout_s is None else min(self._timeout_s, timeout_s)
         if timeout <= 0:
             raise LLMTimeoutError("het ngan sach F03 truoc khi goi Claude")
@@ -930,18 +952,24 @@ class ClaudeClient:
 
     def _rank_once(self, request: RankingRequest, max_candidates: int, timeout: float,
                    max_tokens: int) -> list[RankedCandidate]:
+        effort = f03_effort()
+        output_config: dict[str, Any] = {
+            "format": {
+                "type": "json_schema",
+                "schema": RANKED_CANDIDATES_SCHEMA,
+            },
+        }
+        if effort:
+            output_config["effort"] = effort
         payload = {
             "model": self._model,
             "max_tokens": max_tokens,
-            "system": CLAUDE_SYSTEM_PROMPT,
+            # Prompt caching: CHI system prompt tinh (hang so module, khong du lieu nguoi dung/du an).
+            "system": ([{"type": "text", "text": CLAUDE_SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}]
+                       if f03_prompt_cache() else CLAUDE_SYSTEM_PROMPT),
             "messages": [{"role": "user",
                           "content": _claude_user_prompt(request)}],
-            "output_config": {
-                "format": {
-                    "type": "json_schema",
-                    "schema": RANKED_CANDIDATES_SCHEMA,
-                },
-            },
+            "output_config": output_config,
         }
         if sends_temperature(self._model):
             payload["temperature"] = CLAUDE_TEMPERATURE
@@ -951,10 +979,24 @@ class ClaudeClient:
             "x-api-key": self._api_key,
             "anthropic-version": ANTHROPIC_VERSION,
         }
-        data = self._transport(ANTHROPIC_API_URL, headers, body, timeout)
-        # Metadata an toan cua response nay (stop_reason, output_tokens, loai block, do dai text) — gan vao moi loi
-        # phat sinh SAU khi nhan response, va giu o last_response_meta cho cac stage sau (roster, schema, F07).
-        meta = _response_meta(data)
+        from shared.llm_cost import estimate_usd
+        started = time.monotonic()
+        data = None
+        meta = {}
+        try:
+            data = self._transport(ANTHROPIC_API_URL, headers, body, timeout)
+            meta = _response_meta(data)
+        finally:
+            model = (data.get('model') if isinstance(data, dict) else None) or self._model
+            call = {k: meta[k] for k in ("input_tokens", "output_tokens", "cache_read_input_tokens",
+                                         "cache_creation_input_tokens") if k in meta}
+            call.update(model=model, effort=effort, latency_ms=round((time.monotonic() - started) * 1000))
+            call['est_cost_usd'] = estimate_usd(model, call)
+            calls = [*self.last_usage.get('api_calls', []), call]
+            known = [c['est_cost_usd'] for c in calls if c['est_cost_usd'] is not None]
+            self.last_usage = {'model': model, 'effort': effort, 'api_calls': calls, 'llm_calls': len(calls),
+                               'llm_ms': sum(c['latency_ms'] for c in calls), 'cost_complete': len(known) == len(calls),
+                               'est_cost_usd': sum(known) if known else None}
         self.last_response_meta = meta
         try:
             stop_reason = data.get("stop_reason") if isinstance(data, dict) else None

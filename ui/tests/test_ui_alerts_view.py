@@ -42,14 +42,15 @@ def job(state, *, running=False, code=None, at=NOW + timedelta(minutes=30)):
 
 
 @pytest.mark.parametrize('row, key, label', [
-    (alert(analysis_status='READY', analysis=STAFFING), 'READY', 'Gợi ý nhân sự (đã kiểm chứng)'),
-    (alert(analysis_status='READY', analysis=ABSTAIN), 'ABSTAIN', 'Chưa đủ bằng chứng'),
-    (alert(analysis_status='STALE', analysis=STAFFING, analysis_job=job('QUEUED')), 'STALE', 'Dữ liệu đã thay đổi'),
+    (alert(analysis_status='READY', analysis=STAFFING), 'READY', 'Đã phân tích · Gợi ý nhân sự (đã kiểm chứng)'),
+    (alert(analysis_status='READY', analysis=ABSTAIN), 'ABSTAIN', 'Đã phân tích · Chưa đủ bằng chứng'),
+    (alert(analysis_status='STALE', analysis=STAFFING, analysis_job=job('QUEUED')), 'PENDING', 'Chờ phân tích'),
+    (alert(analysis_status='STALE', analysis=STAFFING), 'STALE', 'Dữ liệu đã thay đổi'),
     (alert(analysis_status='PENDING', analysis_job=job('RUNNING', running=True)), 'RUNNING', 'Đang phân tích'),
     (alert(analysis_status='PENDING', analysis_job=job('QUEUED')), 'PENDING', 'Chờ phân tích'),
     (alert(analysis_status='PENDING', analysis_job=job('RUNNING', running=False)), 'PENDING', 'Chờ phân tích'),
     (alert(analysis_status='FAILED', analysis=STAFFING, analysis_job=job('FAILED', code='UNGROUNDED_CLAIM')),
-     'FAILED', 'Phân tích không thành công'),
+     'FAILED', 'Phân tích thất bại'),
     (alert(analysis_status='SKIPPED', analysis={'status': 'SKIPPED', 'reason': 'BACKGROUND_AGENT_DISABLED'}),
      'SKIPPED', 'Chưa phân tích bằng AI'),
 ])
@@ -67,8 +68,9 @@ def test_stale_reports_requeue_from_job_not_guess():
     queued = view.analysis_state(alert(analysis_status='STALE', analysis=STAFFING, analysis_job=job('QUEUED')))
     running = view.analysis_state(alert(analysis_status='STALE', analysis_job=job('RUNNING', running=True)))
     none = view.analysis_state(alert(analysis_status='STALE', analysis=STAFFING))
-    assert 'Đã xếp lịch phân tích lại' in queued['note'] and '03/12/2026' in queued['note']
-    assert 'Đang phân tích lại' in running['note'] and 'Chưa có lịch phân tích lại' in none['note']
+    assert queued['label'] == 'Chờ phân tích' and 'Sớm nhất' in queued['note'] and '03/12/2026' in queued['note']
+    assert running['label'] == 'Đang phân tích' and 'không còn hiện hành' in running['note']
+    assert 'Chưa có lịch phân tích lại' in none['note']
 
 
 def test_failed_reason_only_from_backend_code():
@@ -144,7 +146,7 @@ def test_page_stale_and_failed_hide_previous_recommendation(monkeypatch):
             alert('f', analysis_status='FAILED', analysis=STAFFING, analysis_job=job('FAILED', code='LEASE_EXPIRED'))]
     at, text = _render(monkeypatch, rows)
     assert 'Dữ liệu đã thay đổi' in text and 'không còn hiện hành' in text
-    assert 'Phân tích không thành công' in text and 'quá thời gian' in text
+    assert 'Phân tích thất bại' in text and 'quá thời gian' in text
     assert 'Lê Thùy Linh' not in text                                 # kết quả cũ không hiển thị như hiện hành
     assert at.button(key='tm_al_act_s').disabled and at.button(key='tm_al_act_f').disabled
 

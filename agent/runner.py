@@ -90,6 +90,18 @@ class AgentRunner:
                                project_id=project_id, session_member_id=session_member_id,
                                previous_exchange=previous_exchange)
 
+    def resume_background(self, thread_id: str, request: str, project_id: str) -> tuple[AgentGraphState, int] | None:
+        """Continue a paid read-only turn at the router's safe point, retaining its original budgets."""
+        with self._lock(thread_id):
+            prior = self.get_state(thread_id)
+            if (prior is None or not self.deps.limits.read_only or prior.session_user_id != 'system:proactive'
+                    or prior.project_id != project_id or prior.user_request != request
+                    or prior.limit_kind != 'interactive_priority'):
+                return None
+            config = self._config(thread_id)
+            self.graph.update_state(config, {'limit_kind': None, 'stop_reason': None}, as_node='load_minimal_context')
+            return self._drive(thread_id, None, prior), len(prior.trace_outbox)
+
     def start_meeting(self, *, thread_id: str, session_user_id: str, project_id: str, source_ref: str,
                       meeting_text: str, session_member_id: str | None = None) -> AgentGraphState:
         """F02 Meeting-to-Work (Contracts §4: meeting_text, project_id, source_ref). project_id BẮT BUỘC từ phiên;

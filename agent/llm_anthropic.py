@@ -168,16 +168,19 @@ class AnthropicLLM:
         status = getattr(exc, 'status_code', None)
         return isinstance(status, int) and (status in (408, 409, 429) or status >= 500)
 
-    def _send(self, kwargs: dict[str, Any], timeout_s: float | None, t0: float) -> Any:
+    def _send(self, kwargs: dict[str, Any], timeout_s: float | None, t0: float, attempts: list[LLMUsage]) -> Any:
         import anthropic
 
         deadline = t0 + (60.0 if timeout_s is None else min(60.0, timeout_s))
         errors: list[str] = []
         while True:
             client = self._client_for(deadline)
+            started = time.monotonic()
             try:
-                return client.messages.parse(**kwargs)
+                return client.messages.parse(**kwargs), round((time.monotonic() - started) * 1000)
             except anthropic.APIError as exc:
+                attempts.append(LLMUsage(model=self.model_version, effort=self.effort,
+                                         latency_ms=round((time.monotonic() - started) * 1000)))
                 errors.append(type(exc).__name__)
                 delay = min(_RETRY_BACKOFF_S * 2 ** (len(errors) - 1), _RETRY_BACKOFF_MAX_S)
                 give_up = (deadline is None or not self._retryable(exc) or len(errors) > self.max_retries
@@ -213,31 +216,44 @@ class AnthropicLLM:
 
     def _parse(self, system: str, user: str, output_model: type[BaseModel], timeout_s: float | None = None) -> LLMCall:
         t0 = time.monotonic()
+        attempts: list[LLMUsage] = []
         try:
-            resp = self._send(self.request_kwargs(system, user, output_model), timeout_s, t0)
-        except (ValidationError, json.JSONDecodeError) as exc:
-            raise LLMInvalidOutputError(f'output không đúng schema {output_model.__name__}') from exc
-        latency_ms = int(round((time.monotonic() - t0) * 1000))
-
-        stop = getattr(resp, 'stop_reason', None)
-        if stop == 'refusal':
-            raise LLMUnavailableError('Claude từ chối yêu cầu (refusal)', category='REFUSAL', attempts=1,
-                                      elapsed_ms=latency_ms)
-        if stop == 'max_tokens':
-            raise LLMInvalidOutputError('output bị cắt do max_tokens')
-        parsed = getattr(resp, 'parsed_output', None)
-        if parsed is None:
-            raise LLMInvalidOutputError(f'không có parsed_output cho {output_model.__name__}')
-        parsed = self._to_contract(parsed, output_model)
+            resp, response_ms = self._send(self.request_kwargs(system, user, output_model), timeout_s, t0, attempts)
+        except LLMUnavailableError as exc:
+            exc.attempt_usage = attempts
+            raise
+        except (ValidationError, json.JSONDecodeError) as cause:
+            exc = LLMInvalidOutputError(f'output không đúng schema {output_model.__name__}')
+            exc.attempt_usage = [*attempts, LLMUsage(model=self.model_version, effort=self.effort,
+                                                     latency_ms=round((time.monotonic() - t0) * 1000))]
+            raise exc from cause
+        latency_ms = round((time.monotonic() - t0) * 1000)
         usage = getattr(resp, 'usage', None)
-        return LLMCall(value=parsed, usage=LLMUsage(
+        current = LLMUsage(
             model=getattr(resp, 'model', None) or self.model_version,
             input_tokens=getattr(usage, 'input_tokens', None),
             output_tokens=getattr(usage, 'output_tokens', None),
-            latency_ms=latency_ms,
+            latency_ms=response_ms,
             cache_read_input_tokens=_int_or_none(getattr(usage, 'cache_read_input_tokens', None)),
             cache_creation_input_tokens=_int_or_none(getattr(usage, 'cache_creation_input_tokens', None)),
-        ))
+            effort=self.effort,
+        )
+        try:
+            stop = getattr(resp, 'stop_reason', None)
+            if stop == 'refusal':
+                raise LLMUnavailableError('Claude từ chối yêu cầu (refusal)', category='REFUSAL', attempts=1,
+                                          elapsed_ms=latency_ms)
+            if stop == 'max_tokens':
+                raise LLMInvalidOutputError('output bị cắt do max_tokens')
+            parsed = getattr(resp, 'parsed_output', None)
+            if parsed is None:
+                raise LLMInvalidOutputError(f'không có parsed_output cho {output_model.__name__}')
+            parsed = self._to_contract(parsed, output_model)
+        except (LLMInvalidOutputError, LLMUnavailableError) as exc:
+            exc.attempt_usage = [*attempts, current]
+            raise
+        return LLMCall(value=parsed, usage=current, extra={'prior_attempts': attempts})
+
 
 
 def _int_or_none(v: Any) -> int | None:

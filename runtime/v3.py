@@ -10,6 +10,7 @@ riêng là bước sau (ghi rõ trong báo cáo). F07/F08 không bao giờ dùng
 """
 from __future__ import annotations
 
+import math
 import os
 import threading
 from dataclasses import dataclass, field
@@ -130,10 +131,17 @@ def build_v3(*, data_dir: str | Path, live_plane: Any, project_ids: Callable[[],
         from proactive.store import AlertStore
         auto = (os.getenv('TASKMATE_PROACTIVE_AUTO_ANALYZE') or '1').strip().lower() not in ('0', 'false', 'no', 'off')
         flags['proactive_auto_analyze'] = auto
-        v3.alerts = AlertStore(data / 'v3_alerts.sqlite3', auto_analyze=auto)
+        cap = (os.getenv('TASKMATE_PROACTIVE_AUTO_BUDGET_USD') or '').strip()
+        v3.alerts = AlertStore(data / 'v3_alerts.sqlite3', auto_analyze=auto,
+                               auto_budget_usd=_env_float('TASKMATE_PROACTIVE_AUTO_BUDGET_USD', 0) if cap else None)
+        from agent.state import AgentLimits
+        from proactive.service import AGENT_BUDGET_S
+        from proactive.store import JOB_LEASE_S
+        limits = background_limits(AgentLimits)
+        lease_s = max(JOB_LEASE_S, AGENT_BUDGET_S + limits.background_f03_budget_s + limits.interactive_wait_total_s + 30)
         analyzer = analyzer_factory(v3.gateway or live_plane) if analyzer_factory is not None else None
         v3.proactive = ProactiveService(v3.alerts, v3.sync_store, workspace=ws, analyzer=analyzer,
-                                        interactive_busy=interactive_busy, trace=trace)
+                                        interactive_busy=interactive_busy, trace=trace, lease_s=lease_s)
         v3.proactive_worker = ProactiveWorker(v3.proactive)
         on_published = v3.proactive.on_snapshot_published
     if flags['sync'] or flags['proactive'] or flags['cache']:   # cache không có sync = không bao giờ có snapshot
@@ -142,6 +150,33 @@ def build_v3(*, data_dir: str | Path, live_plane: Any, project_ids: Callable[[],
         if flags['sync']:
             v3.sync_worker = SyncWorker(v3.sync_service)
     return v3
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = (os.getenv(name) or '').strip()
+    try:
+        value = float(raw) if raw else default
+        if not math.isfinite(value) or value < 0:
+            raise ValueError
+        return value
+    except ValueError:
+        raise ValueError(f'{name} phải là số') from None
+
+
+def f03_parallel_from_env() -> int:
+    """TASKMATE_F03_PARALLEL: số lời gọi F03 độc lập chạy đồng thời trong một batch (1–4, mặc định 2)."""
+    return int(min(4, max(1, _env_float('TASKMATE_F03_PARALLEL', 2))))
+
+
+def background_limits(limits_cls):
+    """Giới hạn Agent nền: suy luận + đọc Plane ≤ max_run_seconds (60s, ToolBudget); F03 có ngân sách RIÊNG
+    (TASKMATE_PROACTIVE_F03_BUDGET_S, mặc định 50s); chờ người dùng chat xong tối đa TASKMATE_PROACTIVE_WAIT_S (20s) mỗi
+    lần, tổng TASKMATE_PROACTIVE_WAIT_TOTAL_S (40s) mỗi run. Tổng thời gian job ≤ 60 + 50 + 40 = 150s < JOB_LEASE_S."""
+    return limits_cls(read_only=True, planning_enabled=flag('TASKMATE_PLANNING_ENABLED'),
+                      background_f03_budget_s=_env_float('TASKMATE_PROACTIVE_F03_BUDGET_S', 50.0),
+                      interactive_wait_s=_env_float('TASKMATE_PROACTIVE_WAIT_S', 20.0),
+                      interactive_wait_total_s=_env_float('TASKMATE_PROACTIVE_WAIT_TOTAL_S', 40.0),
+                      f03_parallel=f03_parallel_from_env())
 
 
 def background_analyzer_factory(llm: Any, recommender_factory: Callable[[Any], Any] | None, *, trace: Any = None,
@@ -161,7 +196,7 @@ def background_analyzer_factory(llm: Any, recommender_factory: Callable[[Any], A
             rec = recommender_factory(plane) if recommender_factory is not None else None
             deps = AgentDeps(plane=plane, llm=llm, clock=SystemClock(), recommender=rec,
                              yield_to_interactive=interactive_busy,
-                             limits=AgentLimits(read_only=True, planning_enabled=flag('TASKMATE_PLANNING_ENABLED')))
+                             limits=background_limits(AgentLimits))
             # không validator/review/executor: BUILD_PROPOSAL fail closed
             return AgentRunner(deps, trace_sink=trace) if trace is not None else AgentRunner(deps)
         return AgentAnalyzer(runner, trace=trace)

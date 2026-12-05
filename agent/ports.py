@@ -89,6 +89,7 @@ class LLMUsage:
     latency_ms: int | None = None
     cache_read_input_tokens: int | None = None      # prompt caching (Claude); None = provider không báo
     cache_creation_input_tokens: int | None = None
+    effort: str | None = None                        # output_config.effort đã gửi (None = mặc định API / không áp dụng)
 
 
 @dataclass(frozen=True)

@@ -75,7 +75,7 @@ class RouterDecisionWire(_Wire):
         'priority/due_date ở cấp proposal — backend lấy từ kết quả F05/F02 đã kiểm tra. F01 (intent GOAL_TO_WORK): mỗi '
         'phần tử f01_items có coverage CREATE BẮT BUỘC có "title" (và có thể có "description", "recommendation_id") '
         'ngay trong phần tử đó; MỌI phần tử f01_items BẮT BUỘC có "scope_quote" (nguyên văn trong hội thoại) và '
-        '"scope_basis" (STATED|INFERRED). Thay đổi Work Item ĐÃ CÓ: chỉ dùng "work_item_changes" (due_date/priority/'
+        '"scope_basis" (STATED|INFERRED). Chỉ CHAT_TO_WORK được thay đổi Work Item ĐÃ CÓ bằng "work_item_changes" (due_date/priority/'
         'assignee nằm trong từng phần tử). Ý nghĩa các khóa như quy tắc trong system prompt. Các kind khác: "".'))
     working_notes: str = Field(description=(
         'Ghi chú làm việc ngắn (≤2000 ký tự) để dùng lại ở lượt sau: các phần của mục tiêu, hạng mục đang xét với '

@@ -167,6 +167,8 @@ class DispatchRequest(BaseModel):
     remaining_agent_ms: int
     tool_calls_exhausted: bool
     include_f03_in_agent_budget: bool = False
+    f03_remaining_ms: int | None = None
+    """Ngân sách F03 RIÊNG còn lại của run (Agent nền); None = chỉ dùng f03_timeout_s."""
     cache_scope: str | None = None
     """Phạm vi cache đọc Plane của F03 (run + actor), chỉ truyền cho recommender có `recommend_assignees_scoped`."""
 
@@ -278,6 +280,10 @@ class ToolDispatcher:
             return DispatchOutcome(req.tool_name, None, counted=False, rejected_reason='BUDGET_EXHAUSTED')
         if (spec.counts_agent_time or req.include_f03_in_agent_budget) and req.remaining_agent_ms <= 0:
             return DispatchOutcome(req.tool_name, None, counted=False, rejected_reason='AGENT_TIME_EXHAUSTED')
+        if spec.target == 'f03' and req.f03_remaining_ms is not None and req.f03_remaining_ms <= 0:
+            return DispatchOutcome(req.tool_name, None, counted=False,
+                                   rejected_reason='F03_BUDGET_EXHAUSTED: ngân sách thời gian F03 của job nền đã dùng '
+                                                   'hết; kết luận bằng dữ liệu đã có hoặc nêu rõ giới hạn')
         if spec.target == 'f03' and (self._recommender is None or build_f03_input is None):
             return DispatchOutcome(req.tool_name, None, counted=False, rejected_reason='F03_UNAVAILABLE: chưa nối RecommenderPort')
         if isinstance(args, RecommendAssigneesArgs) and args.candidate_member_ids and not callable(
@@ -295,6 +301,8 @@ class ToolDispatcher:
         f03_budget_s = self._f03_timeout_s
         if req.include_f03_in_agent_budget:
             f03_budget_s = min(f03_budget_s, req.remaining_agent_ms / 1000)
+        if req.f03_remaining_ms is not None:
+            f03_budget_s = min(f03_budget_s, req.f03_remaining_ms / 1000)
         f03_deadline = None if spec.counts_agent_time else self._clock.monotonic() + f03_budget_s
         for attempt_no in range(1, self._max_attempts + 1):
             if spec.counts_agent_time:
@@ -324,6 +332,9 @@ class ToolDispatcher:
             else:
                 assert f03_deadline is not None
                 budget_left_ms = int((f03_deadline - self._clock.monotonic()) * 1000)
+            # The ranker owns its provider retries. Never repeat a potentially billable ranking at the tool layer.
+            if spec.target == 'f03' and (abandoned or saturated or result.provenance == 'f03.ranker'):
+                break
             if not self._should_retry(result, attempt_no, budget_left_ms):
                 break
             t1 = self._clock.monotonic()
@@ -340,6 +351,8 @@ class ToolDispatcher:
             # Reject (no silent filtering) — same path as an invalid F03 output.
             result = _error_result(spec.name, req.call_id, ErrorCode.VALIDATION_FAILED, self._clock.now()).model_copy(
                 update={'provenance': 'f03.scope'})
+        if result is None:
+            result = _error_result(spec.name, req.call_id, ErrorCode.TIMEOUT, self._clock.now())
         outcome.result = result
         outcome.agent_time_ms = agent_ms
         outcome.excluded_time_s = excluded_s

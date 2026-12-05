@@ -295,7 +295,8 @@ def f03_recommendation(state: 'AgentGraphState', now: datetime, rec: 'Recommenda
 def llm_usage(state: 'AgentGraphState', now: datetime, *, purpose: str, model: str | None,
               input_tokens: int | None, output_tokens: int | None, latency_ms: int | None,
               cache_read_input_tokens: int | None = None,
-              cache_creation_input_tokens: int | None = None) -> EventEnvelope:
+              cache_creation_input_tokens: int | None = None, effort: str | None = None) -> EventEnvelope:
+    from shared.llm_cost import estimate_usd
     payload = {
         'purpose': purpose,
         'model': model,
@@ -306,20 +307,29 @@ def llm_usage(state: 'AgentGraphState', now: datetime, *, purpose: str, model: s
     if cache_read_input_tokens is not None or cache_creation_input_tokens is not None:
         payload['cache_read_input_tokens'] = cache_read_input_tokens
         payload['cache_creation_input_tokens'] = cache_creation_input_tokens
+    if effort is not None:
+        payload['effort'] = effort
+    est = estimate_usd(model, payload)
+    if est is not None:
+        payload['est_cost_usd'] = est      # ƯỚC TÍNH theo bảng giá công bố, không phải số đã thanh toán
     return _event(state, EventType.AGENT_LLM_USAGE, now, payload)
 
 
-def f07_validation(state: 'AgentGraphState', now: datetime, result: 'ValidationResult', *, accepted: bool) -> EventEnvelope:
+def f07_validation(state: 'AgentGraphState', now: datetime, result: 'ValidationResult', *, accepted: bool,
+                   duration_ms: int | None = None) -> EventEnvelope:
     """§10.2 f07.validation: kết quả F07 mà Agent nhận cho từng action (accepted_by_agent=False khi kết quả không
-    khớp action_id/revision → fail closed)."""
-    return _event(state, EventType.F07_VALIDATION, now, {
+    khớp action_id/revision → fail closed). duration_ms: thời gian F07 (gồm đọc Plane fresh) — đo lường."""
+    payload = {
         'action_id': result.action_id,
         'revision': result.revision,
         'passed': result.passed,
         'accepted_by_agent': accepted,
         'policy_rule_ids': list(result.policy_rule_ids),
         'safe_error_code': result.errors[0].code.value if result.errors else None,
-    }, action_id=result.action_id)
+    }
+    if duration_ms is not None:
+        payload['duration_ms'] = duration_ms
+    return _event(state, EventType.F07_VALIDATION, now, payload, action_id=result.action_id)
 
 
 def f06_review(state: 'AgentGraphState', now: datetime, *, review_request_id: str, batch_id: str | None, action_id: str,
@@ -364,6 +374,15 @@ def run_finished(state: 'AgentGraphState', now: datetime, *, stop_reason: StopRe
         'action_ids': action_ids,
         'error_codes': [e.code.value for e in state.errors],
     }
+    from shared.llm_cost import summarize_run
+    events = [e for e in state.trace_outbox if e.run_id == state.run_id]
+    start = next((e for e in events if e.event_type == EventType.AGENT_RUN_STARTED), None)
+    if start:
+        payload['wall_ms'] = max(0, round((now - start.occurred_at).total_seconds() * 1000))
+    payload['mode'] = 'proactive' if state.session_user_id == 'system:proactive' else 'reactive'
+    payload['usage'] = summarize_run([(e.event_type.value, e.payload) for e in events])
+    payload['f03_wall_ms'] = state.f03_elapsed_ms
+    payload['interactive_wait_ms'] = state.interactive_wait_ms
     if stop_reason is not None:
         payload['stop_reason'] = stop_reason.value
     return _event(state, EventType.AGENT_RUN_FINISHED, now, payload)

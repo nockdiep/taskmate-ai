@@ -22,12 +22,12 @@ from typing import Any, Callable
 from proactive.dependencies import compare, compute, dependency_keys
 from proactive.detectors import evaluate
 from proactive.grounding import parse_analysis, render, verify
-from proactive.store import AlertStore
+from proactive.store import JOB_LEASE_S, AlertStore
 
 logger = logging.getLogger(__name__)
 
 MAX_JOBS_PER_CYCLE = 5
-JOB_TIMEOUT_S = 60
+AGENT_BUDGET_S = 60
 SYSTEM_ACTOR = 'system:proactive'
 _RULE_TEXT = {'P01': 'Work Item quá hạn hoặc sắp đến hạn (≤2 ngày)', 'P02': 'Work Item đang mở chưa có người phụ trách',
               'P03': 'chênh lệch số việc đang mở giữa các thành viên', 'P07': 'Work Item đang làm lâu không cập nhật'}
@@ -154,7 +154,7 @@ def alert_action_request(alert: dict[str, Any], claim: dict[str, Any], option_in
     không chỉ định công cụ, không có lời giải soạn sẵn theo loại cảnh báo; đề xuất (nếu có) vẫn qua F07 → F06."""
     facts = claim.get('facts') or {}
     parts = [f"Thực hiện khuyến nghị đã kiểm chứng cho cảnh báo {alert['rule']} ({_RULE_TEXT.get(alert['rule'], alert['rule'])})"
-             f": «{facts.get('title') or alert.get('title')}» (Work Item/đối tượng {alert['subject_id']})."]
+             f": «{facts.get('title') or alert.get('title')}» (Work Item/đối tượng {alert['subject_id']}, cảnh báo {alert.get('alert_id') or alert['subject_id']})."]
     options = claim.get('options') or []
     chosen = claim.get('recommended_option') if option_index is None else option_index
     if isinstance(chosen, int) and 0 <= chosen < len(options):
@@ -192,6 +192,14 @@ def _llm_failure(state: Any) -> dict[str, Any] | None:
     return {'provider_error': 'UNKNOWN'}
 
 
+def _retryable(result: dict[str, Any]) -> bool:
+    reason = result.get('stop_reason')
+    if reason == 'LLM_UNAVAILABLE':
+        return (result.get('llm_failure') or {}).get('provider_error') not in {
+            'AUTH', 'BAD_REQUEST', 'NOT_CONFIGURED', 'REFUSAL'}
+    return reason in {'READ_FAILED', 'TIMEOUT', 'UPSTREAM_ERROR'}
+
+
 class AgentAnalyzer:
     """Chạy một lượt Agent READ-only cho một alert. runner_factory() → AgentRunner nền (dựng sẵn, dùng lại)."""
 
@@ -205,13 +213,24 @@ class AgentAnalyzer:
         with self._lock:
             if self._runner is None:
                 self._runner = self._factory()
-        state = self._runner.start_turn(thread_id=f"proactive:{alert['alert_id']}:{alert['fingerprint'][:12]}",
-                                        session_user_id=SYSTEM_ACTOR, user_request=analysis_request(alert),
-                                        project_id=alert['project_id'])
+        thread = f"proactive:{alert['alert_id']}:{alert['fingerprint']}:{alert.get('analysis_generation') or ''}"
+        request = analysis_request(alert)
+        resume = getattr(self._runner, 'resume_background', None)
+        resumed = resume(thread, request, alert['project_id']) if resume and alert.get('resume_deferred') else None
+        if resumed is None:
+            state = self._runner.start_turn(thread_id=thread, session_user_id=SYSTEM_ACTOR, user_request=request,
+                                            project_id=alert['project_id'])
+            offset = 0
+        else:
+            state, offset = resumed
         started = time.monotonic()
         result = self._result(alert, state)
         if self._trace is not None:
             self._trace.analysis(alert, state, result, duration_ms=int((time.monotonic() - started) * 1000))
+        from shared.llm_cost import summarize_run
+        usage = summarize_run([(e.event_type.value, e.payload) for e in getattr(state, 'trace_outbox', ())[offset:]
+                               if e.run_id == state.run_id])
+        result['usage'] = {**usage, 'trace_id': state.trace_id}
         return result
 
     def _result(self, alert: dict[str, Any], state: Any) -> dict[str, Any]:
@@ -269,7 +288,7 @@ class ProactiveService:
     def __init__(self, alerts: AlertStore, sync_store: Any, *, workspace: str,
                  analyzer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
                  now: Callable[[], datetime] | None = None, interactive_busy: Callable[[], bool] | None = None,
-                 max_jobs_per_cycle: int = MAX_JOBS_PER_CYCLE, trace: Any = None):
+                 max_jobs_per_cycle: int = MAX_JOBS_PER_CYCLE, trace: Any = None, lease_s: float = JOB_LEASE_S):
         self.alerts = alerts
         self.sync_store = sync_store
         self.workspace = workspace
@@ -277,6 +296,7 @@ class ProactiveService:
         self.trace = trace             # WI-04: audit P06 / job nền (None = không ghi)
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.interactive_busy = interactive_busy or (lambda: False)
+        self.lease_s = lease_s
         self.max_jobs = max_jobs_per_cycle
         self.metrics: dict[str, Any] = {'detect_runs': 0, 'jobs_done': 0, 'jobs_failed': 0, 'deferred_busy': 0}
 
@@ -359,19 +379,28 @@ class ProactiveService:
             if self.interactive_busy():
                 self.metrics['deferred_busy'] += 1
                 break
-            job = self.alerts.claim_job(self.now())
+            job = self.alerts.claim_job(self.now(), lease_s=self.lease_s)
             if job is None:
                 break
             alert = self.alerts.get(job['alert_id'])
             if alert is None or alert['fingerprint'] != job['fingerprint']:
+                self.alerts.record_cost(job, 'SKIPPED', {'cost_complete': True, 'est_cost_total_usd': 0}, self.now())
                 self.alerts.complete_job(job, {'status': 'SKIPPED'}, self.now())
                 continue
             if self.analyzer is None:            # không có LLM nền: chỉ tín hiệu detector, không gọi là Agent
+                self.alerts.record_cost(job, 'SKIPPED', {'cost_complete': True, 'est_cost_total_usd': 0}, self.now())
                 self.alerts.complete_job(job, {'status': 'SKIPPED', 'reason': 'BACKGROUND_AGENT_DISABLED'}, self.now())
                 continue
             snap0 = self._snapshot(alert['project_id'])
             gen0 = snap0[0] if snap0 else None
             alert = self._with_related(alert, snap0[1] if snap0 else None)
+            alert = {**alert, 'analysis_generation': gen0, 'resume_deferred': job.get('safe_error_code') == 'INTERACTIVE_PRIORITY'}
+            started = time.monotonic()
+
+            def record(outcome, usage):
+                self.alerts.record_cost(job, outcome, {**(usage or {}),
+                                        'wall_ms': round((time.monotonic() - started) * 1000)}, self.now())
+
             try:
                 result = self.analyzer(alert)
             except Exception as exc:  # noqa: BLE001
@@ -379,10 +408,13 @@ class ProactiveService:
                                type(exc).__name__)
                 state = self.alerts.fail_job(job, type(exc).__name__.upper()[:40], self.now(),
                                              detail={'exception': type(exc).__name__})
+                record(state, None)
                 self.metrics['jobs_failed'] += 1
                 done.append({'alert_id': alert['alert_id'], 'state': state})
                 continue
+            usage = result.pop('usage', None)
             if result.get('status') == 'DEFERRED':
+                record('DEFERRED', usage)
                 self.alerts.defer_for_interaction(job, self.now())
                 self.metrics['deferred_busy'] += 1
                 break
@@ -392,7 +424,8 @@ class ProactiveService:
                 logger.warning('proactive job failed alert=%s rule=%s %s', alert['alert_id'][:12], alert['rule'],
                                ' '.join(f'{k}={v}' for k, v in detail.items()))
                 state = self.alerts.fail_job(job, str(result.get('stop_reason') or 'NO_ANSWER'), self.now(),
-                                             detail=detail)
+                                             detail=detail, retry=_retryable(result))
+                record(state, usage)
                 self.metrics['jobs_failed'] += 1
                 done.append({'alert_id': alert['alert_id'], 'state': state})
                 if result.get('stop_reason') == 'LLM_UNAVAILABLE':
@@ -401,6 +434,7 @@ class ProactiveService:
             deps, changed = self._basis(alert['project_id'], gen0, result)
             if changed:                           # dependency đổi trong lúc Agent chạy → không ghi, phân tích lại
                 requeued = self.alerts.requeue_job(job, self.now())
+                record('REQUEUED' if requeued else 'SUPERSEDED', usage)
                 done.append({'alert_id': alert['alert_id'], 'state': 'REQUEUED' if requeued else 'SUPERSEDED'})
                 if self.trace is not None:
                     self.trace.job(alert['alert_id'], 'REQUEUED:BASIS_CHANGED_DURING_RUN' if requeued
@@ -411,6 +445,7 @@ class ProactiveService:
                             alert['alert_id'][:12], alert['rule'], result.get('conclusion'),
                             result['answer_limitations'])
             ok = self.alerts.complete_job(job, result, self.now(), dependencies=deps)
+            record('SUCCEEDED' if ok else 'SUPERSEDED', usage)
             self.metrics['jobs_done'] += ok
             done.append({'alert_id': alert['alert_id'], 'state': 'SUCCEEDED' if ok else 'SUPERSEDED'})
             if ok and deps is not None:

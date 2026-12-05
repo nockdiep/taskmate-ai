@@ -49,7 +49,10 @@ def test_sonnet_5_5_payload_has_no_sampling_params_and_keeps_everything_else():
     p = seen['payload']
     assert not ({'temperature', 'top_p', 'top_k'} & p.keys())                 # tránh HTTP 400
     assert set(p) == {'model', 'max_tokens', 'system', 'messages', 'output_config'}
-    assert (p['model'], p['max_tokens'], p['system']) == ('claude-sonnet-5-5', CLAUDE_MAX_TOKENS, CLAUDE_SYSTEM_PROMPT)
+    assert (p['model'], p['max_tokens']) == ('claude-sonnet-5-5', CLAUDE_MAX_TOKENS)
+    # System prompt tĩnh được đánh dấu cache (nội dung không đổi); effort F03 mặc định medium (cấu hình được).
+    assert p['system'] == [{'type': 'text', 'text': CLAUDE_SYSTEM_PROMPT, 'cache_control': {'type': 'ephemeral'}}]
+    assert p['output_config']['effort'] == 'medium'
     assert p['messages'][0]['role'] == 'user' and 'untrusted_data' in p['messages'][0]['content']   # prompt giữ nguyên
     fmt = p['output_config']['format']
     assert fmt['type'] == 'json_schema' and fmt['schema']['type'] == 'array'
@@ -80,3 +83,13 @@ def test_ranker_rejects_overlong_response():
         return {'content': [{'type': 'text', 'text': json.dumps(many)}], 'stop_reason': 'end_turn'}
     with pytest.raises(LLMOutputError):
         ClaudeClient(api_key='sk-test-fake', model='claude-sonnet-5-5', transport=transport).rank(_request())
+
+
+def test_f03_effort_and_cache_are_configurable(monkeypatch):
+    monkeypatch.setenv('F03_LLM_EFFORT', 'default')
+    monkeypatch.setenv('LLM_PROMPT_CACHE', '0')
+    p = _capture('claude-sonnet-5-5')[0]['payload']
+    assert 'effort' not in p['output_config'] and p['system'] == CLAUDE_SYSTEM_PROMPT
+    monkeypatch.setenv('F03_LLM_EFFORT', 'turbo')
+    with pytest.raises(ValueError):
+        _capture('claude-sonnet-5-5')

@@ -71,6 +71,17 @@ class AgentLimits:
     """V3.2 §13.1: Planning/Replanning chi phối vòng lặp (cờ TASKMATE_PLANNING_ENABLED, mặc định tắt)."""
     read_only: bool = False
     """V3.2 §4: entrypoint Agent nền — chỉ đọc/phân tích; BUILD_PROPOSAL/ASK/F02/F05 bị guard chặn."""
+    background_f03_budget_s: float | None = None
+    """Agent nền: ngân sách RIÊNG cho tổng thời gian F03 của một job (TÁCH khỏi max_run_seconds dành cho suy luận +
+    đọc Plane). None = hành vi cũ (F03 tính vào ngân sách Agent). Hết ngân sách → lời gọi F03 bị từ chối có phản hồi,
+    Agent tự kết luận bằng dữ liệu hiện có."""
+    interactive_wait_s: float = 0.0
+    """Agent nền: khi người dùng đang chat, CHỜ tối đa chừng này giây tại điểm an toàn (trước lời gọi LLM / tool) rồi
+    chạy tiếp, thay vì bỏ cả job (bỏ phí các bước LLM đã trả tiền). 0 = hoãn ngay như cũ."""
+    interactive_wait_total_s: float = 0.0
+    """Tổng thời gian chờ tối đa của một run (giữ giới hạn thời gian job khớp lease)."""
+    f03_parallel: int = 1
+    """Số lời gọi F03 ĐỘC LẬP (cùng một batch recommend_assignees, đã qua guard) được chạy đồng thời. 1 = tuần tự."""
 
     def recursion_limit(self) -> int:
         # Lưới an toàn cuối: mỗi vòng tối đa ~3 node (route → execute → observe) + node mở/đóng.
@@ -195,6 +206,10 @@ class AgentGraphState(AgentState):
     """Cache phán quyết kiểm chứng phạm vi F01 (agent/f01_scope.py) theo fingerprint (hội thoại + hạng mục cần kiểm)."""
 
     active_elapsed_ms: int = Field(default=0, ge=0)
+    f03_elapsed_ms: int = Field(default=0, ge=0)
+    """Tổng thời gian F03 trong run (so với AgentLimits.background_f03_budget_s của Agent nền)."""
+    interactive_wait_ms: int = Field(default=0, ge=0)
+    """Tổng thời gian Agent nền đã chờ người dùng chat xong trong run (không tính vào ngân sách suy luận)."""
     reasoning_steps: int = Field(default=0, ge=0)
     non_progress_streak: int = Field(default=0, ge=0)
     invalid_llm_outputs: int = Field(default=0, ge=0)

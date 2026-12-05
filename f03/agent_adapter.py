@@ -71,10 +71,14 @@ _DIAG_SCALAR_KEYS = frozenset({
     "case_or_space_mismatch", "in_evaluated_member_ids", "reason_type", "ranking_status", "members_eligible",
     "members_evaluated", "members_ranked_input", "members_without_basis", "candidates", "retrieval_complete",
     "data_complete", "ranker", "outcome", "error_code", "latency_ms", "diagnostic_version",
-    "ranker_prompt_version", "plane_source_version",
+    "ranker_prompt_version", "plane_source_version", "llm_calls", "llm_ms", "cost_complete",
+    # Do luong chi phi/thoi gian (khong noi dung): token gom cache, model, effort, chi phi UOC TINH
+    "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "model", "effort", "est_cost_usd",
 })
 _DIAG_LIST_KEYS = frozenset({"content_types", "policy_rule_ids"})
 _DIAG_RECORD_LIST_KEYS = {
+    "api_calls": frozenset({"model", "effort", "latency_ms", "input_tokens", "output_tokens",
+                            "cache_read_input_tokens", "cache_creation_input_tokens", "est_cost_usd"}),
     "f07_errors": frozenset({"policy_rule_id", "error_code", "safe_message", "field", "reason", "source"}),
     "schema_errors": frozenset({"field_path", "error_type", "message"}),
 }

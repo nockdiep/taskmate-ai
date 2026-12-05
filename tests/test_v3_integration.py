@@ -117,13 +117,29 @@ def test_alerts_page_renders_when_enabled(clean_env, tmp_path):
         clean_env.setattr(AgentBackend, 'from_env', classmethod(lambda cls: holder['b']))
         common.get_backend.clear()
 
+        clean_env.setattr(
+            b,
+            'alert_activity',
+            lambda token, **kwargs: {}
+        )
+
         def page():
-            from ui.views import alerts
+            import streamlit as st
+            from ui.views import alerts, common
+
+            st.session_state[common.MEMBER_TOKEN_KEY] = 'test-member-token'
             alerts.render()
         at = AppTest.from_function(page, default_timeout=30).run()
         assert not at.exception
         text = '\n'.join(m.value for m in at.markdown)
-        assert 'Chưa phân công' in text and '**X**' in text            # loại cảnh báo (nhãn) + tên công việc
+
+        html = '\n'.join(
+            str(getattr(m, 'value', ''))
+            for m in at.get('html')
+        )
+
+        assert 'Chưa phân công' in text + html
+        assert '**X**' in text
         assert {btn.label for btn in at.button} >= {'Tạo đề xuất phân công', 'Phân tích lại', 'Đã đọc', 'Ẩn'}
     finally:
         common.get_backend.clear()

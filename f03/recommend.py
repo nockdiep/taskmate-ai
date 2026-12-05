@@ -296,7 +296,14 @@ _MAX_DIAG_ERRORS = 10
 def _response_diag(client) -> dict:
     """Metadata response gan nhat cua ranker (ClaudeClient.last_response_meta) — ranker khac khong co thi bo qua."""
     meta = getattr(client, "last_response_meta", None)
-    return dict(meta) if isinstance(meta, dict) else {}
+    return {**(meta or {}), **_usage_diag(client)} if isinstance(meta, dict) else _usage_diag(client)
+
+
+def _usage_diag(client) -> dict:
+    """Do luong lan goi ranker gan nhat (model, effort, token gom cache, chi phi uoc tinh) — chi cho chan doan
+    thanh cong, khong tron vao chan doan loi."""
+    usage = getattr(client, "last_usage", None)
+    return dict(usage) if isinstance(usage, dict) else {}
 
 
 def _pydantic_diag(exc: ValidationError, prefix: str) -> list[dict]:
@@ -1010,7 +1017,11 @@ def recommend_assignees(
     client: LLMClient
     mock_used = False
     if llm_client is not None:
-        client = llm_client
+        from copy import copy
+        client = copy(llm_client) if isinstance(llm_client, ClaudeClient) else llm_client
+        if client is not llm_client:
+            client.last_usage = {}
+            client.last_response_meta = {}
         mock_used = isinstance(client, MockRanker)
     elif llm_mode == "mock":
         client = MockRanker()
@@ -1170,7 +1181,12 @@ def recommend_assignees(
             try:
                 if primary_budget <= 0:
                     raise LLMTimeoutError("khong con ngan sach cho ranker")
-                ranked = _rank_within(client, ranking_req, primary_budget)
+                try:
+                    ranked = _rank_within(client, ranking_req, primary_budget)
+                finally:
+                    if llm_client is not None and client is not llm_client:
+                        llm_client.last_response_meta = dict(client.last_response_meta)
+                        llm_client.last_usage = dict(client.last_usage)
             except LLMOutputError as exc:
                 # Stage json_extraction / candidate_count / candidate_schema do ranker ghi; them metadata response.
                 raise F03OutputRejectedError("Malformed ranked candidates", diagnostic={
@@ -1193,7 +1209,7 @@ def recommend_assignees(
                             and not isinstance(exc, RankWorkerCapacityError) else "LLM_UNAVAILABLE")
                     raise F03RankerUnavailableError(
                         code, f"Ranker LLM {reason}; F03 khong tu chuyen sang MockRanker (SPEC §0.1).",
-                        diagnostic={"error_type": type(exc).__name__,
+                        diagnostic={**_usage_diag(client), "error_type": type(exc).__name__,
                                     **(exc.diagnostic if isinstance(getattr(exc, "diagnostic", None), dict)
                                        else {})}) from None
                 # Chi khi fallback_to_mock=True (offline/test, bat tuong minh): giu hanh vi cu.
@@ -1369,7 +1385,7 @@ def recommend_assignees(
             "policy_rule_ids": rules, "f07_errors": f07_errors})
     if diagnostics is not None:
         diagnostics.update({
-            **({} if mock_used else _response_diag(client)),
+            **({"llm_calls": 0} if mock_used or not ranked_bundles else _response_diag(client)),
             "stage": "completed", "ranking_status": ranking_status,
             "members_eligible": len(eligible_ids), "members_evaluated": len(evaluated),
             "members_ranked_input": len(ranked_bundles), "members_without_basis": len(no_basis),

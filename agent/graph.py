@@ -23,6 +23,7 @@ Ngày 3: review service là in-memory (MOCK) → chưa có durable resume PENDIN
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable
@@ -230,6 +231,31 @@ class _Nodes:
             max_inflight=self.lim.max_inflight_adapter_calls,
         )
 
+    def _dispatch_batch(self, state, decision, request, build_input):
+        """Join a bounded group of independent, already authorized reads in this node."""
+        requests = [request]
+        seen = {norm_name(request.raw_args.get('title') or '')}
+        if decision.tool_name == 'recommend_assignees' and all(seen):
+            room = min(self.lim.f03_parallel, state.tool_budget.max_tool_calls - state.tool_budget.used_tool_calls)
+            for queued in state.queued_reads[:max(0, room - 1)]:
+                args = queued.tool_args()
+                title = norm_name(args.get('title') or '')
+                if (queued.tool_name != decision.tool_name or not title or title in seen
+                        or check_decision(queued, state) is not None):
+                    break
+                requests.append(request.model_copy(update={'raw_args': args, 'call_id': new_id()}))
+                seen.add(title)
+        def dispatch(req):
+            return self.dispatcher.dispatch(req, build_f03_input=build_input)
+
+        if len(requests) == 1:
+            outcome = dispatch(request)
+            return [outcome], outcome.excluded_time_s
+        started = self.d.clock.monotonic()
+        with ThreadPoolExecutor(max_workers=len(requests), thread_name_prefix='f03-batch') as pool:
+            outcomes = list(pool.map(dispatch, requests))
+        return outcomes, self.d.clock.monotonic() - started
+
     # ------------------------------------------------------------------ tiện ích chung
 
     def _now(self):
@@ -247,13 +273,20 @@ class _Nodes:
     def _feedback(self, state: AgentGraphState, reason: str) -> list[str]:
         return [*state.guard_feedback, reason][-_GUARD_FEEDBACK_KEEP:]
 
-    def _usage_event(self, state: AgentGraphState, call: LLMCall, purpose: str):
-        u = call.usage
+    def _usage_event(self, state: AgentGraphState, u, purpose: str):
         return trace.llm_usage(state, self._now(), purpose=purpose, model=u.model if u else None,
                                input_tokens=u.input_tokens if u else None, output_tokens=u.output_tokens if u else None,
                                latency_ms=u.latency_ms if u else None,
                                cache_read_input_tokens=getattr(u, 'cache_read_input_tokens', None),
-                               cache_creation_input_tokens=getattr(u, 'cache_creation_input_tokens', None))
+                               cache_creation_input_tokens=getattr(u, 'cache_creation_input_tokens', None),
+                               effort=getattr(u, 'effort', None))
+
+    def _usage_events(self, state, call, purpose):
+        if isinstance(call, (LLMUnavailableError, LLMInvalidOutputError)):
+            attempts = getattr(call, 'attempt_usage', [])
+        else:
+            attempts = [*call.extra.get('prior_attempts', []), call.usage]
+        return [self._usage_event(state, usage, purpose) for usage in attempts]
 
     def _model_mismatch(self, call: LLMCall) -> bool:
         return bool(call.usage and call.usage.model and call.usage.model != self.d.llm.model_version)
@@ -383,11 +416,35 @@ class _Nodes:
                                     'f03_available': self.d.recommender is not None,
                                     'meeting_source_registrable': self.d.meeting_sources is not None})
 
+    def _defer_to_interactive(self, state: AgentGraphState, timer: NodeTimer, upd: dict[str, Any]) -> bool:
+        """Agent nền nhường chat tại điểm an toàn. Người dùng đang chat → CHỜ (bước 0,5s) tối đa interactive_wait_s,
+        trong giới hạn tổng interactive_wait_total_s của run; thời gian chờ không tính vào ngân sách suy luận. Hết chờ mà
+        vẫn bận → True (hoãn như cũ). Không có cơ chế nhường (chat) → False."""
+        busy = self.d.yield_to_interactive
+        if not busy or not busy():
+            return False
+        left_total = self.lim.interactive_wait_total_s - state.interactive_wait_ms / 1000
+        cap = max(0.0, min(self.lim.interactive_wait_s, left_total))
+        waited = 0.0
+        cleared = False
+        while waited < cap:
+            step = min(0.5, cap - waited)
+            self.d.clock.sleep(step)
+            waited += step
+            if not busy():
+                cleared = True
+                break
+        if waited:
+            timer.exclude(waited)
+            upd['interactive_wait_ms'] = state.interactive_wait_ms + int(round(waited * 1000))
+        return not cleared
+
     def reason_and_route(self, state: AgentGraphState) -> dict[str, Any]:
         timer = NodeTimer(self.d.clock)
         upd: dict[str, Any] = {'pending_decision': None}
-        if self.d.yield_to_interactive and self.d.yield_to_interactive():
+        if self._defer_to_interactive(state, timer, upd):
             self._stop(upd, StopReason.LIMIT_REACHED, 'interactive_priority')
+            upd['queued_reads'] = state.queued_reads
             return self._finish_time(state, upd, timer)
         events = list(state.trace_outbox)
 
@@ -428,6 +485,7 @@ class _Nodes:
         try:
             call = self.d.llm.route(self._context(state, timer), timeout_s=self._remaining_s(state, timer))
         except (LLMUnavailableError, LLMInvalidOutputError) as exc:
+            events.extend(self._usage_events(state, exc, 'route'))
             unavailable = isinstance(exc, LLMUnavailableError)
             code = 'LLM_UNAVAILABLE' if unavailable else 'INVALID_OUTPUT'
             events.append(trace.step(state, self._now(), step_index=step_index, selected='llm.route', decision_kind='ERROR',
@@ -442,7 +500,7 @@ class _Nodes:
             upd['trace_outbox'] = events
             return self._finish_time(state, upd, timer)
 
-        events.append(self._usage_event(state, call, 'route'))
+        events.extend(self._usage_events(state, call, 'route'))
         if self._model_mismatch(call):
             self._llm_unavailable(state, upd, 'model trả lời khác model đã cấu hình; không đổi model giữa run (§0.1)')
             upd['trace_outbox'] = events
@@ -583,9 +641,10 @@ class _Nodes:
             try:
                 call = verify(payload, timeout_s=self._remaining_s(state, timer))
             except (LLMUnavailableError, LLMInvalidOutputError) as exc:
+                events.extend(self._usage_events(state, exc, 'f01_scope'))
                 return None, (f'{type(exc).__name__} ({exc.safe_summary()})' if isinstance(exc, LLMUnavailableError)
                               else type(exc).__name__)
-            events.append(self._usage_event(state, call, 'f01_scope'))
+            events.extend(self._usage_events(state, call, 'f01_scope'))
             if self._model_mismatch(call):
                 return None, 'model trả lời khác model đã cấu hình'
             try:
@@ -603,13 +662,14 @@ class _Nodes:
 
     def execute_read_tool(self, state: AgentGraphState) -> dict[str, Any]:
         timer = NodeTimer(self.d.clock)
-        if self.d.yield_to_interactive and self.d.yield_to_interactive():
-            upd = {}
-            self._stop(upd, StopReason.LIMIT_REACHED, 'interactive_priority')
-            return self._finish_time(state, upd, timer)
+        wait_upd: dict[str, Any] = {}
+        if self._defer_to_interactive(state, timer, wait_upd):
+            self._stop(wait_upd, StopReason.LIMIT_REACHED, 'interactive_priority')
+            wait_upd['queued_reads'] = [state.pending_decision, *state.queued_reads]
+            return self._finish_time(state, wait_upd, timer)
         d = state.pending_decision
         assert d is not None and d.kind == 'CALL_READ_TOOL'
-        upd: dict[str, Any] = {'pending_decision': None}
+        upd: dict[str, Any] = {'pending_decision': None, **wait_upd}
         events = list(state.trace_outbox)
         if time_exhausted(state, timer):
             self._stop(upd, StopReason.LIMIT_REACHED, 'agent_time')
@@ -636,22 +696,42 @@ class _Nodes:
                                            work_item_draft=to_work_item_draft(ex), explicit_assignee=explicit,
                                            request_id=new_id())
 
-        outcome = self.dispatcher.dispatch(
-            DispatchRequest(tool_name=d.tool_name or '', raw_args=d.tool_args(), session_user_id=state.session_user_id,
-                            call_id=new_id(), remaining_agent_ms=remaining,
-                            tool_calls_exhausted=state.tool_budget.tool_calls_exhausted(),
-                            include_f03_in_agent_budget=(
-                                self.d.limits.read_only
-                                and state.session_user_id == 'system:proactive'
-                            ),
-                            # B1: cache đọc Plane của F03 chỉ trong CÙNG run + actor (không rò sang run/actor khác).
-                            cache_scope=f'{state.run_id}|{state.session_user_id}'),
-            build_f03_input=build_f03_input,
-        )
-        if not (self.d.limits.read_only
-                and state.session_user_id == 'system:proactive'):
-            timer.exclude(outcome.excluded_time_s)
+        background = self.d.limits.read_only and state.session_user_id == 'system:proactive'
+        # Agent nền: F03 có ngân sách RIÊNG (background_f03_budget_s) → không ăn vào 60s suy luận. Chưa cấu hình →
+        # hành vi cũ (F03 tính vào ngân sách Agent).
+        separate_f03 = background and self.lim.background_f03_budget_s is not None
+        f03_remaining = (int(self.lim.background_f03_budget_s * 1000) - state.f03_elapsed_ms) if separate_f03 else None
+        request = DispatchRequest(tool_name=d.tool_name or '', raw_args=d.tool_args(),
+                                  session_user_id=state.session_user_id, call_id=new_id(), remaining_agent_ms=remaining,
+                                  tool_calls_exhausted=state.tool_budget.tool_calls_exhausted(),
+                                  include_f03_in_agent_budget=background and not separate_f03,
+                                  f03_remaining_ms=f03_remaining,
+                                  # B1: cache đọc Plane của F03 chỉ trong CÙNG run + actor (không rò sang run/actor khác).
+                                  cache_scope=f'{state.run_id}|{state.session_user_id}')
+        outcomes, f03_wall = self._dispatch_batch(state, d, request, build_f03_input)
+        if not background or separate_f03:
+            timer.exclude(f03_wall)
+        upd['f03_elapsed_ms'] = state.f03_elapsed_ms + round(f03_wall * 1000)
+        if len(outcomes) == 1:
+            return self._apply_read(state, upd, events, outcomes[0], planned, timer)
 
+        # Account for every physical call even if a sibling failed. Preserve the first terminal result.
+        initial = state
+        changes = dict(upd, queued_reads=state.queued_reads[len(outcomes)-1:])
+        terminal = {}
+        for i, outcome in enumerate(outcomes):
+            state = initial.model_copy(update=changes)
+            delta = self._apply_read(state, {}, list(state.trace_outbox), outcome, planned,
+                                     timer if i == 0 else NodeTimer(self.d.clock))
+            changes.update(delta)
+            if delta.get('pending_stop') and not terminal:
+                terminal = {k: delta[k] for k in ('pending_stop', 'limit_kind', 'queued_reads', 'pending_decision')}
+            if i < len(outcomes) - 1 and changes.get('pending_observation') is not None:
+                changes.update(self.observe(initial.model_copy(update=changes)))
+        changes.update(terminal)
+        return apply_update(initial, changes)
+
+    def _apply_read(self, state, upd, events, outcome, planned, timer):
         if not outcome.counted:
             upd['queued_reads'] = []
             reason = outcome.rejected_reason or 'REJECTED'
@@ -779,6 +859,7 @@ class _Nodes:
                                                     timeout_s=self._remaining_s(state, timer),
                                                     reference_date=self._now().astimezone(BUSINESS_TIMEZONE).date())
         except (LLMUnavailableError, LLMInvalidOutputError) as exc:
+            events.extend(self._usage_events(state, exc, 'f05_extract'))
             if time_exhausted(state, timer):
                 self._stop(upd, StopReason.LIMIT_REACHED, 'agent_time')
             elif isinstance(exc, LLMUnavailableError):
@@ -787,7 +868,7 @@ class _Nodes:
                 self._invalid_output(state, upd, str(exc))
             upd['trace_outbox'] = events
             return self._finish_time(state, upd, timer)
-        events.append(self._usage_event(state, call, 'f05_extract'))
+        events.extend(self._usage_events(state, call, 'f05_extract'))
         if self._model_mismatch(call):
             self._llm_unavailable(state, upd, 'model trả lời khác model đã cấu hình; không đổi model giữa run (§0.1)')
             upd['trace_outbox'] = events
@@ -825,6 +906,7 @@ class _Nodes:
             extraction, call = extract_meeting(meeting, self.d.llm, new_id=new_id, timeout_s=self._remaining_s(state, timer),
                                                reference_date=self._now().astimezone(BUSINESS_TIMEZONE).date())
         except (LLMUnavailableError, LLMInvalidOutputError) as exc:
+            events.extend(self._usage_events(state, exc, 'f02_extract'))
             if time_exhausted(state, timer):
                 self._stop(upd, StopReason.LIMIT_REACHED, 'agent_time')
             elif isinstance(exc, LLMUnavailableError):
@@ -833,7 +915,7 @@ class _Nodes:
                 self._invalid_output(state, upd, str(exc))
             upd['trace_outbox'] = events
             return self._finish_time(state, upd, timer)
-        events.append(self._usage_event(state, call, 'f02_extract'))
+        events.extend(self._usage_events(state, call, 'f02_extract'))
         if self._model_mismatch(call):
             self._llm_unavailable(state, upd, 'model trả lời khác model đã cấu hình; không đổi model giữa run (§0.1)')
             upd['trace_outbox'] = events
@@ -1002,7 +1084,7 @@ class _Nodes:
             'run_id': new_run,
             'parent_run_id': state.run_id,
             'tool_budget': ToolBudget.for_run(new_run),
-            'active_elapsed_ms': 0,
+            'active_elapsed_ms': 0, 'f03_elapsed_ms': 0, 'interactive_wait_ms': 0,
             'reasoning_steps': 0,
             'replan_count': 0,
             'non_progress_streak': 0,
@@ -1294,6 +1376,7 @@ class _Nodes:
         for_batch = getattr(self.d.validator, 'for_batch', None)
         validate = for_batch(project_id) if callable(for_batch) else self.d.validator.validate_proposal
         for a in actions:
+            f07_t0 = self.d.clock.monotonic()
             try:
                 vr = validate(a, session_user_id=state.session_user_id, session_member_id=state.session_member_id,
                               project_id=project_id, now=now)
@@ -1306,7 +1389,8 @@ class _Nodes:
                 return
             ok = vr.passed and vr.action_id == a.action_id and vr.revision == a.revision
             results.append(vr)
-            events.append(trace.f07_validation(state, self._now(), vr, accepted=ok))
+            events.append(trace.f07_validation(state, self._now(), vr, accepted=ok,
+                                               duration_ms=int((self.d.clock.monotonic() - f07_t0) * 1000)))
             if ok:
                 passed.append(_with_status(a, ActionStatus.VALIDATED))
             else:
@@ -1437,7 +1521,7 @@ class _Nodes:
         new_run = new_id()
         base: dict[str, Any] = {
             'run_id': new_run, 'parent_run_id': state.run_id, 'tool_budget': ToolBudget.for_run(new_run),
-            'active_elapsed_ms': 0, 'reasoning_steps': 0, 'non_progress_streak': 0, 'invalid_llm_outputs': 0,
+            'active_elapsed_ms': 0, 'f03_elapsed_ms': 0, 'interactive_wait_ms': 0, 'reasoning_steps': 0, 'non_progress_streak': 0, 'invalid_llm_outputs': 0,
             'physical_attempts': 0, 'limit_kind': None, 'stop_reason': None, 'guard_feedback': [],
             'wait_state': WaitState.NONE, 'pending_decision': None,
         }

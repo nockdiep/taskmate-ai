@@ -22,6 +22,8 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
+from weakref import WeakValueDictionary
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -229,6 +231,7 @@ class AgentBackend:
         self._ui: dict[str, _Session] = {}
         self._threads: dict[str, _Thread] = {}
         self._lock = threading.RLock()
+        self._alert_action_locks = WeakValueDictionary()
         self._exit = exit_stack
         self.llm_configured = llm_configured
         self.plane_live = plane_live
@@ -616,6 +619,8 @@ class AgentBackend:
         rec = self._members.get(member_token)
         if rec is not None:
             (getattr(self, '_verified_scopes', None) or {}).pop(rec.member_id, None)
+            with self._lock:
+                self.__dict__.get('_served_alerts', {}).pop(rec.session_id, None)
         self._members.revoke(member_token)
 
     def list_my_projects(self, member_token: str | None) -> MyProjectsView:
@@ -650,6 +655,11 @@ class AgentBackend:
         """Xác lập project context PHÍA SERVER sau khi kiểm tra quyền (đọc lại roster Plane ngay lúc này).
         Trả session token của project; quay lại project đã mở → dùng lại đúng phiên cũ (giữ chat/thread/đề xuất);
         vai trò đổi trên Plane → cập nhật vai trò hiển thị của phiên, F07/F08 luôn tự đọc lại vai trò hiện hành."""
+        rec, entry, member, _ = self._verify_project(member_token, project_id)
+        plane_names, _ = self._plane_project_names(rec.member_id)
+        return self._project_session(rec, project_id, entry, member, plane_names.get(project_id))
+
+    def _verify_project(self, member_token, project_id):
         directory = self._require_workspace()
         rec = self._member(member_token)
         candidates = directory.candidate_projects(rec.member_id)
@@ -676,9 +686,11 @@ class AgentBackend:
         if status != 'OK':
             raise BackendError(ErrorCode.FORBIDDEN, 'Bạn không (còn) là thành viên có quyền của dự án này trên Plane.',
                                policy_rule_id='F07-SCOPE-001')
-        plane_names, _ = self._plane_project_names(rec.member_id)
+        return rec, entry, member, snap
+
+    def _project_session(self, rec, project_id, entry, member, name=None):
         ctx = ActorContext(actor_id=entry.actor_id, display_name=rec.full_name, project_id=project_id,
-                           project_name=plane_names.get(project_id) or self._project_name(project_id),
+                           project_name=name or self._project_name(project_id),
                            plane_member_id=rec.member_id, taskmate_role=entry.taskmate_role,
                            plane_role=member.role or 'unknown')
         with self._lock:
@@ -1450,14 +1462,139 @@ class AgentBackend:
         rows = self.v3.alerts.list_alerts(self.v3.workspace, pids, rec.member_id, rule=rule, severity=severity,
                                           include_dismissed=include_dismissed)
         now = datetime.now(timezone.utc)
-        names = {p: self._snapshot_member_names(p) for p in {r['project_id'] for r in rows}}
+        projects = {r['project_id'] for r in rows}
+        names = {p: self._snapshot_member_names(p) for p in projects}
+        heads = {p: self.v3.sync_store.snapshot_info(self.v3.workspace, p) for p in projects} if self.v3.sync_store else {}
         for r in rows:
             r['project_name'] = scope.get(r['project_id'], r['project_id'])
             r['member_names'] = names.get(r['project_id'], {})
-            info = self.v3.sync_store.snapshot_info(self.v3.workspace, r['project_id']) if self.v3.sync_store else None
+            info = heads.get(r['project_id'])
             r['snapshot_as_of'] = info['observed_at'] if info else None
             r['analysis_job'] = self._alert_job(r, now)
+        with self._lock:                 # phạm vi đã kiểm quyền LIVE ở lần tải này → alert_activity chỉ trả trạng thái của nó
+            self.__dict__.setdefault('_served_alerts', {})[rec.session_id] = (
+                frozenset(r['alert_id'] for r in rows), frozenset(scope))
         return {'alerts': rows, 'projects': scope}
+
+    def alert_activity(self, member_token: str | None, *, alert_ids: list[str] | None = None) -> dict[str, Any]:
+        """READ-ONLY, CHỈ store nội bộ (SQLite kho cảnh báo / kho đồng bộ) và trạng thái thread worker trong process —
+        KHÔNG đọc Plane, KHÔNG gọi LLM (để UI tự cập nhật mỗi vài giây).
+
+        Phạm vi: chỉ các cảnh báo / dự án mà list_alerts đã trả cho member này ở lần tải gần nhất (lần đó đã kiểm quyền
+        live). Nội dung phân tích (đã kiểm chứng) chỉ trả cho dự án mà roster ĐÃ ĐỒNG BỘ vẫn cho member vai trò TaskMate;
+        roster đồng bộ cho thấy bị loại → không trả gì cho dự án đó; chưa có snapshot → chỉ mã trạng thái."""
+        rec = self._member(member_token)
+        if not self.alerts_enabled:
+            raise BackendError(ErrorCode.FORBIDDEN, 'Tính năng cảnh báo chưa bật (TASKMATE_PROACTIVE_ENABLED).')
+        with self._lock:
+            served_ids, served_projects = self.__dict__.get('_served_alerts', {}).get(rec.session_id,
+                                                                                      (frozenset(), frozenset()))
+        ids = [a for a in (alert_ids if alert_ids is not None else served_ids) if a in served_ids]
+        now = datetime.now(timezone.utc)
+        access = {pid: self._synced_access(rec.member_id, pid) for pid in served_projects}
+        alerts: dict[str, dict[str, Any]] = {}
+        counts = {'queued': 0, 'running': 0, 'analyzed': 0, 'failed': 0, 'unscheduled': 0}
+        for aid in ids:
+            row = self.v3.alerts.get(aid)
+            if row is not None and access.get(row['project_id']) == 'REVOKED':
+                continue                 # roster đồng bộ mới nhất không còn quyền: không trả gì (UI yêu cầu tải lại)
+            if row is None or row['status'] != 'OPEN':
+                alerts[aid] = {'analysis_status': None, 'open': False, 'job': None}
+                continue
+            job = self._alert_job(row, now)
+            status = row['analysis_status']
+            alerts[aid] = {'analysis_status': status, 'open': True, 'job': job,
+                           'updated_at': row.get('updated_at')}
+            if access.get(row['project_id']) == 'OK':
+                alerts[aid]['analysis'] = row.get('analysis')     # nội dung (đã kiểm chứng) để thẻ tự hiển thị
+            if job and job.get('running'):
+                counts['running'] += 1
+            elif job and job['state'] in ('QUEUED', 'RETRY_WAIT') and status in ('PENDING', 'STALE'):
+                counts['queued'] += 1
+            elif status == 'READY':
+                counts['analyzed'] += 1
+            elif status == 'FAILED':
+                counts['failed'] += 1
+            elif status in ('PENDING', 'STALE'):
+                counts['unscheduled'] += 1
+        allowed = frozenset(pid for pid in served_projects if access.get(pid) != 'REVOKED')
+        return {'at': now, 'alerts': alerts, 'counts': counts, 'sync': self._sync_activity(allowed, now),
+                'agent': self._agent_activity(frozenset(alerts), now),
+                'revoked_projects': sorted(p for p, v in access.items() if v == 'REVOKED')}
+
+    def _synced_access(self, member_id: str, project_id: str) -> str:
+        """Kiểm tra THU HỒI quyền bằng roster mà Sync đã đồng bộ (store nội bộ — không đọc Plane): 'OK' (member còn
+        vai trò TaskMate theo đúng quy tắc taskmate_role_from_plane) | 'REVOKED' | 'UNKNOWN' (chưa có snapshot).
+        Chỉ có thể BỚT quyền: quyền gốc vẫn là lần kiểm live lúc tải danh sách (list_alerts)."""
+        store = getattr(self.v3, 'sync_store', None)
+        if store is None:
+            return 'UNKNOWN'
+        try:
+            members, info = store.entities(self.v3.workspace, project_id, 'MEMBER')
+        except Exception:  # noqa: BLE001 — không xác định được → chỉ trả mã trạng thái
+            return 'UNKNOWN'
+        if info is None:
+            return 'UNKNOWN'
+        row = next((m for m in members if m.get('member_id') == member_id), None)
+        if row is None:
+            return 'REVOKED'
+        from types import SimpleNamespace
+        return 'OK' if taskmate_role_from_plane(SimpleNamespace(**row)) is not None else 'REVOKED'
+
+    def _sync_activity(self, project_ids: frozenset[str], now: datetime) -> dict[str, Any]:
+        """Trạng thái THẬT của Sync: thread worker còn chạy, head đồng bộ từng dự án (lần thành công gần nhất, lỗi,
+        backoff) và lần kế tiếp DỰ KIẾN theo chính cấu hình chu kỳ của SyncService (poll_s / full_reconcile_s /
+        next_attempt_at). Không suy đoán khi runtime không có dữ liệu."""
+        from datetime import timedelta
+        store = getattr(self.v3, 'sync_store', None)
+        worker = getattr(self.v3, 'sync_worker', None)
+        service = getattr(self.v3, 'sync_service', None)
+        thread = getattr(worker, '_thread', None)
+        alive = bool(thread is not None and thread.is_alive())
+        out: dict[str, Any] = {'enabled': worker is not None, 'running': alive,
+                               'tick_s': getattr(worker, 'tick_s', None), 'projects': {}}
+        if store is None:
+            return out
+        staging = _read_only_rows(store.path, "SELECT project_id, started_at FROM sync_generations WHERE workspace=? "
+                                  "AND status='STAGING'", (self.v3.workspace,))
+        in_progress = {r[0]: r[1] for r in staging}
+        poll_s = getattr(service, 'poll_s', None)
+        full_s = getattr(service, 'full_reconcile_s', None)
+        for pid in sorted(project_ids):
+            head = store.head(self.v3.workspace, pid) or {}
+            last = _parse_dt(head.get('last_success_at'))
+            backoff = _parse_dt(head.get('next_attempt_at'))
+            nxt = None
+            if alive and poll_s is not None and full_s is not None and last is not None:
+                last_full = _parse_dt(head.get('last_full_at')) or last
+                nxt = min(last + timedelta(seconds=poll_s), last_full + timedelta(seconds=full_s))
+                if backoff is not None:
+                    nxt = max(nxt, backoff)
+            elif alive and backoff is not None:
+                nxt = backoff
+            out['projects'][pid] = {
+                'last_success_at': last, 'last_attempt_at': _parse_dt(head.get('last_attempt_at')),
+                'next_expected_at': nxt, 'in_progress_since': _parse_dt(in_progress.get(pid)),
+                'failures': head.get('failures') or 0, 'last_error_code': head.get('last_error_code')}
+        return out
+
+    def _agent_activity(self, served_ids: frozenset[str], now: datetime) -> dict[str, Any]:
+        """Trạng thái THẬT của Agent nền: thread worker, chế độ tự động, có LLM nền không, job đang chạy (lease còn
+        hiệu lực) — ID cảnh báo chỉ trả khi thuộc phạm vi đã trả cho member; ngoài phạm vi chỉ đếm."""
+        worker = getattr(self.v3, 'proactive_worker', None)
+        service = getattr(self.v3, 'proactive', None)
+        thread = getattr(worker, '_thread', None)
+        store = self.v3.alerts
+        rows = _read_only_rows(store.path, "SELECT alert_id, last_analysis_started_at FROM analysis_jobs WHERE "
+                               "state='RUNNING' AND lease_until>?", (now.isoformat(),))
+        running = [{'alert_id': r[0], 'started_at': _parse_dt(r[1])} for r in rows if r[0] in served_ids]
+        metrics = dict(getattr(service, 'metrics', None) or {})
+        return {'enabled': worker is not None, 'running': bool(thread is not None and thread.is_alive()),
+                'tick_s': getattr(worker, 'tick_s', None), 'auto_analyze': getattr(store, 'auto_analyze', True),
+                'llm_configured': getattr(service, 'analyzer', None) is not None,
+                'analyzing': running, 'analyzing_outside_scope': len(rows) - len(running),
+                'jobs_done': metrics.get('jobs_done'), 'jobs_failed': metrics.get('jobs_failed'),
+                'deferred_busy': metrics.get('deferred_busy')}
 
     def _snapshot_member_names(self, project_id: str) -> dict[str, str]:
         """Tên HIỂN THỊ của thành viên (member_id → tên) từ snapshot đã đồng bộ (cache V3) — chỉ để thay UUID trên
@@ -1479,7 +1616,7 @@ class AgentBackend:
         if not jobs:
             return None
         j = jobs[-1]
-        if (getattr(self.v3.alerts, 'auto_analyze', True) is False and not j.get('manual')
+        if (not j.get('manual') and (not self.v3.alerts.auto_analyze or self.v3.alerts.auto_budget_reached(now))
                 and j['state'] in ('QUEUED', 'RETRY_WAIT')):
             return None            # job tự động tồn đọng đang tạm dừng (tắt tự động): UI mời người dùng tự yêu cầu
         lease = datetime.fromisoformat(j['lease_until']) if j.get('lease_until') else None
@@ -1488,14 +1625,17 @@ class AgentBackend:
                 'attempts': j.get('attempts'), 'safe_error_code': j.get('safe_error_code')}
 
     def _scoped_alert(self, member_token: str | None, alert_id: str) -> tuple[Any, dict[str, Any]]:
-        rec, scope = self._alert_scope(member_token)
+        self._member(member_token)
+        if not self.alerts_enabled:
+            raise BackendError(ErrorCode.FORBIDDEN, 'Tính năng cảnh báo chưa bật.')
         alert = self.v3.alerts.get(alert_id)
-        if alert is None or alert['workspace'] != self.v3.workspace or alert['project_id'] not in scope:
+        if alert is None or alert['workspace'] != self.v3.workspace or alert['status'] != 'OPEN':
             raise BackendError(ErrorCode.NOT_FOUND, 'Không tìm thấy cảnh báo trong phạm vi của bạn.')
-        return rec, alert
+        verified = self._verify_project(member_token, alert['project_id'])
+        return verified, alert
 
     def mark_alert(self, member_token: str | None, alert_id: str, *, dismiss: bool = False) -> None:
-        rec, alert = self._scoped_alert(member_token, alert_id)
+        (rec, _, _, _), alert = self._scoped_alert(member_token, alert_id)
         self.v3.alerts.mark(alert['alert_id'], rec.member_id, datetime.now(timezone.utc), dismiss=dismiss)
 
     def reanalyze_alert(self, member_token: str | None, alert_id: str) -> dict[str, Any]:
@@ -1515,7 +1655,18 @@ class AgentBackend:
           (AgentRunner.start_seeded_proposal). Không gọi lại AI.
         - Không có thay đổi cụ thể → hội thoại mới: Agent đọc lại dữ liệu và tự quyết lập đề xuất.
         → {'token', 'outcome': 'REVIEW' | 'CHAT' | 'BLOCKED', 'message'}."""
-        rec, alert = self._scoped_alert(member_token, alert_id)
+        started = time.monotonic()
+        with self._lock:
+            lock = self._alert_action_locks.setdefault(alert_id, threading.Lock())
+        try:
+            with lock:
+                return self._act_on_alert(member_token, alert_id, option_index, member_id)
+        finally:
+            import logging
+            logging.getLogger(__name__).info('act_on_alert duration_ms=%d', round((time.monotonic() - started) * 1000))
+
+    def _act_on_alert(self, member_token, alert_id, option_index, member_id):
+        (rec, entry, member, snap), alert = self._scoped_alert(member_token, alert_id)
         analysis = alert.get('analysis') if isinstance(alert.get('analysis'), dict) else {}
         claim = analysis.get('claim') if alert.get('analysis_status') == 'READY' else None
         if not isinstance(claim, dict) or claim.get('conclusion') in (None, 'INSUFFICIENT_EVIDENCE'):
@@ -1526,18 +1677,41 @@ class AgentBackend:
                 and member_id not in {m for o in claim.get('options') or [] for m in o.get('member_ids') or []}:
             raise BackendError(ErrorCode.VALIDATION_FAILED, 'Ứng viên không thuộc gợi ý F03 đã kiểm chứng của cảnh báo.')
         change = _verified_change(claim, option_index, member_id)
-        token = self.select_project(member_token, alert['project_id'])          # quyền dự án LIVE ngay lúc bấm
+        token = self._project_session(rec, alert['project_id'], entry, member)
+        from proactive.service import alert_action_request
+        prompt = None if change else alert_action_request(alert, claim, option_index, member_id)
+        source = f"alert:{alert_id}"
+        self._refresh_review_store()
+        for _, prior in self._project_threads(alert['project_id']):
+            if not prior.review_request_id:
+                continue
+            if not ((change and prior.seeded_source_ref == source) or (prompt and prior.user_request == prompt)):
+                continue
+            pending = self._effective_review(prior, datetime.now(timezone.utc))
+            if pending is None or pending.status != 'PENDING':
+                continue
+            current, _, _ = self._review_documents(prior.review_request_id)
+            decisions = self.runtime.review.approvals(prior.review_request_id)
+            for draft in prior.draft_actions:
+                action = current.get(draft.action_id, draft)
+                if action.action_id not in pending.action_ids or any(
+                        d.action_id == action.action_id and d.revision == action.revision
+                        and d.reviewed_payload_hash == action.payload_hash and d.invalidated_at is None
+                        and d.decision.value in ('APPROVE', 'REJECT') for d in decisions):
+                    continue
+                if change and not _matches_alert_change(action, change):
+                    continue
+                return {'token': token, 'outcome': 'REVIEW', 'message': 'Phương án này đã có đề xuất chờ duyệt.'}
         # N1: chỉ đánh dấu "đã đọc" SAU KHI thao tác thành công (lỗi/BLOCKED → cảnh báo vẫn chưa đọc).
         if change is None:
-            from proactive.service import alert_action_request
             self.create_conversation(token)
-            self.send_chat(token, alert_action_request(alert, claim, option_index, member_id))
+            self.send_chat(token, prompt)
             _, _, ui = self._ctx(token)
             st = self._state(ui.current_thread) if ui.current_thread else None
             outcome = 'REVIEW' if st is not None and st.wait_state == WaitState.PENDING_REVIEW else 'CHAT'
             self.v3.alerts.mark(alert_id, rec.member_id, datetime.now(timezone.utc), dismiss=False)
             return {'token': token, 'outcome': outcome, 'message': None}
-        action = self._action_from_verified_change(token, alert, claim, change)
+        action = self._action_from_verified_change(token, alert, claim, change, snap)
         state = self._start_seeded(token, alert, action)
         if state.wait_state == WaitState.PENDING_REVIEW:
             self.v3.alerts.mark(alert_id, rec.member_id, datetime.now(timezone.utc), dismiss=False)
@@ -1546,14 +1720,13 @@ class AgentBackend:
         return {'token': token, 'outcome': 'BLOCKED', 'message': err}
 
     def _action_from_verified_change(self, token: str | None, alert: dict[str, Any], claim: dict[str, Any],
-                                     change: dict[str, Any]):
+                                     change: dict[str, Any], snap: PlaneReadSnapshotBridge):
         """Đọc LẠI Plane live (không cache) và dựng ProposedAction; dữ liệu đã đổi khác khuyến nghị → từ chối rõ ràng."""
         from shared.hashing import compute_payload_hash
         from shared.models import (ActionStatus, AssignmentResolution, AssignPayload, EvidenceRef, Operation, Priority,
                                    ProposedAction, SourceFeature, UpdateWorkItemPayload)
         from validator.fingerprint import compute_work_item_fingerprint
         actor, _, _ = self._ctx(token)
-        snap = PlaneReadSnapshotBridge(self.runtime.plane, actor.project_id)          # live, không qua cache V3
         wid = change['work_item_id']
         found = snap.get_work_item(wid)
         if found.status != 'FOUND' or found.item is None:
@@ -1625,8 +1798,8 @@ class AgentBackend:
     def handoff_alert(self, member_token: str | None, alert_id: str) -> str:
         """"Xử lý" (§7): kiểm tra quyền live → phiên project → hội thoại MỚI có alert_id/fingerprint/evidence đã lọc scope
         → Agent đọc lại dữ liệu hiện tại. Không tạo approval từ nền; mọi đề xuất vẫn qua F07 → F06."""
-        rec, alert = self._scoped_alert(member_token, alert_id)
-        token = self.select_project(member_token, alert['project_id'])
+        (rec, entry, member, _), alert = self._scoped_alert(member_token, alert_id)
+        token = self._project_session(rec, alert['project_id'], entry, member)
         self.create_conversation(token)
         refs = ', '.join((alert.get('evidence') or {}).get('refs', [])[:10])
         stale = ' Phân tích nền đã lỗi thời so với dữ liệu mới — hãy đối chiếu lại.' if alert['analysis_status'] == 'STALE' else ''
@@ -1810,7 +1983,7 @@ def describe_state(st: AgentGraphState) -> str:
 
     if st.wait_state == WaitState.PENDING_REVIEW:
         pending = [a for a in st.draft_actions if a.status == ActionStatus.PENDING_REVIEW]
-        titles = '; '.join(f'"{getattr(a.payload, "title", a.action_id)}"' for a in pending)
+        titles = '; '.join(f'"{getattr(a.payload, "title", None) or getattr(a.payload, "work_item_id", None) or a.action_id}"' for a in pending)
 
         summary = (
             f'Đã lập {len(pending)} đề xuất (F07 đạt), '
@@ -2178,6 +2351,30 @@ def _uuid_like(value: str) -> bool:
         return False
 
 
+def _matches_alert_change(action, change) -> bool:
+    if action.operation.value != change.get('operation'):
+        return False
+
+    payload = action.payload.model_dump(
+        mode='json',
+        exclude_none=True
+    )
+
+    expected = {
+        k: v for k, v in change.items()
+        if k != 'operation'
+    }
+
+    if 'assignee_id' in expected:
+        expected['assignee_ids'] = [
+            expected.pop('assignee_id')
+        ]
+
+    return all(
+        payload.get(k) == v
+        for k, v in expected.items()
+    )
+
 def _verified_change(claim: dict[str, Any], option_index: int | None, member_id: str | None) -> dict[str, Any] | None:
     """Thay đổi cụ thể ĐÃ KIỂM CHỨNG (grounding) của khuyến nghị: proposal của phương án được chọn (ACTION_PLAN) hoặc
     ASSIGN theo gợi ý F03 (STAFFING_RECOMMENDATION). Không có → None (đi đường hội thoại)."""
@@ -2237,6 +2434,31 @@ def configure_diagnostic_log(data_dir: Path) -> Path | None:
     for key in [k for k in _DIAG_HANDLERS if k != str(path)]:
         _DIAG_HANDLERS.pop(key).close()
     return path
+
+
+def _parse_dt(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    try:
+        dt = datetime.fromisoformat(str(value)) if value else None
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt is not None and dt.tzinfo is None else dt
+
+
+def _read_only_rows(path: str, sql: str, args: tuple) -> list[tuple]:
+    """Đọc SQLite ở chế độ CHỈ ĐỌC (mode=ro) — không đụng kết nối/khóa ghi của Sync / kho cảnh báo. Lỗi → []."""
+    import sqlite3
+    if not path or path == ':memory:':
+        return []
+    try:
+        conn = sqlite3.connect(f'file:{Path(path).resolve().as_posix()}?mode=ro', uri=True, timeout=2)
+        try:
+            return conn.execute(sql, args).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
 
 
 # ------------------------------------------------------------------ login stability: ngân sách chung + nguyên nhân lỗi

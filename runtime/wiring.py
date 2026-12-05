@@ -686,7 +686,8 @@ def build_runtime(*, data_dir: str | Path, llm: LLMPort, sessions: SessionDirect
     meetings = MeetingSourceStore(data / 'meeting_sources.sqlite3')
     if limits is None:
         from agent.state import AgentLimits
-        limits = AgentLimits(planning_enabled=_flag('TASKMATE_PLANNING_ENABLED'))
+        from runtime.v3 import f03_parallel_from_env
+        limits = AgentLimits(planning_enabled=_flag('TASKMATE_PLANNING_ENABLED'), f03_parallel=f03_parallel_from_env())
     wiring['planning'] = 'ON (TASKMATE_PLANNING_ENABLED)' if limits.planning_enabled else 'OFF'
     deps = AgentDeps(plane=agent_plane, llm=llm, clock=clock, recommender=recommender, limits=limits,
                      validator=F07ProposalValidator(plane, sessions, read_timeout_s=read_timeout_s,

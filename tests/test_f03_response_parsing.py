@@ -172,9 +172,18 @@ def test_f03_no_text_block_is_llm_unavailable_with_safe_diagnostic(env):
         recommend_assignees(_inp(), store=env['store'], llm_client=_client([THINKING], stop_reason='end_turn'),
                             backend='fts')
     assert err.value.code == 'LLM_UNAVAILABLE'
-    assert err.value.diagnostic == {'error_type': 'LLMError', 'stage': 'anthropic_response',
-                                    'reason_code': 'no_text_block', 'content_types': ['thinking'],
-                                    'stop_reason': 'end_turn'}
+    expected = {
+    'error_type': 'LLMError',
+    'stage': 'anthropic_response',
+    'reason_code': 'no_text_block',
+    'content_types': ['thinking'],
+    'stop_reason': 'end_turn'
+}
+
+    for key, value in expected.items():
+        assert err.value.diagnostic[key] == value
+
+    assert err.value.diagnostic['llm_calls'] == 1
     _no_secret(err.value, err.value.diagnostic)
 
 

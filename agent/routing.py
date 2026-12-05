@@ -245,6 +245,7 @@ class RouterContext:
 
     def to_prompt_json(self) -> str:
         observations = []
+        seen_data = {}
         for observation in self.observations:
             data = observation.get('data')
             if isinstance(data, str):
@@ -252,6 +253,12 @@ class RouterContext:
                     data = json.loads(data)
                 except ValueError:  # older checkpoint with a text summary
                     pass
+            # Share identical observation text while keeping each call's own arguments, status and ID.
+            key = (observation.get('tool'), observation.get('data'))
+            if isinstance(key[1], str) and len(key[1]) > 100 and key in seen_data:
+                data = {'same_data_as_call_id': seen_data[key]}
+            elif isinstance(key[1], str) and observation.get('call_id'):
+                seen_data[key] = observation['call_id']
             observations.append({**observation, 'data': data})
         return json.dumps(
             {
@@ -324,7 +331,8 @@ Mỗi lượt, chọn ĐÚNG MỘT bước tiếp theo dựa trên yêu cầu ng
 - ANSWER_READ_ONLY: trả lời câu hỏi chỉ đọc (không cần duyệt).
 - BUILD_PROPOSAL: đề xuất tạo Work Item (sẽ qua Validator và người duyệt; bạn KHÔNG ghi dữ liệu); với mục tiêu
   (F01, intent GOAL_TO_WORK) là kết quả đối chiếu coverage proposal.f01_items; hoặc đề xuất THAY ĐỔI Work Item ĐÃ CÓ
-  bằng proposal.work_item_changes (xem quy tắc bên dưới).
+  bằng proposal.work_item_changes chỉ trong CHAT_TO_WORK. F01 và F02 không dùng work_item_changes.
+  same_data_as_call_id trong observation trỏ đến dữ liệu giống hệt ở lời gọi trước trong cùng ngữ cảnh.
 - STOP_READ_FAILED: dừng khi việc đọc lỗi và không thể tiếp tục.
 Quy tắc bắt buộc:
 - Dùng previous_exchange để hiểu đối tượng được nhắc lại. Quyết định theo yêu cầu mới; lời trả lời cũ

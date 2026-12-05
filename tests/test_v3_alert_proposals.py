@@ -71,6 +71,7 @@ def test_p02_staffing_alert_to_assign_proposal_review_execution_and_readback(env
     res = b.act_on_alert(member_token, aid)
     assert res['outcome'] == 'REVIEW'
     token = res['token']
+    assert b.act_on_alert(member_token, aid)['outcome'] == 'REVIEW'
     [group] = [g for g in b.get_review_view(token).groups if g.review.status == 'PENDING']
     action = group.actions[0].action
     assert action.operation == Operation.ASSIGN and action.payload.assignee_ids == [M1]

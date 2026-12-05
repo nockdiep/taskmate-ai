@@ -24,7 +24,7 @@ MANUAL_REANALYSIS_MIN_S = 600.0      # yêu cầu phân tích lại thủ công:
 MANUAL_REANALYSIS_MAX_PENDING = 10   # tổng job đang chờ tối đa khi nhận yêu cầu thủ công
 P02_GRACE_S = 86400.0
 MAX_ATTEMPTS = 2
-JOB_LEASE_S = 90.0
+JOB_LEASE_S = 180.0   # ≥ thời gian tối đa một job nền (60s suy luận + 50s F03 + 40s chờ chat + dư) — chống chạy trùng
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS alerts (
@@ -46,7 +46,14 @@ CREATE TABLE IF NOT EXISTS alert_user_state (
 CREATE TABLE IF NOT EXISTS analysis_dependencies (
     alert_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, digests_json TEXT NOT NULL,
     unknown INTEGER NOT NULL DEFAULT 0, generation_id TEXT, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS analysis_costs (
+    job_id TEXT NOT NULL, alert_id TEXT NOT NULL, recorded_at TEXT NOT NULL, manual INTEGER NOT NULL,
+    outcome TEXT NOT NULL, est_cost_usd REAL, cost_complete INTEGER NOT NULL DEFAULT 0, usage_json TEXT,
+    trace_id TEXT);
+CREATE INDEX IF NOT EXISTS analysis_costs_at ON analysis_costs (recorded_at);
 """
+# analysis_costs: chi phí ƯỚC TÍNH (bảng giá công bố) của MỖI lần chạy job — SUCCEEDED / FAILED / RETRY / DEFERRED /
+# SUPERSEDED. Không phải số đã thanh toán. cost_complete=0 khi thiếu telemetry (vd. F03 không báo input token).
 # WI-03.2: bảng riêng (không ALTER alerts — INSERT alerts dùng VALUES theo vị trí). DB cũ: CREATE IF NOT EXISTS.
 
 
@@ -55,12 +62,17 @@ def _iso(dt: datetime) -> str:
 
 
 class AlertStore:
-    def __init__(self, path: str | Path, *, auto_analyze: bool = True):
+    def __init__(self, path: str | Path, *, auto_analyze: bool = True, auto_budget_usd: float | None = None,
+                 budget_window_s: float = 86400.0):
         """auto_analyze=False (TASKMATE_PROACTIVE_AUTO_ANALYZE=0): Detector/Sync vẫn cập nhật alert và P06 vẫn đánh dấu
         STALE, nhưng KHÔNG tự xếp job phân tích AI (không tốn token khi khởi động/đồng bộ). Phân tích chỉ chạy khi người
         dùng yêu cầu từng cảnh báo (request_reanalysis — có giới hạn tần suất và hàng đợi)."""
         self.path = str(path)
         self.auto_analyze = auto_analyze
+        # Giới hạn chi phí ƯỚC TÍNH của job TỰ ĐỘNG trong cửa sổ trượt (mặc định 24h). Chạm giới hạn → worker chỉ nhận job
+        # người dùng yêu cầu; job tự động giữ nguyên (không xóa) và chạy tiếp khi cửa sổ trôi qua. None = không giới hạn.
+        self.auto_budget_usd = auto_budget_usd
+        self.budget_window_s = budget_window_s
         if self.path != ':memory:':
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.path, check_same_thread=False, timeout=10, isolation_level=None)
@@ -84,6 +96,10 @@ class AlertStore:
                     c.execute('ALTER TABLE analysis_jobs ADD COLUMN manual INTEGER NOT NULL DEFAULT 0')
                 # Nguyên nhân AN TOÀN của lần thất bại gần nhất (stop_reason, phân loại LLM_UNAVAILABLE, answer_limitations,
                 # grounding_errors) — để chẩn đoán; không nội dung, không khóa.
+                cost_columns = {r['name'] for r in c.execute('PRAGMA table_info(analysis_costs)')}
+                if 'attempt_token' not in cost_columns:
+                    c.execute('ALTER TABLE analysis_costs ADD COLUMN attempt_token INTEGER')
+                c.execute('CREATE UNIQUE INDEX IF NOT EXISTS cost_attempt ON analysis_costs(job_id, attempt_token)')
                 if 'last_failure_json' not in columns:
                     c.execute('ALTER TABLE analysis_jobs ADD COLUMN last_failure_json TEXT')
 
@@ -232,9 +248,48 @@ class AlertStore:
 
     # ------------------------------------------------------------------ jobs
 
-    def claim_job(self, now: datetime, *, lease_s: float = JOB_LEASE_S) -> dict[str, Any] | None:
-        """Một job tới hạn (QUEUED/RETRY_WAIT hoặc RUNNING đã hết lease). Chỉ 1 job RUNNING còn lease tại một thời điểm."""
+    def auto_spend_usd(self, now: datetime, c: sqlite3.Connection | None = None) -> float:
+        """Tổng chi phí ƯỚC TÍNH của job tự động trong cửa sổ budget_window_s gần nhất."""
+        since = _iso(now - timedelta(seconds=self.budget_window_s))
+        q = 'SELECT COALESCE(SUM(est_cost_usd), 0) FROM analysis_costs WHERE manual=0 AND recorded_at>=?'
+        if c is not None:
+            return float(c.execute(q, (since,)).fetchone()[0])
+        with self._lock:
+            return float(self._conn.execute(q, (since,)).fetchone()[0])
+
+    def auto_budget_reached(self, now: datetime, c: sqlite3.Connection | None = None) -> bool:
+        if self.auto_budget_usd is None:
+            return False
+        if c is None:
+            with self._lock:
+                return self.auto_budget_reached(now, self._conn)
+        since = _iso(now - timedelta(seconds=self.budget_window_s))
+        incomplete = c.execute('SELECT 1 FROM analysis_costs WHERE manual=0 AND cost_complete=0 '
+                               'AND recorded_at>=? LIMIT 1', (since,)).fetchone()
+        return bool(incomplete) or self.auto_spend_usd(now, c) >= self.auto_budget_usd
+
+    def record_cost(self, job: dict[str, Any], outcome: str, usage: dict[str, Any] | None, now: datetime) -> None:
+        """Ghi chi phí ƯỚC TÍNH của một lần chạy job (kể cả thất bại / hoãn / bị thay thế)."""
+        usage = usage or {}
         with self._tx() as c:
+            c.execute('INSERT INTO analysis_costs VALUES (?,?,?,?,?,?,?,?,?,?) '
+                      'ON CONFLICT(job_id,attempt_token) DO UPDATE SET recorded_at=excluded.recorded_at, '
+                      'outcome=excluded.outcome, est_cost_usd=excluded.est_cost_usd, cost_complete=excluded.cost_complete, '
+                      'usage_json=excluded.usage_json, trace_id=excluded.trace_id',
+                      (job['job_id'], job['alert_id'], _iso(now), int(bool(job.get('manual'))), outcome,
+                       usage.get('est_cost_total_usd'), int(bool(usage.get('cost_complete'))),
+                       json.dumps(usage, ensure_ascii=False, default=str), usage.get('trace_id'), job['fencing_token']))
+
+    def costs(self, *, since: datetime | None = None) -> list[dict[str, Any]]:
+        q = 'SELECT * FROM analysis_costs' + (' WHERE recorded_at>=?' if since else '') + ' ORDER BY recorded_at'
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(q, (_iso(since),) if since else ())]
+
+    def claim_job(self, now: datetime, *, lease_s: float = JOB_LEASE_S) -> dict[str, Any] | None:
+        """Một job tới hạn (QUEUED/RETRY_WAIT hoặc RUNNING đã hết lease). Chỉ 1 job RUNNING còn lease tại một thời điểm.
+        Tắt tự động HOẶC chạm giới hạn chi phí job tự động → chỉ nhận job người dùng yêu cầu (manual=1)."""
+        with self._tx() as c:
+            manual_only = not self.auto_analyze or self.auto_budget_reached(now, c)
             busy = c.execute("SELECT 1 FROM analysis_jobs WHERE state='RUNNING' AND lease_until>?",
                              (_iso(now),)).fetchone()
             if busy:
@@ -265,7 +320,7 @@ class AlertStore:
                 "THEN json_type(a.evidence_json, '$.evidence.overdue')='true' "
                 "ELSE 0 END) AND "
                 "(a.rule<>'P02' OR julianday(a.created_at)<=julianday(?)) AND "
-                + ("" if self.auto_analyze else "j.manual=1 AND ") +   # tắt tự động: chỉ job người dùng yêu cầu
+                + ("j.manual=1 AND " if manual_only else "") +   # tắt tự động / hết ngân sách: chỉ job người dùng
                 "j.attempts<? AND ((j.state IN ('QUEUED','RETRY_WAIT') AND j.next_attempt_at<=?) OR "
                 "(j.state='RUNNING' AND j.lease_until<=?)) ORDER BY CASE a.severity WHEN 'HIGH' THEN 0 WHEN 'MEDIUM' "
                 "THEN 1 ELSE 2 END, j.created_at LIMIT 1", (_iso(now - timedelta(seconds=P02_GRACE_S)),
@@ -276,6 +331,10 @@ class AlertStore:
             c.execute("UPDATE analysis_jobs SET state='RUNNING', attempts=attempts+1, lease_until=?, fencing_token=?, last_analysis_started_at=? "
                       'WHERE job_id=?', (_iso(now + timedelta(seconds=lease_s)),
                                          token, _iso(now), row['job_id']))
+            if self.auto_budget_usd is not None:
+                # A crash or another worker claiming between completion and accounting cannot bypass admission.
+                c.execute('INSERT INTO analysis_costs (job_id,alert_id,recorded_at,manual,outcome,attempt_token) '
+                          'VALUES (?,?,?,?,?,?)', (row['job_id'], row['alert_id'], _iso(now), row['manual'], 'RUNNING', token))
             out = dict(row)
             out.update(fencing_token=token, attempts=row['attempts'] + 1, state='RUNNING')
             return out
@@ -312,7 +371,7 @@ class AlertStore:
     def defer_for_interaction(self, job: dict[str, Any], now: datetime) -> None:
         with self._tx() as c:
             c.execute("UPDATE analysis_jobs SET state='QUEUED', lease_until=NULL, attempts=attempts-1, "
-                      "fencing_token=fencing_token+1, next_attempt_at=? WHERE job_id=? AND state='RUNNING' "
+                      "safe_error_code='INTERACTIVE_PRIORITY', fencing_token=fencing_token+1, next_attempt_at=? WHERE job_id=? AND state='RUNNING' "
                       "AND fencing_token=? AND lease_until>?", (_iso(now), job['job_id'], job['fencing_token'], _iso(now)))
 
     def requeue_job(self, job: dict[str, Any], now: datetime) -> bool:
@@ -375,10 +434,11 @@ class AlertStore:
         return {**dict(row), 'digests': json.loads(row['digests_json'])} if row else None
 
     def fail_job(self, job: dict[str, Any], code: str, now: datetime, *, retry_after_s: float = 60.0,
-                 detail: dict[str, Any] | None = None) -> str:
-        """detail: nguyên nhân AN TOÀN để chẩn đoán (stop_reason, llm_failure, answer_limitations, grounding_errors)."""
+                 detail: dict[str, Any] | None = None, retry: bool = True) -> str:
+        """detail: nguyên nhân AN TOÀN để chẩn đoán (stop_reason, llm_failure, answer_limitations, grounding_errors).
+        retry=False: lỗi không tạm thời (chạy lại cho cùng kết quả) → FAILED ngay, không tốn thêm một lần phân tích."""
         with self._tx() as c:
-            final = job['attempts'] >= MAX_ATTEMPTS
+            final = job['attempts'] >= MAX_ATTEMPTS or not retry
             state = 'FAILED' if final else 'RETRY_WAIT'
             if detail:
                 c.execute('UPDATE analysis_jobs SET last_failure_json=? WHERE job_id=? AND fencing_token=?',
@@ -412,7 +472,8 @@ class AlertStore:
                              "('QUEUED','RETRY_WAIT','RUNNING')", (alert_id,)).fetchone()
             # Tắt tự động: job TỰ ĐỘNG tồn đọng đang tạm dừng → người dùng được yêu cầu (chuyển thành job manual, cùng
             # dòng, không xóa). Job đang chạy / đã là manual / tự động đang bật → đã có trong hàng đợi.
-            if busy and (self.auto_analyze or busy['state'] == 'RUNNING' or busy['manual']):
+            automatic = self.auto_analyze and not self.auto_budget_reached(now, c)
+            if busy and (automatic or busy['state'] == 'RUNNING' or busy['manual']):
                 return False, 'ALREADY_QUEUED', None
             # Đẩy job tự động đang tạm dừng (chưa từng chạy): chỉ tính các lần phân tích THỰC SỰ đã bắt đầu.
             last_sql = ('MAX(last_analysis_started_at)' if busy else
@@ -424,7 +485,7 @@ class AlertStore:
                 if now < earliest:
                     return False, 'TOO_SOON', earliest
             pending = c.execute("SELECT COUNT(*) AS n FROM analysis_jobs WHERE state IN ('QUEUED','RETRY_WAIT')"
-                                + ("" if self.auto_analyze else " AND manual=1")).fetchone()['n']
+                                + ("" if automatic else " AND manual=1")).fetchone()['n']
             if pending >= max_pending:
                 return False, 'QUEUE_FULL', None
             c.execute(

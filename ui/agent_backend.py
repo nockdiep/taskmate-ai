@@ -1343,7 +1343,8 @@ class AgentBackend:
 
     def get_result_view(self, token: str | None) -> ResultView:
         actor, _, _ = self._ctx(token)
-        return self._result_view(actor, self._snapshot(actor))
+        snap = self._snapshot(actor)                      # quyền đọc vẫn kiểm live
+        return self._result_view(actor, snap, display=self._cache_bridge(actor.project_id))
 
     def _result_view(
         self,

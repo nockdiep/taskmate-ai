@@ -32,6 +32,7 @@ class ActorContext:
     taskmate_role: ApproverRole
     plane_role: str
     is_simulated: bool = True
+    scope: str | None = None   # CHỈ HIỂN THỊ (workspace mode): 'WORKSPACE_OWNER' | 'PROJECT_ADMIN'; quyền = taskmate_role
 
 
 @dataclass

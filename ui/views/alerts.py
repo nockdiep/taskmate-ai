@@ -1,12 +1,19 @@
 """Trang Cảnh báo (V3.2 §10, WI-03.3): cảnh báo chủ động theo quyền project LIVE của member đang đăng nhập.
 
+Một thẻ = một NHÓM cảnh báo: mọi rủi ro (P01/P02/P07) của cùng Work Item hiện thành nhiều nhãn trên một thẻ, với một
+lượt phân tích AI tổng hợp; P03 (cấp dự án) giữ thẻ riêng. Thống kê và bộ lọc tính theo nhóm. Ẩn chỉ áp dụng cho
+người dùng hiện tại (không đóng rủi ro) và tự hết hiệu lực khi có rủi ro mới hoặc nghiêm trọng hơn.
+Trang tự cập nhật (danh sách, kết quả, thống kê) từ store nội bộ mà không làm mờ giao diện; quyền dự án được kiểm LIVE
+khi tải, định kỳ và ngay khi roster đồng bộ cho thấy quyền đổi.
+
 Mỗi thẻ tách HAI phần:
 - Cảnh báo detector (quy tắc, không dùng AI): rule, mức độ, đối tượng, dữ kiện detector, thời điểm snapshot.
 - Phân tích AI: trạng thái lấy NGUYÊN từ backend (analysis_status + job hiện tại + kết luận đã kiểm chứng). UI không tự
   dựng lý do/bằng chứng/trạng thái: chỉ ánh xạ mã backend sang nhãn tiếng Việt; mã lạ hiển thị nguyên văn.
   Chỉ READY mới hiển thị kết luận; STALE/FAILED không hiển thị kết quả cũ như kết quả hiện hành.
 
-Mọi dữ liệu từ Plane/F03/LLM đều escape (ui.esc / common.md*). Không có nút duyệt/ghi; "Xử lý" mở hội thoại mới.
+Mọi dữ liệu từ Plane/F03/LLM đều escape (ui.esc / common.md*). Không có nút duyệt/ghi; hành động mở đề xuất / hội
+thoại qua F07 → F06.
 """
 from __future__ import annotations
 
@@ -164,23 +171,100 @@ def claim_html(res: dict[str, Any], names: dict[str, str] | None = None) -> str:
 
 
 ALERTS_CACHE_KEY = 'tm_alerts_cache'
+REFRESH_S = 5                      # tự cập nhật từ store nội bộ (không Plane / AI)
+SCOPE_RECHECK_S = common.OVERVIEW_TTL_S   # kiểm lại quyền dự án LIVE trên Plane định kỳ (và ngay khi có dấu hiệu đổi)
+VIEW_LABEL = {'VISIBLE': 'Đang hiển thị', 'HIDDEN': 'Đã ẩn', 'ALL': 'Tất cả'}
+# Tự cập nhật không làm mờ giao diện: Streamlit đánh dấu phần tử data-stale trong lúc chạy lại → giữ nguyên độ rõ.
+# Dòng "đang phân tích" có vòng quay CSS (không phải spinner chặn của Streamlit).
+_PAGE_CSS = """<style>
+[data-stale="true"] { opacity: 1 !important; transition: none !important; }
+.tm-al-running { display: flex; align-items: center; gap: 0.75rem; padding: 0.85rem 1rem; margin: 0.25rem 0 0.75rem;
+  border-radius: 12px; background: #EEF4FF; border: 1px solid #C7D9FB; font-size: 1.08rem; font-weight: 600; }
+.tm-al-spin { width: 1.15rem; height: 1.15rem; flex: none; border-radius: 50%; border: 3px solid #C7D9FB;
+  border-top-color: #2563EB; animation: tm-al-spin 0.9s linear infinite; }
+@keyframes tm-al-spin { to { transform: rotate(360deg); } }
+</style>"""
 
 
-def _load_alerts(backend, token, *, force: bool = False) -> dict[str, Any]:
-    """Danh sách cảnh báo trong phạm vi được cấp quyền, đọc MỘT lần rồi lưu theo phiên (TTL như Dashboard tổng hợp).
-    Đổi bộ lọc chỉ lọc tại chỗ — không gọi lại backend (backend kiểm quyền bằng roster live mỗi lần gọi) và KHÔNG gọi
-    AI: phân tích đã lưu sẵn trong kho cảnh báo. Đánh dấu / Xử lý / Làm mới → đọc lại."""
+def _owner(token: str | None) -> str:
     import hashlib
-    import time
-    owner = hashlib.sha256((token or '').encode('utf-8')).hexdigest()
+    return hashlib.sha256((token or '').encode('utf-8')).hexdigest()
+
+
+def _cache(token: str | None) -> dict[str, Any] | None:
     cache = st.session_state.get(ALERTS_CACHE_KEY)
-    if (not force and isinstance(cache, dict) and cache.get('owner') == owner
-            and time.monotonic() - cache.get('at', float('-inf')) < common.OVERVIEW_TTL_S):
-        return cache['data']
-    with st.spinner('Đang tải cảnh báo…'):
-        data = backend.list_alerts(token)
-    st.session_state[ALERTS_CACHE_KEY] = {'owner': owner, 'at': time.monotonic(), 'data': data}
-    return data
+    return cache if isinstance(cache, dict) and cache.get('owner') == _owner(token) else None
+
+
+def _verify(backend, token) -> dict[str, Any]:
+    """Danh sách nhóm cảnh báo + KIỂM QUYỀN LIVE (backend.list_alerts đọc roster Plane). Không chạy đồng bộ, không AI."""
+    import time
+    data = backend.list_alerts(token)
+    cache = {'owner': _owner(token), 'verified_at': time.monotonic(), 'rows': list(data.get('alerts') or []),
+             'projects': dict(data.get('projects') or {}), 'last_sync_at': data.get('last_sync_at'),
+             'analyzing': [], 'notice': None}
+    st.session_state[ALERTS_CACHE_KEY] = cache
+    return cache
+
+
+def _apply_live(row: dict[str, Any], live: dict[str, Any]) -> dict[str, Any]:
+    """Trạng thái MỚI NHẤT từ store cho một thẻ. Có nội dung (backend đã kiểm quyền theo roster đồng bộ) → thay nội
+    dung; chỉ có mã trạng thái mà khác nội dung đang có → không coi nội dung cũ là hiện hành (_newer_in_store)."""
+    out = dict(row, analysis_job=live.get('job'), analysis_status=live.get('analysis_status'))
+    if 'analysis' in live:
+        out.update(analysis=live['analysis'], updated_at=live.get('updated_at'))
+        out.pop('_newer_in_store', None)
+    elif (live.get('analysis_status') != row.get('analysis_status')
+          or (live.get('updated_at') and live.get('updated_at') != row.get('updated_at')
+              and live.get('analysis_status') in ('READY', 'FAILED'))):
+        out['_newer_in_store'] = True
+    return out
+
+
+def _merge(cache: dict[str, Any], act: dict[str, Any]) -> None:
+    """Gộp kết quả backend.alert_activity (store nội bộ) vào danh sách đang hiển thị:
+    - dự án mà roster đồng bộ vẫn cho quyền: thay bằng danh sách nhóm hiện hành (nhóm mới hiện, nhóm đóng biến mất);
+    - dự án chưa có roster đồng bộ: giữ thẻ đã tải, cập nhật trạng thái; thẻ đã đóng biến mất;
+    - dự án bị loại theo roster đồng bộ: bỏ toàn bộ thẻ và kiểm lại quyền LIVE ở lượt kế tiếp."""
+    revoked = set(act.get('revoked_projects') or [])
+    groups = act.get('groups')
+    content = set(act.get('content_projects') or []) - revoked if groups is not None else set()
+    live = act.get('alerts') or {}
+    rows = [dict(g) for g in groups or [] if g.get('project_id') in content]
+    for r in cache['rows']:
+        pid = r.get('project_id')
+        if pid in revoked or pid in content:
+            continue
+        state = live.get(r['alert_id'])
+        if state is not None and not state.get('open'):
+            continue
+        row = _apply_live(r, state) if state is not None else r
+        if row.get('_newer_in_store') and row.get('analysis_status') == 'READY':
+            cache['verified_at'] = float('-inf')   # có kết quả mới nhưng chưa xác minh quyền đồng bộ → kiểm LIVE lượt tới
+        rows.append(row)
+    cache['rows'] = sorted(rows, key=lambda r: SEVERITY_ORDER.get(r.get('severity'), len(SEVERITY_ORDER)))
+    if revoked:
+        cache['projects'] = {p: n for p, n in cache['projects'].items() if p not in revoked}
+        cache['notice'] = 'REVOKED'
+        cache['verified_at'] = float('-inf')
+    if 'last_sync_at' in act:
+        cache['last_sync_at'] = act['last_sync_at']
+    if 'analyzing' in act:
+        cache['analyzing'] = list(act.get('analyzing') or [])
+
+
+def _poll(backend, token, cache: dict[str, Any], alert_ids: list[str] | None = None) -> None:
+    """backend.alert_activity: CHỈ store nội bộ (không Plane, không LLM). Lỗi → không hiển thị dữ liệu cho tới khi kiểm
+    lại quyền LIVE thành công (fail closed)."""
+    if not callable(getattr(backend, 'alert_activity', None)):
+        return
+    try:
+        act = backend.alert_activity(token, alert_ids=alert_ids)
+    except BackendError:
+        cache['notice'] = 'UNVERIFIED'
+        cache['verified_at'] = float('-inf')
+        return
+    _merge(cache, act or {})
 
 
 def render() -> None:
@@ -189,40 +273,84 @@ def render() -> None:
     if not getattr(backend, 'alerts_enabled', False):
         st.info('Tính năng cảnh báo chưa bật.')
         return
-    token = common.member_token()
     flash = st.session_state.pop(common.FLASH_KEY, None)
     if flash:
         st.info(flash)
-    force = st.button('Làm mới', icon=':material/refresh:', key='tm_al_refresh',
-                      help='Tải lại danh sách cảnh báo từ kho cảnh báo và KIỂM TRA LẠI quyền dự án trên Plane. '
-                           'Không chạy đồng bộ, không gọi AI. Trạng thái bên dưới tự cập nhật mỗi 5 giây.')
+    ui.html(_PAGE_CSS)
+    _live_page(backend, common.member_token())
+
+
+@st.fragment(run_every=REFRESH_S)
+def _live_page(backend, token) -> None:
+    """Toàn bộ nội dung trang tự cập nhật mỗi REFRESH_S giây từ store nội bộ (danh sách, kết quả, thống kê) — chỉ phần
+    này vẽ lại, giữ bộ lọc và vị trí cuộn. Quyền dự án được kiểm LIVE khi tải lần đầu, định kỳ SCOPE_RECHECK_S và ngay
+    khi roster đồng bộ cho thấy quyền đổi. Không gọi AI, không tạo job."""
+    import time
+    cache = _cache(token)
     try:
-        data = _load_alerts(backend, token, force=force)
+        if cache is None:
+            with st.spinner('Đang tải cảnh báo…'):
+                cache = _verify(backend, token)
+        elif time.monotonic() - cache['verified_at'] >= SCOPE_RECHECK_S:
+            cache = _verify(backend, token)
     except BackendError as e:
+        st.session_state.pop(ALERTS_CACHE_KEY, None)
         common.handle_error(e)
         return
-    projects = data.get('projects') or {}
-    alerts = [row for row in data.get('alerts') or [] if not row.get('dismissed_at')]
-    if force:
-        st.session_state.pop(ACTIVITY_KEY, None)
-    if callable(getattr(backend, 'alert_activity', None)):
-        _activity_panel(backend, token, {a['alert_id']: _work_title(a) for a in alerts}, dict(projects))
-    c1, c2, c3 = st.columns(3)
+    _poll(backend, token, cache)
+    if cache.get('notice') == 'UNVERIFIED':
+        st.warning('Chưa kiểm tra được quyền truy cập dự án; cảnh báo tạm ẩn và sẽ tự kiểm tra lại.')
+        return
+    if cache.get('notice') == 'REVOKED':
+        st.warning('Quyền của bạn trên một số dự án đã thay đổi theo dữ liệu đồng bộ mới nhất; cảnh báo của các dự án '
+                   'đó đã được ẩn và quyền sẽ được kiểm tra lại.')
+    projects = cache['projects']
+    if not projects:
+        ui.html(ui.empty('Chưa xác minh được dự án', 'Chưa đọc đủ quyền dự án từ Plane. Trang sẽ tự kiểm tra lại.'))
+        return
+    summary = st.container()
+    running_box = st.container()
+    c1, c2, c3, c4 = st.columns(4)
     pid = c1.selectbox('Dự án', ['', *projects], format_func=lambda p: projects.get(p, 'Tất cả'), key='tm_al_proj')
-    rule = c2.selectbox('Loại', ['', *RULE_LABEL], format_func=lambda r: RULE_LABEL.get(r, 'Tất cả'), key='tm_al_rule')
+    rule = c2.selectbox('Loại rủi ro', ['', *RULE_LABEL], format_func=lambda r: RULE_LABEL.get(r, 'Tất cả'),
+                        key='tm_al_rule')
     sev = c3.selectbox('Mức độ', ['', *SEVERITY_LABEL], format_func=lambda s: SEVERITY_LABEL.get(s, 'Tất cả'),
                        key='tm_al_sev')
-    rows = [a for a in alerts if (not pid or a['project_id'] == pid) and (not rule or a['rule'] == rule)
-            and (not sev or a.get('severity') == sev)]
-    if not projects:
-        ui.html(ui.empty('Chưa xác minh được dự án', 'Chưa đọc đủ quyền dự án từ Plane. Bấm Làm mới để thử lại.'))
-        return
-    st.caption(f'{len(rows)} / {len(alerts)} cảnh báo · {len(projects)} dự án trong phạm vi của bạn')
+    view = c4.selectbox('Hiển thị', list(VIEW_LABEL), format_func=VIEW_LABEL.get, key='tm_al_view')
+    rows = [a for a in cache['rows']
+            if (not pid or a['project_id'] == pid) and (not rule or rule in _rules(a))
+            and (not sev or a.get('severity') == sev)
+            and (view == 'ALL' or bool(a.get('hidden')) == (view == 'HIDDEN'))]
+    with summary:
+        _summary(rows, cache.get('last_sync_at'))
+    with running_box:
+        _running(cache.get('analyzing') or [], cache['rows'])
     if not rows:
         ui.html(ui.empty('Không có cảnh báo', 'Không có cảnh báo nào khớp bộ lọc trong phạm vi của bạn.'))
         return
     for a in rows:
-        _alert_card(backend, token, a)
+        _card_body(backend, token, a)
+
+
+def _summary(rows: list[dict[str, Any]], last_sync_at: Any) -> None:
+    """Ba ô thống kê THEO NHÓM cảnh báo (một Work Item = một cảnh báo) khớp bộ lọc + lần đồng bộ gần nhất."""
+    analyzed = sum(1 for a in rows if live_analysis_state(a)['key'] in ('READY', 'ABSTAIN'))
+    m1, m2, m3 = st.columns(3)
+    m1.metric('Cảnh báo đang mở', len(rows))
+    m2.metric('Chưa phân tích', len(rows) - analyzed)
+    m3.metric('Đã phân tích', analyzed)
+    st.caption('Đồng bộ dữ liệu Plane gần nhất: '
+               + (_tz_time(last_sync_at) if isinstance(last_sync_at, datetime) else 'chưa có'))
+
+
+def _running(analyzing: list[dict[str, Any]], rows: list[dict[str, Any]]) -> None:
+    """Dòng lớn có vòng quay + tên công việc — CHỈ khi Agent nền đang thực sự phân tích (job RUNNING còn lease)."""
+    by_id = {r['alert_id']: r for r in rows}
+    for item in analyzing:
+        row = by_id.get(item.get('alert_id'))
+        title = _work_title(row) if row else _work_title({'title': item.get('title')})
+        ui.html(f'<div class="tm-al-running"><span class="tm-al-spin"></span>'
+                f'<span>AI đang phân tích: «{ui.esc(title)}»</span></div>')
 
 
 # Nút hành động chính theo loại cảnh báo (nhãn cố định; NỘI DUNG phương án do Agent lập và backend kiểm chứng).
@@ -232,6 +360,20 @@ _ACTIONABLE = ('ACTION_PLAN', 'STAFFING_RECOMMENDATION', 'DUPLICATE_WORK', 'REVI
 _GROUP_TEXT = {'backlog': 'Backlog', 'unstarted': 'Chưa bắt đầu', 'started': 'Đang thực hiện',
                'completed': 'Hoàn thành', 'cancelled': 'Đã hủy'}
 _FIT_TEXT = {'HIGH': 'phù hợp cao', 'MEDIUM': 'phù hợp trung bình', 'LOW': 'phù hợp thấp'}
+SEVERITY_ORDER = {'HIGH': 0, 'MEDIUM': 1, 'LOW': 2}
+
+
+def _rules(a: dict[str, Any]) -> list[str]:
+    """Các nhãn rủi ro của thẻ (nhóm cảnh báo: P01/P02/P07 của cùng Work Item; dòng cũ: một rule)."""
+    return list(a.get('rules') or [a['rule']])
+
+
+def _risk_evidence(a: dict[str, Any]) -> list[dict[str, Any]]:
+    """Dữ kiện detector RIÊNG của từng rủi ro trong nhóm (nặng nhất trước)."""
+    risks = a.get('risks') or []
+    if risks:
+        return [(r.get('evidence') or {}).get('evidence') or {} for r in risks]
+    return [(a.get('evidence') or {}).get('evidence') or {}]
 
 
 def _work_title(a: dict[str, Any]) -> str:
@@ -249,9 +391,18 @@ def _fmt_iso(value: Any) -> str:
 
 
 def situation_lines(a: dict[str, Any]) -> list[str]:
-    """Tình trạng thực tế + nguyên nhân cảnh báo, từ dữ kiện detector (đã đồng bộ). Văn bản thuần (UI escape)."""
-    ev = (a.get('evidence') or {}).get('evidence') or {}
+    """Tình trạng thực tế + nguyên nhân cảnh báo, từ dữ kiện detector (đã đồng bộ) của MỌI rủi ro trong nhóm (dòng
+    trùng giữa các rủi ro chỉ hiện một lần). Văn bản thuần (UI escape)."""
     names = a.get('member_names') or {}
+    lines: list[str] = []
+    for ev in _risk_evidence(a):
+        for line in _risk_lines(ev, names):
+            if line not in lines:
+                lines.append(line)
+    return lines
+
+
+def _risk_lines(ev: dict[str, Any], names: dict[str, str]) -> list[str]:
     lines = []
     if ev.get('state_group'):
         lines.append(f"Trạng thái: {_GROUP_TEXT.get(ev['state_group'], ev['state_group'])}")
@@ -350,41 +501,37 @@ def _bullets(lines: list[str]) -> None:
         ui.html('<ul class="tm-alert-list">' + ''.join(f'<li>{ui.esc(x)}</li>' for x in lines) + '</ul>')
 
 
-@st.fragment(run_every=5)
-def _alert_card(backend, token, loaded: dict[str, Any]) -> None:
-    """Thẻ cảnh báo tự cập nhật mỗi 5 giây từ dữ liệu hoạt động trong phiên (panel đọc store nội bộ): trạng thái và —
-    khi Agent nền xử lý xong — phương án đã kiểm chứng hiện ngay trên thẻ. Chỉ thẻ này vẽ lại (fragment): không tải
-    lại trang, giữ bộ lọc và vị trí cuộn. Không gọi Plane / AI / tạo job."""
-    live = _with_live_status(loaded)
-    if loaded.get('dismissed_at'):
-        return
-    if live.get('_revoked'):
-        with st.container(border=True):
-            st.warning('Quyền của bạn trên dự án này đã thay đổi theo dữ liệu đồng bộ mới nhất. Bấm Làm mới để '
-                       'kiểm tra lại quyền.')
-        return
-    _card_body(backend, token, live)
-
-
 def _card_body(backend, token, a: dict[str, Any]) -> None:
     aid = a['alert_id']
     sev = a.get('severity')
     with st.container(border=True):
-        # ---- 1. Loại, mức độ, dự án, công việc
+        # ---- 1. Nhãn rủi ro (nhiều nhãn trên một Work Item), mức độ, dự án, công việc
+        rules = _rules(a)
+        labels = ' '.join(ui.badge(RULE_LABEL.get(r, str(r)), 'violet') for r in rules)
         unread = '' if a.get('read_at') else ' ' + ui.badge('Chưa đọc', 'blue')
-        ui.html(f'<div class="tm-card-sub">{ui.badge(RULE_LABEL.get(a["rule"], str(a["rule"])), "violet")} '
+        hidden = ' ' + ui.badge('Đã ẩn', 'gray') if a.get('hidden') else ''
+        ui.html(f'<div class="tm-card-sub">{labels} '
                 f'{ui.badge("Mức " + SEVERITY_LABEL.get(sev, str(sev)), SEVERITY_TONE.get(sev, "gray"))}'
-                f'{unread} <span class="tm-cell-muted">{ui.esc(a.get("project_name") or "")} · dữ liệu đồng bộ lúc '
-                f'{_when(a.get("snapshot_as_of"))}</span></div>')
+                f'{unread}{hidden} <span class="tm-cell-muted">{ui.esc(a.get("project_name") or "")} · dữ liệu đồng bộ '
+                f'lúc {_when(a.get("snapshot_as_of"))}</span></div>')
         st.markdown(f"**{common.md_inline(_work_title(a))}**")
-        # ---- 2. Tình trạng thực tế & nguyên nhân (detector)
+        # ---- 2. Tình trạng thực tế & nguyên nhân (detector, từng rủi ro)
         st.caption('Tình trạng thực tế và nguyên nhân cảnh báo')
         _bullets(situation_lines(a))
-        # ---- 3. Phân tích AI (chỉ kết luận đã kiểm chứng)
+        # ---- 3. Phân tích AI tổng hợp (chỉ kết luận đã kiểm chứng)
         state = live_analysis_state(a)
-        note = f' <span class="tm-cell-muted">{state["note"]}</span>' if state['note'] else ''
+        failed = state['key'] == 'FAILED'
+        note = f' <span class="tm-cell-muted">{state["note"]}</span>' if state['note'] and not failed else ''
         ui.html(f'<div class="tm-card-sub">{ui.badge("Phân tích AI", "violet")} '
                 f'{ui.badge(state["label"], state["tone"], dot=True)}{note}</div>')
+        job = a.get('analysis_job') or {}
+        busy = job.get('running') is True or job.get('state') in ('QUEUED', 'RETRY_WAIT')
+        if failed:                                          # lỗi phân tích ngay trên thẻ + thử lại
+            e1, e2 = st.columns([4, 1])
+            with e1:
+                ui.html(ui.note('Phân tích thất bại. ' + (state['note'] or ''), 'error', 'alert'))
+            e2.button('Thử lại', key=f'tm_al_retry_{aid}', on_click=_reanalyze, args=(backend, token, aid),
+                      disabled=busy, help='Xếp lịch cho Agent nền phân tích lại cảnh báo này (có giới hạn tần suất).')
         if state['key'] in ('READY', 'ABSTAIN'):
             _bullets(analysis_lines(a))
         # ---- 4. Khuyến nghị xử lý (chỉ khi nội dung đang hiển thị là kết quả hiện hành)
@@ -396,7 +543,7 @@ def _card_body(backend, token, a: dict[str, Any]) -> None:
         option, member = _choices(a) if verified else (None, None)
         # ---- 5. Hành động
         b1, b2, b3, b4 = st.columns([2.2, 1.4, 1, 1])
-        label = ACTION_LABEL.get(a['rule'], 'Lập phương án xử lý')
+        label = ACTION_LABEL.get(a['rule'], 'Lập phương án xử lý') if len(rules) == 1 else 'Lập phương án xử lý'
         claim = (a.get('analysis') or {}).get('claim') or {}
         options = claim.get('options') or []
         concrete = (claim.get('conclusion') == 'STAFFING_RECOMMENDATION' and claim.get('work_item_id')
@@ -407,19 +554,23 @@ def _card_body(backend, token, a: dict[str, Any]) -> None:
         if b1.button(label, key=f"tm_al_act_{aid}", type='primary', disabled=not verified,
                      help=None if verified else 'Chưa có khuyến nghị đã kiểm chứng — hãy phân tích lại.'):
             _act(backend, token, aid, option, member)
-        job = a.get('analysis_job') or {}
-        busy = job.get('running') is True or job.get('state') in ('QUEUED', 'RETRY_WAIT')
-        b2.button('Phân tích lại', key=f"tm_al_re_{aid}", disabled=busy, on_click=_reanalyze,
-                  args=(backend, token, aid),
-                  help=('Cảnh báo đang chờ hoặc đang được phân tích.' if busy else
-                        'Xếp lịch cho Agent nền phân tích lại cảnh báo này (có giới hạn tần suất).'))
-        msg = st.session_state.get(f'tm_al_msg_{aid}')
+        if not failed:
+            b2.button('Phân tích lại', key=f"tm_al_re_{aid}", disabled=busy, on_click=_reanalyze,
+                      args=(backend, token, aid),
+                      help=('Cảnh báo đang chờ hoặc đang được phân tích.' if busy else
+                            'Xếp lịch cho Agent nền phân tích lại cảnh báo này (có giới hạn tần suất).'))
+        msg = st.session_state.pop(f'tm_al_msg_{aid}', None)
         if msg:                                             # kết quả yêu cầu ngay trên thẻ (không phải đầu trang)
             (st.success if msg[0] == 'QUEUED' else st.warning)(msg[1])
         b3.button('Đã đọc', key=f"tm_al_read_{aid}", on_click=_mark, args=(backend, token, aid),
                   kwargs={'dismiss': False}, disabled=bool(a.get('read_at')))
-        b4.button('Ẩn', key=f"tm_al_hide_{aid}", on_click=_mark, args=(backend, token, aid),
-                  kwargs={'dismiss': True})
+        if a.get('hidden'):
+            b4.button('Bỏ ẩn', key=f"tm_al_unhide_{aid}", on_click=_hide, args=(backend, token, aid),
+                      kwargs={'hidden': False}, help='Hiện lại cảnh báo này trong danh sách của bạn.')
+        else:
+            b4.button('Ẩn', key=f"tm_al_hide_{aid}", on_click=_hide, args=(backend, token, aid),
+                      kwargs={'hidden': True},
+                      help='Chỉ ẩn với bạn, không đóng rủi ro. Tự hiện lại khi có rủi ro mới hoặc nghiêm trọng hơn.')
         if verified:
             st.caption('Bấm để đọc lại dữ liệu hiện tại trên Plane và lập đề xuất theo phương án đã chọn; đề xuất chỉ '
                        'được thực hiện sau khi phê duyệt.')
@@ -459,7 +610,7 @@ def _act(backend, token, alert_id: str, option: int | None, member: str | None) 
 
 
 def _reanalyze(backend, token, alert_id: str) -> None:
-    """Callback của nút (chạy TRƯỚC khi thẻ vẽ lại): xếp hàng + làm mới trạng thái của đúng thẻ này từ store nội bộ."""
+    """Callback của nút (chạy TRƯỚC khi trang vẽ lại): xếp hàng + làm mới trạng thái của đúng thẻ này từ store nội bộ."""
     try:
         res = backend.reanalyze_alert(token, alert_id)
     except BackendError as e:
@@ -470,12 +621,15 @@ def _reanalyze(backend, token, alert_id: str) -> None:
            'ALREADY_QUEUED': 'Cảnh báo đã có trong hàng chờ phân tích.',
            'TOO_SOON': 'Cảnh báo vừa được phân tích gần đây; vui lòng thử lại sau.',
            'QUEUE_FULL': 'Hàng chờ phân tích đang đầy; vui lòng thử lại sau.',
+           'NOT_APPLICABLE': 'Cảnh báo này hiện chưa cần phân tích bằng AI (ví dụ: việc sắp đến hạn nhưng chưa quá hạn).',
            'NOT_OPEN': 'Cảnh báo không còn mở.'}.get(code, 'Không xếp lịch được.')
     at = res.get('next_allowed_at')
     if code == 'TOO_SOON' and isinstance(at, datetime):
         msg += f' Sớm nhất {common.fmt_dt(at)}.'
     st.session_state[f'tm_al_msg_{alert_id}'] = (code, msg)
-    _refresh_activity(backend, token, [alert_id])     # store nội bộ: trạng thái mới của ĐÚNG thẻ này, không đọc Plane
+    cache = _cache(token)
+    if cache is not None:            # store nội bộ: trạng thái mới của ĐÚNG thẻ này, không đọc Plane
+        _poll(backend, token, cache, [alert_id])
 
 
 _EVIDENCE_LABEL = {'due_date': 'hạn', 'days': 'số ngày tới hạn', 'overdue': 'quá hạn', 'state_group': 'nhóm trạng thái',
@@ -507,17 +661,31 @@ def _subject(a: dict[str, Any]) -> str:
     return f'<code>{ui.esc(str(sid)[:8])}…</code>'
 
 
+def _set_row(token, alert_id: str, **values: Any) -> None:
+    cache = _cache(token)
+    for row in (cache or {}).get('rows', []):
+        if row['alert_id'] == alert_id:
+            row.update(values)
+            break
+
+
 def _mark(backend, token, alert_id: str, *, dismiss: bool) -> None:
     try:
         backend.mark_alert(token, alert_id, dismiss=dismiss)
     except BackendError as e:
         common.handle_error(e)
         return
-    rows = (st.session_state.get(ALERTS_CACHE_KEY) or {}).get('data', {}).get('alerts', [])
-    for row in rows:
-        if row['alert_id'] == alert_id:
-            row['dismissed_at' if dismiss else 'read_at'] = datetime.now().isoformat()
-            break
+    _set_row(token, alert_id, **({'hidden': True} if dismiss else {'read_at': datetime.now().isoformat()}))
+
+
+def _hide(backend, token, alert_id: str, *, hidden: bool) -> None:
+    """Ẩn / bỏ ẩn cho riêng người dùng (backend kiểm quyền live); không đóng rủi ro."""
+    try:
+        backend.hide_alert(token, alert_id, hidden=hidden)
+    except BackendError as e:
+        common.handle_error(e)
+        return
+    _set_row(token, alert_id, hidden=hidden)
 
 
 def _handoff(backend, token, alert_id: str) -> None:
@@ -533,63 +701,12 @@ def _handoff(backend, token, alert_id: str) -> None:
     common.go('chat')
 
 
-# ------------------------------------------------------------------ trạng thái hoạt động thực tế (store nội bộ, 5 giây)
-
-ACTIVITY_KEY = 'tm_al_activity'
-ACTIVITY_REFRESH_S = 5
-
-
-def _refresh_activity(backend, token, alert_ids: list[str] | None = None) -> dict[str, Any] | None:
-    """backend.alert_activity: CHỈ store nội bộ + trạng thái thread worker (không Plane, không LLM). Gộp vào phiên."""
-    try:
-        act = backend.alert_activity(token, alert_ids=alert_ids)
-    except BackendError:
-        st.session_state[ACTIVITY_KEY] = {'access_unverified': True}
-        return None
-    if alert_ids is not None:
-        cur = dict(st.session_state.get(ACTIVITY_KEY) or {})
-        cur['revoked_projects'] = act.get('revoked_projects') or []
-        cur['alerts'] = {k: v for k, v in (cur.get('alerts') or {}).items() if k not in alert_ids}
-        cur['alerts'].update(act['alerts'])
-        act = cur
-    st.session_state[ACTIVITY_KEY] = act
-    return act
-
-
-def _with_live_status(a: dict[str, Any]) -> dict[str, Any]:
-    """Thẻ + trạng thái MỚI NHẤT từ store. Store có kết quả mới hơn nội dung đang hiển thị → không coi nội dung cũ là
-    hiện hành (đánh dấu _newer_in_store; nội dung mới chỉ hiện sau khi tải lại danh sách — kiểm lại quyền)."""
-    act = st.session_state.get(ACTIVITY_KEY) or {}
-    live = (act.get('alerts') or {}).get(a['alert_id'])
-    if act.get('access_unverified') or a.get('project_id') in (act.get('revoked_projects') or []):
-        return dict(a, _revoked=True)
-    if not live:
-        return a
-    out = dict(a, analysis_job=live.get('job'))
-    if not live.get('open'):
-        out['_closed'] = True
-        return out
-    out['analysis_status'] = live.get('analysis_status')
-    if 'analysis' in live:                         # nội dung mới nhất (backend đã kiểm quyền theo roster đồng bộ)
-        out['analysis'] = live['analysis']
-        out['updated_at'] = live.get('updated_at')
-        return out
-    if (live.get('analysis_status') != a.get('analysis_status')
-            or (live.get('updated_at') and live.get('updated_at') != a.get('updated_at')
-                and live.get('analysis_status') in ('READY', 'FAILED'))):
-        out['_newer_in_store'] = True
-    return out
-
-
 def live_analysis_state(live: dict[str, Any]) -> dict[str, str]:
-    if live.get('_closed'):
-        return {'key': 'CLOSED', 'label': 'Cảnh báo đã đóng', 'tone': 'gray',
-                'note': ui.esc('Điều kiện cảnh báo không còn. Bấm Làm mới để cập nhật danh sách.')}
-    if live.get('_newer_in_store') and live.get('analysis_status') in ('READY', 'FAILED'):
-        done = live['analysis_status'] == 'READY'
-        return {'key': 'NEW_RESULT', 'label': 'Đã phân tích xong' if done else 'Phân tích thất bại',
-                'tone': 'green' if done else 'red',
-                'note': ui.esc('Chưa xác minh được quyền theo dữ liệu đồng bộ để hiển thị nội dung — bấm Làm mới.')}
+    """Trạng thái hiển thị của thẻ. Kết quả READY mới trong store mà chưa có nội dung đã xác minh quyền → không dùng
+    nội dung cũ; FAILED chỉ cần mã lỗi (trạng thái, không phải nội dung) → hiện lỗi + thử lại ngay."""
+    if live.get('_newer_in_store') and live.get('analysis_status') == 'READY':
+        return {'key': 'NEW_RESULT', 'label': 'Đã phân tích xong', 'tone': 'green',
+                'note': ui.esc('Đang kiểm tra lại quyền dự án để hiển thị nội dung — trang tự cập nhật.')}
     if live.get('_newer_in_store'):
         return analysis_state({**live, 'analysis': None})          # không dùng nội dung cũ như hiện hành
     return analysis_state(live)
@@ -601,60 +718,3 @@ def _tz_time(dt: Any, *, with_date: bool = True) -> str:
     from shared.models import BUSINESS_TIMEZONE
     local = dt.astimezone(BUSINESS_TIMEZONE)
     return local.strftime('%H:%M:%S %d/%m' if with_date else '%H:%M:%S')
-
-
-def _worker_badge(info: dict[str, Any]) -> str:
-    if not info.get('enabled'):
-        return ui.badge('Không bật', 'gray')
-    return ui.badge('Đang hoạt động', 'green', dot=True) if info.get('running') else ui.badge('Đã dừng', 'red', dot=True)
-
-
-@st.fragment(run_every=ACTIVITY_REFRESH_S)
-def _activity_panel(backend, token, titles: dict[str, str], projects: dict[str, str]) -> None:
-    """Trạng thái THỰC TẾ của Sync và Agent nền + số cảnh báo theo trạng thái phân tích, đọc lại store nội bộ mỗi 5 giây.
-    Không giả lập tiến trình: mọi giá trị lấy từ backend.alert_activity; runtime không cung cấp → hiển thị '—'."""
-    act = _refresh_activity(backend, token)
-    if not act:
-        return
-    sync, agent, counts = act.get('sync') or {}, act.get('agent') or {}, act.get('counts') or {}
-    with st.container(border=True):
-        # ---- Sync
-        heads = (sync.get('projects') or {})
-        lasts = [h['last_success_at'] for h in heads.values() if h.get('last_success_at')]
-        nexts = [h['next_expected_at'] for h in heads.values() if h.get('next_expected_at')]
-        busy = [pid for pid, h in heads.items() if h.get('in_progress_since')]
-        failing = [pid for pid, h in heads.items() if h.get('failures')]
-        sync_note = (f'Đang đồng bộ {len(busy)} dự án · ' if busy else '') + (
-            f'Lần gần nhất {_tz_time(max(lasts))}' if lasts else 'Chưa có lần đồng bộ thành công') + (
-            f' · Kế tiếp dự kiến {_tz_time(min(nexts))}' if nexts else ' · Kế tiếp: runtime chưa cung cấp')
-        ui.html(f'<div class="tm-card-sub">{ui.badge("Đồng bộ Plane", "violet")} {_worker_badge(sync)} '
-                f'<span class="tm-cell-muted">{ui.esc(sync_note)}</span></div>')
-        if failing:
-            st.caption('Đồng bộ lỗi: ' + '; '.join(
-                f"{projects.get(p, p)} ({heads[p].get('last_error_code') or 'lỗi'}, {heads[p]['failures']} lần)"
-                for p in failing))
-        # ---- Agent nền
-        mode = 'Phân tích tự động BẬT' if agent.get('auto_analyze') else 'Phân tích tự động TẮT (chỉ khi bạn yêu cầu)'
-        if not agent.get('llm_configured'):
-            mode += ' · Chưa cấu hình LLM nền'
-        ui.html(f'<div class="tm-card-sub">{ui.badge("Agent nền", "violet")} {_worker_badge(agent)} '
-                f'<span class="tm-cell-muted">{ui.esc(mode)}</span></div>')
-        running = agent.get('analyzing') or []
-        if running:
-            st.caption('Đang phân tích: ' + '; '.join(
-                f"«{titles.get(r['alert_id']) or 'cảnh báo'}» (bắt đầu {_tz_time(r.get('started_at'), with_date=False)})"
-                for r in running))
-        if agent.get('analyzing_outside_scope'):
-            st.caption(f"Agent nền đang phân tích {agent['analyzing_outside_scope']} cảnh báo ngoài phạm vi của bạn.")
-        # ---- số cảnh báo theo trạng thái phân tích (trong phạm vi đã tải)
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric('Chờ phân tích', counts.get('queued', 0))
-        m2.metric('Đang phân tích', counts.get('running', 0))
-        m3.metric('Đã phân tích', counts.get('analyzed', 0))
-        m4.metric('Phân tích thất bại', counts.get('failed', 0))
-        if counts.get('unscheduled'):
-            st.caption(f"{counts['unscheduled']} cảnh báo chưa được xếp lịch phân tích"
-                       + ('' if agent.get('auto_analyze') else ' (tự động đang tắt — bấm "Phân tích lại" trên thẻ)')
-                       + '.')
-        st.caption(f"Cập nhật {_tz_time(act.get('at'), with_date=False)} từ dữ liệu nội bộ, tự làm mới mỗi "
-                   f"{ACTIVITY_REFRESH_S} giây (không gọi Plane / AI).")

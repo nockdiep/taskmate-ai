@@ -1,6 +1,8 @@
 """Proactive service (V3.2 §7 Proactive loop, §8 budget):
 
-snapshot published → detector → upsert alert (P06) → job → Agent nền READ-only → validate evidence → ghi alert.
+snapshot published → detector → upsert rủi ro → nhóm cảnh báo (P06) → job → Agent nền READ-only → validate evidence →
+ghi kết quả của nhóm. Một nhóm = mọi rủi ro P01/P02/P07 của cùng Work Item (hoặc một rủi ro cấp dự án như P03) → MỘT
+lượt phân tích tổng hợp; P03 và các nhóm khác được đưa vào làm ngữ cảnh liên quan (related_context).
 
 - Agent nền = CÙNG lõi LangGraph (AgentRunner/graph) với AgentLimits(read_only=True): guard chặn BUILD_PROPOSAL/ASK/F02/
   F05; runtime nền không có F06/F07/F08 (fail closed). Thread riêng `proactive:<alert>:<fp>`, checkpointer bộ nhớ —
@@ -21,7 +23,7 @@ from typing import Any, Callable
 
 from proactive.dependencies import compare, compute, dependency_keys
 from proactive.detectors import evaluate
-from proactive.grounding import parse_analysis, render, verify
+from proactive.grounding import alert_rules, parse_analysis, render, verify
 from proactive.store import JOB_LEASE_S, AlertStore
 
 logger = logging.getLogger(__name__)
@@ -59,13 +61,25 @@ def _claim_summary(analysis: Any) -> dict[str, Any] | None:
     return out
 
 
+def _signals(a: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """[(rule, dữ kiện detector)] của một cảnh báo hoặc nhóm cảnh báo (nặng nhất trước)."""
+    risks = a.get('risks') or []
+    if risks:
+        return [(r['rule'], (r.get('evidence') or {}).get('evidence') or {}) for r in risks]
+    return [(a['rule'], (a.get('evidence') or {}).get('evidence') or {})]
+
+
 def related_context(alert: dict[str, Any], open_alerts: list[dict[str, Any]],
                     items: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """B2: các cảnh báo KHÁC đang mở của cùng project (từ kho cảnh báo + snapshot đã đồng bộ; không gọi Plane/LLM) để
-    Agent nền liên kết tín hiệu (cùng Cycle, cùng người phụ trách, quá tải) và tránh khuyến nghị trùng/mâu thuẫn.
-    Ưu tiên cảnh báo cùng Cycle hoặc cùng người với đối tượng, rồi theo mức độ. Chỉ kèm kết luận READY (đã kiểm chứng);
-    kết quả STALE/FAILED không được đưa vào như căn cứ. Không quyết định thay Agent — chỉ là ngữ cảnh."""
+    """B2: các cảnh báo / nhóm cảnh báo KHÁC đang mở của cùng project (từ kho cảnh báo + snapshot đã đồng bộ; không gọi
+    Plane/LLM) để Agent nền liên kết tín hiệu (cùng Cycle, cùng người phụ trách, quá tải — gồm P03 cấp dự án) và tránh
+    khuyến nghị trùng/mâu thuẫn. Ưu tiên cùng Cycle hoặc cùng người với đối tượng, rồi theo mức độ. Chỉ kèm kết luận
+    READY (đã kiểm chứng); kết quả STALE/FAILED không được đưa vào như căn cứ. Không quyết định thay Agent — chỉ là ngữ
+    cảnh."""
     by_wi = {w.get('work_item_id'): w for w in items or []}
+
+    def people_of(signals: list[tuple[str, dict[str, Any]]], f: dict[str, Any]) -> set[str]:
+        return set(f.get('assignee_ids') or []) | {ev['max_member_id'] for _, ev in signals if ev.get('max_member_id')}
 
     def facts(a: dict[str, Any]) -> dict[str, Any]:
         w = by_wi.get(a['subject_id'])
@@ -76,22 +90,23 @@ def related_context(alert: dict[str, Any], open_alerts: list[dict[str, Any]],
 
     own = facts(alert)
     own_cycle = own.get('cycle_id')
-    ev = (alert.get('evidence') or {}).get('evidence') or {}
-    own_people = set(own.get('assignee_ids') or []) | ({ev['max_member_id']} if ev.get('max_member_id') else set())
+    own_people = people_of(_signals(alert), own)
     ranked = []
     for a in open_alerts:
         if a['alert_id'] == alert['alert_id'] or a['project_id'] != alert['project_id']:
             continue
         f = facts(a)
-        signal = (a.get('evidence') or {}).get('evidence') or {}
-        people = set(f.get('assignee_ids') or []) | ({signal['max_member_id']} if signal.get('max_member_id') else set())
+        signals = _signals(a)
+        people = people_of(signals, f)
         link = []
         if own_cycle and f.get('cycle_id') == own_cycle:
             link.append('SAME_CYCLE')
         if own_people & people:
             link.append('SHARED_MEMBER')
-        entry = {'rule': a['rule'], 'subject_id': a['subject_id'], 'severity': a.get('severity'),
-                 'title': str(a.get('title') or '')[:120], 'signal': signal, **f, 'link': link}
+        entry = {'rule': signals[0][0], 'subject_id': a['subject_id'], 'severity': a.get('severity'),
+                 'title': str(a.get('title') or '')[:120], 'signal': signals[0][1], **f, 'link': link}
+        if len(signals) > 1:                 # nhóm nhiều rủi ro: các tín hiệu còn lại của cùng đối tượng
+            entry['other_risks'] = [{'rule': rule, 'signal': ev} for rule, ev in signals[1:]]
         if a.get('analysis_status') == 'READY':
             summary = _claim_summary(a.get('analysis'))
             if summary:
@@ -125,10 +140,22 @@ def analysis_request(alert: dict[str, Any]) -> str:
     """Yêu cầu cho Agent nền: TÍN HIỆU của detector + định dạng kết quả. KHÔNG chỉ định công cụ, thứ tự đọc hay lời giải
     theo loại cảnh báo — Agent (cùng lõi LangGraph, READ-only) tự quyết đọc gì, đọc thêm khi thiếu/mâu thuẫn, tự đánh
     giá phương án. Backend chỉ kiểm chứng căn cứ của kết luận (proactive/grounding.py)."""
-    ev = alert.get('evidence') or {}
-    return (f"[Phân tích nền – cảnh báo {alert['rule']}] Detector (quy tắc, không phải kết luận) phát hiện tín hiệu: "
-            f"{_RULE_TEXT.get(alert['rule'], alert['rule'])} (đối tượng {alert['subject_id']}). Dữ kiện detector: "
-            f"{ev.get('evidence')}. Đây chỉ là tín hiệu; dữ liệu có thể đã đổi. Hãy tự xác định cần kiểm chứng và tìm hiểu "
+    risks = alert.get('risks') or []
+    if len(risks) > 1:
+        # Nhóm: nhiều tín hiệu của CÙNG đối tượng → một lượt phân tích tổng hợp (không chỉ định cách xử lý từng loại).
+        signals = '; '.join(f"{r['rule']} – {_RULE_TEXT.get(r['rule'], r['rule'])}: "
+                            f"{(r.get('evidence') or {}).get('evidence')}" for r in risks)
+        head = (f"[Phân tích nền – nhóm cảnh báo {', '.join(r['rule'] for r in risks)}] Detector (quy tắc, không phải "
+                f"kết luận) phát hiện {len(risks)} tín hiệu rủi ro trên CÙNG đối tượng {alert['subject_id']}: "
+                f"{signals}. Hãy phân tích TỔNG HỢP các tín hiệu này (có thể chung nguyên nhân hoặc ảnh hưởng lẫn "
+                'nhau) và đưa MỘT kết luận chung cho đối tượng; phương án cần xử lý các rủi ro còn đúng, không tách '
+                'thành kết luận riêng cho từng tín hiệu. ')
+    else:
+        ev = alert.get('evidence') or {}
+        head = (f"[Phân tích nền – cảnh báo {alert['rule']}] Detector (quy tắc, không phải kết luận) phát hiện tín "
+                f"hiệu: {_RULE_TEXT.get(alert['rule'], alert['rule'])} (đối tượng {alert['subject_id']}). Dữ kiện "
+                f"detector: {ev.get('evidence')}. ")
+    return (head + 'Đây chỉ là tín hiệu; dữ liệu có thể đã đổi. Hãy tự xác định cần kiểm chứng và tìm hiểu '
             'thêm những gì để hiểu nguyên nhân thực tế, tự chọn dữ liệu và công cụ phù hợp, đọc thêm khi bằng chứng chưa đủ '
             'hoặc mâu thuẫn, điều chỉnh hướng phân tích theo kết quả đọc. Sau đó đánh giá các phương án xử lý khả thi cho '
             'tình huống CỤ THỂ này (so sánh lợi ích và rủi ro) và khuyến nghị một phương án. Không tạo đề xuất ghi, không '
@@ -153,7 +180,8 @@ def alert_action_request(alert: dict[str, Any], claim: dict[str, Any], option_in
     phương án được chọn) để người dùng không phải chat lại. Agent tự đọc lại dữ liệu hiện tại và tự quyết bước tiếp —
     không chỉ định công cụ, không có lời giải soạn sẵn theo loại cảnh báo; đề xuất (nếu có) vẫn qua F07 → F06."""
     facts = claim.get('facts') or {}
-    parts = [f"Thực hiện khuyến nghị đã kiểm chứng cho cảnh báo {alert['rule']} ({_RULE_TEXT.get(alert['rule'], alert['rule'])})"
+    what = '; '.join(f"{rule} ({_RULE_TEXT.get(rule, rule)})" for rule in alert_rules(alert))
+    parts = [f"Thực hiện khuyến nghị đã kiểm chứng cho cảnh báo {what}"
              f": «{facts.get('title') or alert.get('title')}» (Work Item/đối tượng {alert['subject_id']}, cảnh báo {alert.get('alert_id') or alert['subject_id']})."]
     options = claim.get('options') or []
     chosen = claim.get('recommended_option') if option_index is None else option_index
@@ -256,7 +284,7 @@ class AgentAnalyzer:
         # Văn bản LLM KHÔNG hiển thị: answer READY dựng từ claim đã xác minh (render).
         basis = state.answer_basis
         backend_staffing = False
-        if basis == 'VERIFIED_OVERDUE_ITEM' and alert['rule'] == 'P01':
+        if basis == 'VERIFIED_OVERDUE_ITEM' and 'P01' in alert_rules(alert):
             claim = {'conclusion': 'REVIEW_DEADLINE', 'work_item_id': alert['subject_id'],
                      'evidence_refs': [alert['subject_id']]}
         elif basis == 'BACKEND_UNVERIFIED_READ':
@@ -364,7 +392,7 @@ class ProactiveService:
         """B2: alert + ngữ cảnh tổng hợp (cảnh báo khác cùng project, dữ kiện snapshot của đối tượng). Chỉ đọc SQLite
         cục bộ; lỗi đọc → phân tích riêng lẻ như trước (không chặn job)."""
         try:
-            others = self.alerts.list_alerts(self.workspace, [alert['project_id']], SYSTEM_ACTOR)
+            others = self.alerts.list_groups(self.workspace, [alert['project_id']], SYSTEM_ACTOR, visibility='ALL')
             related = related_context(alert, others, items)
         except Exception:  # noqa: BLE001 — ngữ cảnh phụ, không làm hỏng job
             logger.warning('proactive related context unavailable', exc_info=False)
@@ -382,7 +410,7 @@ class ProactiveService:
             job = self.alerts.claim_job(self.now(), lease_s=self.lease_s)
             if job is None:
                 break
-            alert = self.alerts.get(job['alert_id'])
+            alert = self.alerts.get_group(job['alert_id'])      # nhóm cảnh báo: mọi rủi ro của cùng đối tượng
             if alert is None or alert['fingerprint'] != job['fingerprint']:
                 self.alerts.record_cost(job, 'SKIPPED', {'cost_complete': True, 'est_cost_total_usd': 0}, self.now())
                 self.alerts.complete_job(job, {'status': 'SKIPPED'}, self.now())
@@ -440,6 +468,8 @@ class ProactiveService:
                     self.trace.job(alert['alert_id'], 'REQUEUED:BASIS_CHANGED_DURING_RUN' if requeued
                                    else 'SUPERSEDED:BASIS_CHANGED_DURING_RUN')
                 continue
+            # Rủi ro (rule → fingerprint) mà lượt phân tích này đã bao quát — để hiển thị / đối chiếu theo từng rủi ro.
+            result['risks'] = {r['rule']: r['fingerprint'] for r in alert.get('risks') or []}
             if result.get('answer_limitations'):
                 logger.info('proactive analysis limited alert=%s rule=%s conclusion=%s limitations=%s',
                             alert['alert_id'][:12], alert['rule'], result.get('conclusion'),

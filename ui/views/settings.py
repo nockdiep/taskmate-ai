@@ -10,6 +10,7 @@ import streamlit as st
 
 from shared.models import SCHEMA_VERSION
 from ui.components import ui_kit as kit
+from ui.components.sidebar import role_label
 from ui.demo_backend import BackendError
 from ui.views import common, layout
 from ui.views import ui_kit as ui
@@ -149,7 +150,8 @@ def _settings_columns(wi, actor) -> None:
         with kit.section_card('Phiên hiện tại', key='settings_session'):
             ui.html(ui.kv([('Actor', ui.esc(actor.display_name)), ('actor_id', ui.esc(actor.actor_id)),
                            ('Dự án', ui.esc(actor.project_name)), ('project_id', ui.esc(actor.project_id)),
-                           ('Vai trò TaskMate', ui.esc(actor.taskmate_role.value)),
+                           ('Vai trò TaskMate', ui.esc(role_label(actor))),
+                           ('Mức phê duyệt nội bộ', ui.esc(actor.taskmate_role.value)),
                            ('Vai trò Plane', ui.esc(actor.plane_role))]))
             with st.popover('ⓘ Trạng thái đăng nhập', icon=':material/info:'):
                 st.markdown('Đăng nhập sandbox là giả lập, không thay thế IdP hay RBAC production.')

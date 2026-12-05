@@ -4,8 +4,9 @@ OFFLINE: Plane MOCK (MockPlaneWriteAdapter + PlaneMockAdapter, snapshot tổng h
 thật. KHÔNG phải bằng chứng tích hợp Plane Live.
 
 Dữ liệu: SBX (roster đủ), DEV (roster đủ: owner + member_4), CHU (KHÔNG có dữ liệu membership → đọc thiếu).
-Danh bạ phiên: owner ∈ SBX+DEV (OWNER) · member_1 ∈ SBX (MEMBER) · member_3 ∈ DEV trong danh bạ nhưng KHÔNG có trong
-roster DEV trên Plane · member_4 ∈ CHU (roster đọc thiếu) · member_2 không có trong danh bạ.
+Danh bạ phiên (phạm vi MVP: chỉ mục OWNER = Project Admin được đăng nhập): owner ∈ SBX+DEV · member_1 ∈ SBX ·
+member_3 ∈ DEV trong danh bạ nhưng KHÔNG có trong roster DEV trên Plane · member_4 ∈ CHU (roster đọc thiếu) ·
+member_2 ∈ SBX với vai trò MEMBER → không đăng nhập (dữ liệu vẫn có trong roster cho phân tích).
 """
 from __future__ import annotations
 
@@ -46,9 +47,10 @@ ACTORS = [
          taskmate_role='OWNER'),
     dict(actor_id='ws-owner-dev', display_name='Owner (DEV)', project_id=DEV, plane_member_id=OWNER_M,
          taskmate_role='OWNER'),
-    dict(actor_id='ws-m1-sbx', display_name='Member 1', project_id=SBX, plane_member_id=M1, taskmate_role='MEMBER'),
-    dict(actor_id='ws-m3-dev', display_name='Member 3', project_id=DEV, plane_member_id=M3, taskmate_role='MEMBER'),
-    dict(actor_id='ws-m4-chu', display_name='Member 4', project_id=CHU, plane_member_id=M4, taskmate_role='MEMBER'),
+    dict(actor_id='ws-m1-sbx', display_name='Member 1', project_id=SBX, plane_member_id=M1, taskmate_role='OWNER'),
+    dict(actor_id='ws-m3-dev', display_name='Member 3', project_id=DEV, plane_member_id=M3, taskmate_role='OWNER'),
+    dict(actor_id='ws-m4-chu', display_name='Member 4', project_id=CHU, plane_member_id=M4, taskmate_role='OWNER'),
+    dict(actor_id='ws-m2-sbx', display_name='Member 2', project_id=SBX, plane_member_id=M2, taskmate_role='MEMBER'),
 ]
 NAMES = {SBX: 'Sandbox', DEV: 'Development', CHU: 'Chuyen de'}
 TITLE_SBX, TITLE_DEV = 'Viết báo cáo kiểm thử UI', 'Viết tài liệu triển khai Dev'
@@ -141,8 +143,9 @@ def _approve(b, token):
 
 def test_login_lists_directory_members_with_plane_full_names(env):
     view = env.backend.list_login_members()
-    assert {m.member_id for m in view.members} == {OWNER_M, M1, M3, M4}      # member_2: không có trong danh bạ
+    assert {m.member_id for m in view.members} == {OWNER_M, M1, M3, M4}      # member_2: MEMBER → không đăng nhập
     assert M2 not in {m.member_id for m in view.members}
+    assert {m.scope for m in view.members} == {'PROJECT_ADMIN'}
     with pytest.raises(BackendError) as e:
         env.backend.login_member(M2)
     assert e.value.error.code == ErrorCode.NOT_FOUND
@@ -153,7 +156,8 @@ def test_login_lists_directory_members_with_plane_full_names(env):
 def test_1_member_in_single_project(env):
     b = env.backend
     view = b.list_my_projects(b.login_member(M1))
-    assert _ids(view) == [SBX] and view.projects[0].taskmate_role == ApproverRole.MEMBER
+    assert _ids(view) == [SBX] and view.projects[0].taskmate_role == ApproverRole.OWNER
+    assert view.projects[0].scope == 'PROJECT_ADMIN'
     assert view.projects[0].name == 'Sandbox' and view.projects[0].plane_role
 
 
@@ -392,8 +396,11 @@ def test_directory_reload_adds_new_project_without_restart_and_fails_closed_on_b
     assert _ids(b.list_my_projects(m4)) == []
     write_directory(env.dir_path, [*ACTORS, dict(actor_id='ws-m4-dev', display_name='Member 4', project_id=DEV,
                                                  plane_member_id=M4, taskmate_role='MEMBER')])
+    assert _ids(b.list_my_projects(m4)) == []                                      # MEMBER: không cấp quyền
+    write_directory(env.dir_path, [*ACTORS, dict(actor_id='ws-m4-dev', display_name='Member 4', project_id=DEV,
+                                                 plane_member_id=M4, taskmate_role='OWNER')])
     assert _ids(b.list_my_projects(m4)) == [DEV]                                   # làm mới → thấy dự án mới
-    assert b.whoami(b.select_project(m4, DEV)).taskmate_role == ApproverRole.MEMBER
+    assert b.whoami(b.select_project(m4, DEV)).taskmate_role == ApproverRole.OWNER
     env.dir_path.write_text('{not json', encoding='utf-8')
     assert env.directory.project_ids() == frozenset() and env.directory.error
     assert env.directory.taskmate_role(session_user_id='ws-owner-sbx', project_id=SBX) is None
@@ -532,7 +539,11 @@ def test_ui_member_login_lands_on_all_projects_dashboard_then_switch_and_return(
     at = st_testing.AppTest.from_file(APP, default_timeout=30).run()
     assert not at.exception
     assert not any(s.label == 'Project' for s in at.selectbox)                     # chỉ chọn member
-    next(s for s in at.selectbox if s.label == 'Thành viên').set_value(OWNER_M).run()
+    picker = next(s for s in at.selectbox if s.label == 'Thành viên')
+    # Nhãn 'Họ tên (Project Admin)' (danh bạ phiên: OWNER nội bộ = Project Admin); giá trị chọn vẫn là member_id.
+    assert picker.options and all(o.endswith(' (Project Admin)') for o in picker.options)
+    assert not any('Member 2' in o for o in picker.options)                        # MEMBER không được đăng nhập
+    picker.set_value(OWNER_M).run()
     _click(at, 'Đăng nhập')
     assert not at.exception and at.session_state[common.MEMBER_TOKEN_KEY]
     assert common.TOKEN_KEY not in at.session_state                                # phạm vi 'Tất cả dự án'

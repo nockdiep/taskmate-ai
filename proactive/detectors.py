@@ -22,6 +22,24 @@ P03_RATIO = 2.0
 P03_MIN_GAP = 3
 _CLOSED = frozenset({'completed', 'cancelled'})
 _OPEN = frozenset({'backlog', 'unstarted', 'started'})
+# Rule có đối tượng là MỘT Work Item → các rủi ro của cùng Work Item được gộp thành một nhóm (một thẻ, một lượt phân
+# tích). Rule khác (P03: cấp dự án) giữ phạm vi riêng.
+WORK_ITEM_RULES = frozenset({'P01', 'P02', 'P07'})
+SEVERITY_RANK = {'HIGH': 0, 'MEDIUM': 1, 'LOW': 2}
+
+
+def group_key(rule: str, subject_id: str) -> str:
+    """Khóa nhóm cảnh báo: mọi rule theo Work Item của cùng Work Item chung một khóa; rule khác giữ khóa riêng."""
+    return f'WI:{subject_id}' if rule in WORK_ITEM_RULES else f'{rule}:{subject_id}'
+
+
+def group_fingerprint(risk_fingerprints: dict[str, str]) -> str:
+    """Fingerprint của nhóm từ fingerprint TỪNG rủi ro (rule → fp). Một rủi ro → chính fingerprint đó (dữ liệu/job/
+    dependency tạo trước khi gộp nhóm vẫn khớp); nhiều rủi ro → hash canonical của các cặp (rule, fp)."""
+    if len(risk_fingerprints) == 1:
+        return next(iter(risk_fingerprints.values()))
+    blob = json.dumps(sorted(risk_fingerprints.items()), ensure_ascii=False)
+    return hashlib.sha256(blob.encode('utf-8')).hexdigest()
 
 
 @dataclass(frozen=True)

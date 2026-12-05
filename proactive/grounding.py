@@ -4,13 +4,14 @@ Agent nền kết thúc câu trả lời bằng MỘT khối JSON có cấu trú
 luận được đối chiếu với dữ liệu Agent đã THỰC SỰ đọc trong run (observed_records, tool_calls, Recommendation F03 đã
 nhận). Nội dung hiển thị do backend dựng từ claim ĐÃ xác minh (render) — văn bản tự do của LLM không bao giờ hiển thị.
 Không gọi LLM, không đọc Plane, không đổi Agent core — chỉ đọc AgentGraphState sau khi run kết thúc.
+Nhóm cảnh báo (nhiều rủi ro của cùng Work Item): kiểm chứng theo các rule của nhóm (alert_rules / risk_evidence).
 
 Kết luận (conclusion):
 - STAFFING_RECOMMENDATION: BẮT BUỘC Recommendation F03 của CHÍNH run này, đúng project, gắn đúng Work Item
   (work_item_ref có → phải khớp; chỉ khi KHÔNG có mới đối chiếu title đã truyền F03, title mơ hồ → abstain), có ít
   nhất một candidate đủ điều kiện KÈM evidence F03 lồng của chính candidate đó, và claim dẫn evidence đó.
 - DUPLICATE_WORK: cả hai Work Item đã đọc, cùng project, khác ID, tiêu đề tương đồng (không cần F03).
-- NO_ACTION_NEEDED: thuộc tính Work Item đã đọc cho thấy điều kiện của rule không còn.
+- NO_ACTION_NEEDED: thuộc tính Work Item đã đọc cho thấy điều kiện của rule không còn (nhóm: của MỌI rủi ro).
 - REVIEW_DEADLINE (P01): đã đọc chi tiết Work Item trong run, còn mở (NOT_COMPLETED) và hạn đã qua.
 - REVIEW_PROGRESS (P07): đã đọc chi tiết Work Item trong run và nó VẪN ở nhóm started (điều kiện "đang làm lâu không
   cập nhật" còn đúng); số ngày lấy từ dữ kiện detector. Khuyến nghị hiển thị là câu cố định do backend dựng.
@@ -31,12 +32,13 @@ from shared.models import BUSINESS_TIMEZONE
 from agent.routing import completion_status_of, due_status
 from typing import Any
 
+from proactive.detectors import WORK_ITEM_RULES
+
 CONCLUSIONS = ('STAFFING_RECOMMENDATION', 'DUPLICATE_WORK', 'OTHER_RECOMMENDATION', 'NO_ACTION_NEEDED', 'REVIEW_DEADLINE',
                'REVIEW_PROGRESS', 'ACTION_PLAN', 'INSUFFICIENT_EVIDENCE')
 PLAN_MAX_OPTIONS = 4
 PLAN_MAX_STEPS = 8
 ABSTAIN = 'INSUFFICIENT_EVIDENCE'
-WORK_ITEM_RULES = frozenset({'P01', 'P02', 'P07'})
 DUPLICATE_MIN_SIMILARITY = 0.6
 _CLOSED = frozenset({'completed', 'cancelled'})
 _BLOCK = re.compile(r'```(?:json)?\s*(\{.*?\})\s*```', re.S)
@@ -111,6 +113,19 @@ class _Run:
         return rec, st.item_recommendation_titles.get(rid)
 
 
+def alert_rules(alert: dict[str, Any]) -> list[str]:
+    """Các rule của cảnh báo / nhóm cảnh báo (nhóm theo Work Item có thể gồm P01, P02, P07)."""
+    return [r['rule'] for r in alert.get('risks') or [] if r.get('rule')] or [alert['rule']]
+
+
+def risk_evidence(alert: dict[str, Any], rule: str) -> dict[str, Any]:
+    """Dữ kiện detector của ĐÚNG rủi ro `rule` trong cảnh báo / nhóm (không có → {})."""
+    for r in alert.get('risks') or []:
+        if r.get('rule') == rule:
+            return (r.get('evidence') or {}).get('evidence') or {}
+    return ((alert.get('evidence') or {}).get('evidence') or {}) if alert.get('rule') == rule else {}
+
+
 def _facts(record: Any | None) -> dict[str, Any] | None:
     if record is None:
         return None
@@ -137,6 +152,7 @@ def verify(alert: dict[str, Any], state: Any, claim: dict[str, Any], *,
     backend_staffing=True: claim do backend dựng từ answer_recommendation_id (Agent core đã thay văn bản LLM bằng tóm
     tắt F03) — không chọn một người; giữ các candidate có evidence F03."""
     run = _Run(state, alert['project_id'])
+    rules = alert_rules(alert)
     conclusion = claim.get('conclusion')
     if conclusion not in CONCLUSIONS:
         return None, [], ['UNKNOWN_CONCLUSION']
@@ -247,7 +263,7 @@ def verify(alert: dict[str, Any], state: Any, claim: dict[str, Any], *,
         detail = any(c.run_id == state.run_id and c.call_id == target.call_id
                      and c.tool_contract == 'get_work_item' and c.status == 'SUCCESS' and c.complete
                      for c in state.tool_calls)
-        if (alert['rule'] != 'P01' or wid not in refs or not detail
+        if ('P01' not in rules or wid not in refs or not detail
                 or completion_status_of(target.attrs.get('state_group')) != 'NOT_COMPLETED'
                 or due_status(target.attrs.get('due_date'), target.observed_at.astimezone(BUSINESS_TIMEZONE).date())
                 != 'DATE_PASSED'):
@@ -256,15 +272,15 @@ def verify(alert: dict[str, Any], state: Any, claim: dict[str, Any], *,
         detail = any(c.run_id == state.run_id and c.call_id == target.call_id
                      and c.tool_contract == 'get_work_item' and c.status == 'SUCCESS' and c.complete
                      for c in state.tool_calls)
-        if (alert['rule'] != 'P07' or wid not in refs or not detail
+        if ('P07' not in rules or wid not in refs or not detail
                 or (target.attrs.get('state_group') or '').lower() != 'started'):
             return None, [], ['PROGRESS_NOT_VERIFIED']
-        ev = (alert.get('evidence') or {}).get('evidence') or {}
+        ev = risk_evidence(alert, 'P07')
         age = ev.get('age_days')
         out.update(age_days=age if isinstance(age, int) else None,
                    last_update=ev.get('updated_at') if isinstance(ev.get('updated_at'), str) else None)
     elif conclusion == 'NO_ACTION_NEEDED':
-        if not _condition_cleared(alert['rule'], target.attrs):
+        if not all(_condition_cleared(rule, target.attrs) for rule in rules):   # nhóm: MỌI rủi ro đã hết
             return None, [], ['CONDITION_NOT_CLEARED']
 
     if [r for r in refs if r not in allowed]:
@@ -463,4 +479,4 @@ def render(claim: dict[str, Any]) -> str:
     return f"{head}\nĐiều kiện cảnh báo không còn theo dữ liệu đã đọc; không cần can thiệp."   # NO_ACTION_NEEDED
 
 
-__all__ = ['CONCLUSIONS', 'parse_analysis', 'verify', 'render', 'title_similarity']
+__all__ = ['CONCLUSIONS', 'parse_analysis', 'verify', 'render', 'title_similarity', 'alert_rules', 'risk_evidence']

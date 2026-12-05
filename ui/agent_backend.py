@@ -124,6 +124,7 @@ class AgentActor:
     project_id: str
     plane_member_id: str
     taskmate_role: ApproverRole
+    scope: str = 'PROJECT_ADMIN'      # CHỈ HIỂN THỊ: 'WORKSPACE_OWNER' | 'PROJECT_ADMIN' (quyền = taskmate_role)
 
 
 @dataclass
@@ -440,13 +441,18 @@ class AgentBackend:
         pids = sorted(directory.project_ids())
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix='login-list') as pool:
             rosters = dict(zip(pids, pool.map(self._roster_or_none, pids)))
+        plane_dir = isinstance(directory, PlaneRoleDirectory)
+        owners = directory.workspace_owners() if plane_dir else frozenset()
         # Gợi ý THỨ TỰ cho đăng nhập: dự án có thành viên với vai trò TaskMate trong roster đầy đủ vừa đọc. Không cấp
         # quyền — login_member vẫn đọc roster mới.
         hints: dict[str, list[str]] = {}
+        scopes: dict[str, set[str]] = {}
         for pid, roster in rosters.items():
             for mid, m in (roster or {}).items():
-                if taskmate_role_from_plane(m) is not None:
+                scope = directory.scope_of(m, owners=owners) if plane_dir else None
+                if scope is not None:
                     hints.setdefault(mid, []).append(pid)
+                    scopes.setdefault(mid, set()).add(scope)
         now = _time.monotonic()
         with self._lock:
             store = self.__dict__.setdefault('_login_hints', {})
@@ -457,11 +463,23 @@ class AgentBackend:
             for mid, m in (roster or {}).items():
                 names.setdefault(mid, m.full_name or m.preferred_name)
         verified = all(r is not None for r in rosters.values())
+        # Nhãn vai trò hiển thị: vai trò cao nhất của thành viên theo role mapping hiện có (roster Plane đã đọc ở trên
+        # hoặc danh bạ phiên). Một người có thể là Owner ở dự án này, Member ở dự án khác → hiển thị mức cao nhất.
+        # Phạm vi MVP: chỉ Workspace Owner / Project Admin xuất hiện (Member/Guest không đăng nhập).
+        roles: dict[str, set[ApproverRole]] = {}
+        if plane_dir:
+            roles = {mid: {ApproverRole.OWNER} for mid in scopes}
+        else:
+            for a in directory.managers():
+                roles.setdefault(a.plane_member_id, set()).add(a.taskmate_role)
+                scopes.setdefault(a.plane_member_id, set()).add(a.scope)
         options = []
-        for mid, fallback in directory.login_members(rosters).items():
+        logins = directory.login_members(rosters, owners=owners) if plane_dir else directory.login_members(rosters)
+        for mid, fallback in logins.items():
             if mid not in names:
                 verified = False
-            options.append(MemberOption(mid, names.get(mid) or fallback))
+            options.append(MemberOption(mid, names.get(mid) or fallback, _display_role(roles.get(mid)),
+                                        _display_scope(scopes.get(mid))))
         return MemberLoginView(members=sorted(options, key=lambda m: m.full_name.casefold()),
                                names_verified=verified and directory.error is None,
                                source='plane' if isinstance(directory, PlaneRoleDirectory) else 'directory',
@@ -486,7 +504,7 @@ class AgentBackend:
         if not isinstance(directory, PlaneRoleDirectory):
             option = next((m for m in self.list_login_members().members if m.member_id == member_id), None)
             if option is None:
-                raise BackendError(ErrorCode.NOT_FOUND, 'Không tìm thấy thành viên trong danh tính được phép.')
+                raise BackendError(ErrorCode.NOT_FOUND, LOGIN_SCOPE_MESSAGE)
             return self._members.create(member_id, option.full_name)
 
         t0 = _time.monotonic()
@@ -520,7 +538,7 @@ class AgentBackend:
                 return None
             snaps[pid] = snap
             member = roster.get(member_id)
-            return member if taskmate_role_from_plane(member) is not None else None
+            return member if directory.role_of(member) is not None else None
 
         granted = None
         used: set[str] = set()
@@ -562,7 +580,7 @@ class AgentBackend:
             raise BackendError(ErrorCode.PAGINATION_INCOMPLETE,
                                'Chưa xác minh được danh tính từ Plane. ' + login_failure_message(worst),
                                details=_failure_details(worst))
-        raise BackendError(ErrorCode.NOT_FOUND, 'Không tìm thấy thành viên trong danh tính được phép.')
+        raise BackendError(ErrorCode.NOT_FOUND, LOGIN_SCOPE_MESSAGE)
 
     def _take_login_handoff(self, member_token: str | None) -> dict[str, PlaneReadSnapshotBridge] | None:
         import time as _time
@@ -619,6 +637,7 @@ class AgentBackend:
         rec = self._members.get(member_token)
         if rec is not None:
             (getattr(self, '_verified_scopes', None) or {}).pop(rec.member_id, None)
+            (getattr(self, '_owner_scopes', None) or {}).pop(rec.member_id, None)
             with self._lock:
                 self.__dict__.get('_served_alerts', {}).pop(rec.session_id, None)
         self._members.revoke(member_token)
@@ -645,8 +664,9 @@ class AgentBackend:
                 unverified.append(MyProject(pid, name, known.taskmate_role if known else ApproverRole.MEMBER,
                                             note='Chưa đọc đủ danh sách thành viên trên Plane.'))
             elif status == 'OK':
-                ok.append(MyProject(pid, name, entry.taskmate_role, plane_role=member.role))
-        self._remember_scope(rec.member_id, {p.project_id: p.name for p in ok})
+                ok.append(MyProject(pid, name, entry.taskmate_role, plane_role=member.role, scope=entry.scope))
+        self._remember_scope(rec.member_id, {p.project_id: p.name for p in ok},
+                             owner_pids={p.project_id for p in ok if p.scope == SCOPE_WORKSPACE_OWNER})
         return MyProjectsView(member=MemberOption(rec.member_id, rec.full_name),
                               projects=sorted(ok, key=lambda p: p.name.casefold()), unverified=unverified,
                               names_complete=names_complete, directory_error=directory.error)
@@ -692,7 +712,7 @@ class AgentBackend:
         ctx = ActorContext(actor_id=entry.actor_id, display_name=rec.full_name, project_id=project_id,
                            project_name=name or self._project_name(project_id),
                            plane_member_id=rec.member_id, taskmate_role=entry.taskmate_role,
-                           plane_role=member.role or 'unknown')
+                           plane_role=member.role or 'unknown', scope=entry.scope)
         with self._lock:
             old = rec.project_tokens.get(project_id)
         current = self._sessions.get(old) if old else None
@@ -781,7 +801,7 @@ class AgentBackend:
                 ctx = ActorContext(actor_id=entry.actor_id, display_name=rec.full_name, project_id=pid,
                                    project_name=plane_names.get(pid) or self._project_name(pid),
                                    plane_member_id=rec.member_id, taskmate_role=entry.taskmate_role,
-                                   plane_role=member.role or 'unknown')
+                                   plane_role=member.role or 'unknown', scope=entry.scope)
                 # Quyền đã xác minh bằng roster LIVE (snap); dữ liệu hiển thị đọc qua cache nếu bật (V3.2 §6).
                 # Snapshot nhận từ lần đăng nhập mang deadline của lần đăng nhập: chỉ dùng lại ROSTER; Work Item đọc bằng
                 # bridge mới (ngân sách riêng của overview).
@@ -804,9 +824,11 @@ class AgentBackend:
             if status != 'OK':
                 continue
             entries.append(ProjectOverviewEntry(
-                project=MyProject(pid, name, entry.taskmate_role, plane_role=member.role),
+                project=MyProject(pid, name, entry.taskmate_role, plane_role=member.role, scope=entry.scope),
                 view=view, pending_reviews=self._pending_count_for_project(pid)))   # SQLite/checkpoint: tuần tự
-        self._remember_scope(rec.member_id, {e.project.project_id: e.project.name for e in entries})
+        self._remember_scope(rec.member_id, {e.project.project_id: e.project.name for e in entries},
+                             owner_pids={e.project.project_id for e in entries
+                                         if e.project.scope == SCOPE_WORKSPACE_OWNER})
         self._log_login('overview', rec.member_id, t0, projects=len(pids), reused=len(_snapshots or {}),
                         unverified=len(unverified))
         return WorkspaceOverview(member=MemberOption(rec.member_id, rec.full_name), entries=entries,
@@ -1207,7 +1229,9 @@ class AgentBackend:
     def _snapshot(self, actor: ActorContext) -> PlaneReadSnapshotBridge:
         """Bản đọc Plane cho MỘT lần dựng trang (bridge tự cache theo instance, không sống qua lần dựng sau)."""
         snapshot = PlaneReadSnapshotBridge(self.runtime.plane, actor.project_id)
-        if self.plane_live:
+        # Workspace mode: MỌI lần dựng trang / gọi backend bằng token dự án đều xác minh lại quyền (roster mới + phạm vi
+        # MVP), kể cả Plane MOCK — token cũ không giữ quyền sau khi bị thu hồi / hạ xuống Member.
+        if self.plane_live or self._directory is not None:
             roster = self._roster_or_none(actor.project_id, snapshot)
             if roster is None:
                 raise BackendError(ErrorCode.PAGINATION_INCOMPLETE, 'Chưa xác minh được quyền đọc dự án.')
@@ -1343,7 +1367,8 @@ class AgentBackend:
 
     def get_result_view(self, token: str | None) -> ResultView:
         actor, _, _ = self._ctx(token)
-        return self._result_view(actor, self._snapshot(actor))
+        snap = self._snapshot(actor)
+        return self._result_view(actor, snap, display=self._cache_bridge(actor.project_id))
 
     def _result_view(
         self,
@@ -1428,13 +1453,20 @@ class AgentBackend:
             scope = dict(hit[1])
             scope.pop(project_id, None)
             self._verified_scopes[member_id] = (hit[0], scope)
+        owners = getattr(self, '_owner_scopes', None) or {}
+        if project_id in owners.get(member_id, frozenset()):
+            owners[member_id] = owners[member_id] - {project_id}
 
-    def _remember_scope(self, member_id: str, scope: dict[str, str]) -> None:
+    def _remember_scope(self, member_id: str, scope: dict[str, str], *, owner_pids: set[str] | None = None) -> None:
         import time as _time
         cache = getattr(self, '_verified_scopes', None)
         if cache is None:
             cache = self._verified_scopes = {}
         cache[member_id] = (_time.monotonic(), dict(scope))
+        owners = getattr(self, '_owner_scopes', None)   # dự án lần kiểm LIVE gần nhất xác nhận là phạm vi Workspace
+        if owners is None:                              # Owner — chỉ cho _synced_access (chỉ có thể BỚT quyền)
+            owners = self._owner_scopes = {}
+        owners[member_id] = frozenset(owner_pids or ())
 
     def _alert_scope(self, member_token: str | None, *, for_view: bool = False) -> tuple[Any, dict[str, str]]:
         """Phạm vi cảnh báo = dự án member có quyền theo roster Plane đọc LIVE (cache dữ liệu không cấp quyền).
@@ -1454,72 +1486,86 @@ class AgentBackend:
         view = self.list_my_projects(member_token)
         return rec, {p.project_id: p.name for p in view.projects}
 
-    def list_alerts(self, member_token: str | None, *, project_id: str | None = None, rule: str | None = None,
-                    severity: str | None = None, include_dismissed: bool = False) -> dict[str, Any]:
+    def list_alerts(self, member_token: str | None, *, project_id: str | None = None,
+                    visibility: str = 'ALL') -> dict[str, Any]:
+        """NHÓM cảnh báo (một Work Item = một nhóm gồm các rủi ro P01/P02/P07; P03 nhóm riêng) trong phạm vi dự án mà
+        member có quyền theo roster Plane đọc LIVE (_alert_scope). Mặc định trả cả nhóm đang ẩn (cờ 'hidden') để UI lọc
+        Đang hiển thị / Đã ẩn / Tất cả tại chỗ. Phạm vi đã kiểm ở lần này được ghi nhớ cho alert_activity."""
         rec, scope = self._alert_scope(member_token, for_view=True)
         pids = [project_id] if project_id else list(scope)
         pids = [p for p in pids if p in scope]
-        rows = self.v3.alerts.list_alerts(self.v3.workspace, pids, rec.member_id, rule=rule, severity=severity,
-                                          include_dismissed=include_dismissed)
+        rows = self._decorate_groups(self.v3.alerts.list_groups(self.v3.workspace, pids, rec.member_id,
+                                                                visibility=visibility), scope)
+        with self._lock:                 # phạm vi đã kiểm quyền LIVE ở lần tải này → alert_activity chỉ trả trạng thái của nó
+            self.__dict__.setdefault('_served_alerts', {})[rec.session_id] = (
+                frozenset(r['alert_id'] for r in rows), dict(scope))
+        return {'alerts': rows, 'projects': scope, 'last_sync_at': self._last_sync_at(frozenset(scope))}
+
+    def _decorate_groups(self, rows: list[dict[str, Any]], scope: dict[str, str]) -> list[dict[str, Any]]:
+        """Thêm tên dự án, tên thành viên (snapshot đã đồng bộ), thời điểm dữ liệu và job phân tích hiện hành."""
         now = datetime.now(timezone.utc)
         projects = {r['project_id'] for r in rows}
         names = {p: self._snapshot_member_names(p) for p in projects}
-        heads = {p: self.v3.sync_store.snapshot_info(self.v3.workspace, p) for p in projects} if self.v3.sync_store else {}
+        store = getattr(self.v3, 'sync_store', None)
+        heads = {p: store.snapshot_info(self.v3.workspace, p) for p in projects} if store else {}
         for r in rows:
             r['project_name'] = scope.get(r['project_id'], r['project_id'])
             r['member_names'] = names.get(r['project_id'], {})
             info = heads.get(r['project_id'])
             r['snapshot_as_of'] = info['observed_at'] if info else None
             r['analysis_job'] = self._alert_job(r, now)
-        with self._lock:                 # phạm vi đã kiểm quyền LIVE ở lần tải này → alert_activity chỉ trả trạng thái của nó
-            self.__dict__.setdefault('_served_alerts', {})[rec.session_id] = (
-                frozenset(r['alert_id'] for r in rows), frozenset(scope))
-        return {'alerts': rows, 'projects': scope}
+        return rows
 
     def alert_activity(self, member_token: str | None, *, alert_ids: list[str] | None = None) -> dict[str, Any]:
-        """READ-ONLY, CHỈ store nội bộ (SQLite kho cảnh báo / kho đồng bộ) và trạng thái thread worker trong process —
-        KHÔNG đọc Plane, KHÔNG gọi LLM (để UI tự cập nhật mỗi vài giây).
+        """READ-ONLY, CHỈ store nội bộ (SQLite kho cảnh báo / kho đồng bộ) — KHÔNG đọc Plane, KHÔNG gọi LLM (để UI tự cập
+        nhật mỗi vài giây).
 
-        Phạm vi: chỉ các cảnh báo / dự án mà list_alerts đã trả cho member này ở lần tải gần nhất (lần đó đã kiểm quyền
-        live). Nội dung phân tích (đã kiểm chứng) chỉ trả cho dự án mà roster ĐÃ ĐỒNG BỘ vẫn cho member vai trò TaskMate;
-        roster đồng bộ cho thấy bị loại → không trả gì cho dự án đó; chưa có snapshot → chỉ mã trạng thái."""
+        Phạm vi: chỉ các dự án mà list_alerts đã kiểm quyền LIVE cho phiên này ở lần tải gần nhất; roster ĐÃ ĐỒNG BỘ chỉ
+        có thể BỚT quyền (bị loại → dự án nằm trong revoked_projects, không trả gì của dự án đó).
+        - 'groups' (chỉ khi alert_ids=None): danh sách nhóm cảnh báo hiện hành (nội dung đã kiểm chứng) của các dự án
+          'content_projects' — roster đồng bộ vẫn cho member vai trò TaskMate → UI tự cập nhật danh sách (nhóm mới /
+          đã đóng) mà không cần tải lại.
+        - 'alerts': trạng thái của các nhóm đã trả ở lần tải gần nhất (dự án chưa có snapshot roster → chỉ mã trạng thái).
+        - 'analyzing': nhóm Agent nền ĐANG thực sự phân tích (job RUNNING còn lease) trong phạm vi — kèm tên công việc.
+        - 'last_sync_at': lần đồng bộ thành công gần nhất của các dự án trong phạm vi."""
         rec = self._member(member_token)
         if not self.alerts_enabled:
             raise BackendError(ErrorCode.FORBIDDEN, 'Tính năng cảnh báo chưa bật (TASKMATE_PROACTIVE_ENABLED).')
         with self._lock:
-            served_ids, served_projects = self.__dict__.get('_served_alerts', {}).get(rec.session_id,
-                                                                                      (frozenset(), frozenset()))
+            served_ids, served_scope = self.__dict__.get('_served_alerts', {}).get(rec.session_id, (frozenset(), {}))
+        served_projects = frozenset(served_scope)
         ids = [a for a in (alert_ids if alert_ids is not None else served_ids) if a in served_ids]
         now = datetime.now(timezone.utc)
         access = {pid: self._synced_access(rec.member_id, pid) for pid in served_projects}
+        allowed = frozenset(pid for pid in served_projects if access.get(pid) != 'REVOKED')
+        verified = sorted(pid for pid in served_projects if access.get(pid) == 'OK')
         alerts: dict[str, dict[str, Any]] = {}
-        counts = {'queued': 0, 'running': 0, 'analyzed': 0, 'failed': 0, 'unscheduled': 0}
         for aid in ids:
-            row = self.v3.alerts.get(aid)
+            row = self.v3.alerts.get_group(aid)
             if row is not None and access.get(row['project_id']) == 'REVOKED':
                 continue                 # roster đồng bộ mới nhất không còn quyền: không trả gì (UI yêu cầu tải lại)
             if row is None or row['status'] != 'OPEN':
                 alerts[aid] = {'analysis_status': None, 'open': False, 'job': None}
                 continue
-            job = self._alert_job(row, now)
-            status = row['analysis_status']
-            alerts[aid] = {'analysis_status': status, 'open': True, 'job': job,
+            alerts[aid] = {'analysis_status': row['analysis_status'], 'open': True, 'job': self._alert_job(row, now),
                            'updated_at': row.get('updated_at')}
             if access.get(row['project_id']) == 'OK':
                 alerts[aid]['analysis'] = row.get('analysis')     # nội dung (đã kiểm chứng) để thẻ tự hiển thị
-            if job and job.get('running'):
-                counts['running'] += 1
-            elif job and job['state'] in ('QUEUED', 'RETRY_WAIT') and status in ('PENDING', 'STALE'):
-                counts['queued'] += 1
-            elif status == 'READY':
-                counts['analyzed'] += 1
-            elif status == 'FAILED':
-                counts['failed'] += 1
-            elif status in ('PENDING', 'STALE'):
-                counts['unscheduled'] += 1
-        allowed = frozenset(pid for pid in served_projects if access.get(pid) != 'REVOKED')
-        return {'at': now, 'alerts': alerts, 'counts': counts, 'sync': self._sync_activity(allowed, now),
-                'agent': self._agent_activity(frozenset(alerts), now),
+        groups = None
+        if alert_ids is None:
+            groups = self._decorate_groups(self.v3.alerts.list_groups(self.v3.workspace, verified, rec.member_id,
+                                                                      visibility='ALL'), served_scope)
+        rows = _read_only_rows(self.v3.alerts.path, "SELECT alert_id, last_analysis_started_at FROM analysis_jobs WHERE "
+                               "state='RUNNING' AND lease_until>?", (now.isoformat(),))
+        analyzing = []
+        for gid, started in rows:
+            group = self.v3.alerts.get_group(gid)
+            if group is not None and group['status'] == 'OPEN' and group['project_id'] in allowed:
+                title = group.get('title') if access[group['project_id']] == 'OK' else None
+                analyzing.append({'alert_id': gid, 'project_id': group['project_id'], 'title': title,
+                                  'started_at': _parse_dt(started)})
+        return {'at': now, 'alerts': alerts, 'groups': groups, 'content_projects': verified, 'analyzing': analyzing,
+                'last_sync_at': self._last_sync_at(allowed),
                 'revoked_projects': sorted(p for p, v in access.items() if v == 'REVOKED')}
 
     def _synced_access(self, member_id: str, project_id: str) -> str:
@@ -1539,62 +1585,20 @@ class AgentBackend:
         if row is None:
             return 'REVOKED'
         from types import SimpleNamespace
-        return 'OK' if taskmate_role_from_plane(SimpleNamespace(**row)) is not None else 'REVOKED'
+        owner_ok = project_id in (getattr(self, '_owner_scopes', None) or {}).get(member_id, frozenset())
+        # Workspace Owner: chỉ khi lần kiểm LIVE gần nhất đã xác nhận (roster đồng bộ không mang vai trò workspace).
+        ok = taskmate_role_from_plane(SimpleNamespace(**row), workspace_owner=owner_ok) is not None
+        return 'OK' if ok else 'REVOKED'
 
-    def _sync_activity(self, project_ids: frozenset[str], now: datetime) -> dict[str, Any]:
-        """Trạng thái THẬT của Sync: thread worker còn chạy, head đồng bộ từng dự án (lần thành công gần nhất, lỗi,
-        backoff) và lần kế tiếp DỰ KIẾN theo chính cấu hình chu kỳ của SyncService (poll_s / full_reconcile_s /
-        next_attempt_at). Không suy đoán khi runtime không có dữ liệu."""
-        from datetime import timedelta
+    def _last_sync_at(self, project_ids: frozenset[str]) -> datetime | None:
+        """Lần đồng bộ Plane thành công gần nhất (head của Sync) trong các dự án được phép; chưa có → None."""
         store = getattr(self.v3, 'sync_store', None)
-        worker = getattr(self.v3, 'sync_worker', None)
-        service = getattr(self.v3, 'sync_service', None)
-        thread = getattr(worker, '_thread', None)
-        alive = bool(thread is not None and thread.is_alive())
-        out: dict[str, Any] = {'enabled': worker is not None, 'running': alive,
-                               'tick_s': getattr(worker, 'tick_s', None), 'projects': {}}
         if store is None:
-            return out
-        staging = _read_only_rows(store.path, "SELECT project_id, started_at FROM sync_generations WHERE workspace=? "
-                                  "AND status='STAGING'", (self.v3.workspace,))
-        in_progress = {r[0]: r[1] for r in staging}
-        poll_s = getattr(service, 'poll_s', None)
-        full_s = getattr(service, 'full_reconcile_s', None)
-        for pid in sorted(project_ids):
-            head = store.head(self.v3.workspace, pid) or {}
-            last = _parse_dt(head.get('last_success_at'))
-            backoff = _parse_dt(head.get('next_attempt_at'))
-            nxt = None
-            if alive and poll_s is not None and full_s is not None and last is not None:
-                last_full = _parse_dt(head.get('last_full_at')) or last
-                nxt = min(last + timedelta(seconds=poll_s), last_full + timedelta(seconds=full_s))
-                if backoff is not None:
-                    nxt = max(nxt, backoff)
-            elif alive and backoff is not None:
-                nxt = backoff
-            out['projects'][pid] = {
-                'last_success_at': last, 'last_attempt_at': _parse_dt(head.get('last_attempt_at')),
-                'next_expected_at': nxt, 'in_progress_since': _parse_dt(in_progress.get(pid)),
-                'failures': head.get('failures') or 0, 'last_error_code': head.get('last_error_code')}
-        return out
-
-    def _agent_activity(self, served_ids: frozenset[str], now: datetime) -> dict[str, Any]:
-        """Trạng thái THẬT của Agent nền: thread worker, chế độ tự động, có LLM nền không, job đang chạy (lease còn
-        hiệu lực) — ID cảnh báo chỉ trả khi thuộc phạm vi đã trả cho member; ngoài phạm vi chỉ đếm."""
-        worker = getattr(self.v3, 'proactive_worker', None)
-        service = getattr(self.v3, 'proactive', None)
-        thread = getattr(worker, '_thread', None)
-        store = self.v3.alerts
-        rows = _read_only_rows(store.path, "SELECT alert_id, last_analysis_started_at FROM analysis_jobs WHERE "
-                               "state='RUNNING' AND lease_until>?", (now.isoformat(),))
-        running = [{'alert_id': r[0], 'started_at': _parse_dt(r[1])} for r in rows if r[0] in served_ids]
-        metrics = dict(getattr(service, 'metrics', None) or {})
-        return {'enabled': worker is not None, 'running': bool(thread is not None and thread.is_alive()),
-                'tick_s': getattr(worker, 'tick_s', None), 'auto_analyze': getattr(store, 'auto_analyze', True),
-                'llm_configured': getattr(service, 'analyzer', None) is not None,
-                'analyzing': running, 'analyzing_outside_scope': len(rows) - len(running),
-                'jobs_done': metrics.get('jobs_done'), 'jobs_failed': metrics.get('jobs_failed'),
-                'deferred_busy': metrics.get('deferred_busy')}
+            return None
+        lasts = [_parse_dt((store.head(self.v3.workspace, pid) or {}).get('last_success_at'))
+                 for pid in sorted(project_ids)]
+        lasts = [t for t in lasts if t is not None]
+        return max(lasts) if lasts else None
 
     def _snapshot_member_names(self, project_id: str) -> dict[str, str]:
         """Tên HIỂN THỊ của thành viên (member_id → tên) từ snapshot đã đồng bộ (cache V3) — chỉ để thay UUID trên
@@ -1628,7 +1632,7 @@ class AgentBackend:
         self._member(member_token)
         if not self.alerts_enabled:
             raise BackendError(ErrorCode.FORBIDDEN, 'Tính năng cảnh báo chưa bật.')
-        alert = self.v3.alerts.get(alert_id)
+        alert = self.v3.alerts.get_group(alert_id)          # nhóm cảnh báo (id nhóm hoặc id một rủi ro trong nhóm)
         if alert is None or alert['workspace'] != self.v3.workspace or alert['status'] != 'OPEN':
             raise BackendError(ErrorCode.NOT_FOUND, 'Không tìm thấy cảnh báo trong phạm vi của bạn.')
         verified = self._verify_project(member_token, alert['project_id'])
@@ -1638,11 +1642,17 @@ class AgentBackend:
         (rec, _, _, _), alert = self._scoped_alert(member_token, alert_id)
         self.v3.alerts.mark(alert['alert_id'], rec.member_id, datetime.now(timezone.utc), dismiss=dismiss)
 
+    def hide_alert(self, member_token: str | None, alert_id: str, *, hidden: bool) -> None:
+        """Ẩn / bỏ ẩn nhóm cảnh báo CHO RIÊNG member (quyền kiểm live). Không đóng rủi ro, không ảnh hưởng người khác;
+        nhóm tự hiện lại khi có rủi ro mới hoặc nghiêm trọng hơn (AlertStore.set_hidden)."""
+        (rec, _, _, _), alert = self._scoped_alert(member_token, alert_id)
+        self.v3.alerts.set_hidden(alert['alert_id'], rec.member_id, datetime.now(timezone.utc), hidden=hidden)
+
     def reanalyze_alert(self, member_token: str | None, alert_id: str) -> dict[str, Any]:
         """Yêu cầu Agent nền phân tích lại MỘT cảnh báo (quyền kiểm tra live). Có kiểm soát ở AlertStore: một cảnh báo,
         khoảng tối thiểu giữa hai lần, giới hạn hàng chờ — không gọi LLM ngay trong request UI."""
         _, alert = self._scoped_alert(member_token, alert_id)
-        ok, code, at = self.v3.alerts.request_reanalysis(alert_id, datetime.now(timezone.utc))
+        ok, code, at = self.v3.alerts.request_reanalysis(alert['alert_id'], datetime.now(timezone.utc))
         return {'queued': ok, 'code': code, 'next_allowed_at': at}
 
     def act_on_alert(self, member_token: str | None, alert_id: str, option_index: int | None = None,
@@ -1656,8 +1666,10 @@ class AgentBackend:
         - Không có thay đổi cụ thể → hội thoại mới: Agent đọc lại dữ liệu và tự quyết lập đề xuất.
         → {'token', 'outcome': 'REVIEW' | 'CHAT' | 'BLOCKED', 'message'}."""
         started = time.monotonic()
+        alerts = getattr(self.v3, 'alerts', None)
+        key = (alerts.group_id_of(alert_id) if alerts is not None else None) or alert_id   # khóa theo NHÓM cảnh báo
         with self._lock:
-            lock = self._alert_action_locks.setdefault(alert_id, threading.Lock())
+            lock = self._alert_action_locks.setdefault(key, threading.Lock())
         try:
             with lock:
                 return self._act_on_alert(member_token, alert_id, option_index, member_id)
@@ -1680,6 +1692,7 @@ class AgentBackend:
         token = self._project_session(rec, alert['project_id'], entry, member)
         from proactive.service import alert_action_request
         prompt = None if change else alert_action_request(alert, claim, option_index, member_id)
+        alert_id = alert['alert_id']                       # id nhóm: mọi đường vào cùng nhóm chống trùng đề xuất
         source = f"alert:{alert_id}"
         self._refresh_review_store()
         for _, prior in self._project_threads(alert['project_id']):
@@ -1775,7 +1788,7 @@ class AgentBackend:
         self._ensure_conversation(actor, ui)
         title = {'ASSIGN': 'Đề xuất phân công', 'UPDATE_WORK_ITEM': 'Đề xuất cập nhật công việc'}.get(
             action.operation.value, 'Đề xuất')
-        text = f"{title} từ cảnh báo {alert['rule']}: {alert.get('title')}"
+        text = f"{title} từ cảnh báo {', '.join(alert.get('rules') or [alert['rule']])}: {alert.get('title')}"
         self._begin_turn(ui, text)
         try:
             thread_id = f'ui-{uuid.uuid4().hex}'
@@ -1801,16 +1814,18 @@ class AgentBackend:
         (rec, entry, member, _), alert = self._scoped_alert(member_token, alert_id)
         token = self._project_session(rec, alert['project_id'], entry, member)
         self.create_conversation(token)
-        refs = ', '.join((alert.get('evidence') or {}).get('refs', [])[:10])
+        refs = ', '.join(dict.fromkeys(ref for r in alert.get('risks') or [{'evidence': alert.get('evidence')}]
+                                       for ref in ((r.get('evidence') or {}).get('refs') or [])[:10]))
         stale = ' Phân tích nền đã lỗi thời so với dữ liệu mới — hãy đối chiếu lại.' if alert['analysis_status'] == 'STALE' else ''
-        text = (f"Xử lý cảnh báo {alert['rule']}: {alert['title']} (đối tượng {alert['subject_id']}, "
+        rules = ', '.join(alert.get('rules') or [alert['rule']])
+        text = (f"Xử lý cảnh báo {rules}: {alert['title']} (đối tượng {alert['subject_id']}, "
                 f"alert {alert['alert_id'][:12]}, fingerprint "
                 f"{alert['fingerprint'][:12]}, bằng chứng: {refs}).{stale} Hãy đọc lại dữ liệu hiện tại, cho biết cảnh "
                 'báo còn đúng không và đề xuất hướng xử lý.')
-        if alert['rule'] == 'P01':
+        if 'P01' in (alert.get('rules') or [alert['rule']]):
             text += ' Đối chiếu chi tiết hiện tại của đúng Work Item này, gồm due_date và state_group.'
         self.send_chat(token, text)
-        self.v3.alerts.mark(alert_id, rec.member_id, datetime.now(timezone.utc), dismiss=False)   # N1: sau khi thành công
+        self.v3.alerts.mark(alert['alert_id'], rec.member_id, datetime.now(timezone.utc), dismiss=False)   # N1
         return token
     def _workspace_dashboard_view(
         self,
@@ -2119,12 +2134,17 @@ class ActorDirectory:
         """Phạm vi project của deployment = mọi project có actor trong danh bạ (đọc lại mỗi lần gọi)."""
         return frozenset(a.project_id for a in self.actors())
 
+    def managers(self) -> list[AgentActor]:
+        """Phạm vi MVP: chỉ mục danh bạ có vai trò được đăng nhập (OWNER nội bộ = Project Admin của dự án đó).
+        Mục MEMBER / AUTHORIZED_ROLE vẫn nằm trong project_ids() (dữ liệu cho phân tích) nhưng không cấp quyền."""
+        return [a for a in self.actors() if a.taskmate_role in LOGIN_ROLES]
+
     def projects_of_member(self, member_id: str) -> frozenset[str]:
-        """actor_projects cho Plane list_projects: actor_scope = plane_member_id."""
-        return frozenset(a.project_id for a in self.actors() if a.plane_member_id == member_id)
+        """actor_projects cho Plane list_projects: actor_scope = plane_member_id (chỉ dự án được quản lý)."""
+        return frozenset(a.project_id for a in self.managers() if a.plane_member_id == member_id)
 
     def entry(self, member_id: str, project_id: str, member: Any = None) -> AgentActor | None:
-        return next((a for a in self.actors() if a.plane_member_id == member_id and a.project_id == project_id),
+        return next((a for a in self.managers() if a.plane_member_id == member_id and a.project_id == project_id),
                     None)
 
     def candidate_projects(self, member_id: str) -> frozenset[str]:
@@ -2134,23 +2154,65 @@ class ActorDirectory:
     def login_members(self, rosters: dict[str, Any]) -> dict[str, str]:
         """Danh tính đăng nhập sandbox: member_id → tên dự phòng (allowlist = danh bạ)."""
         out: dict[str, str] = {}
-        for a in self.actors():
+        for a in self.managers():
             out.setdefault(a.plane_member_id, a.display_name)
         return out
 
     def taskmate_role(self, *, session_user_id: str, project_id: str) -> ApproverRole | None:
-        return next((a.taskmate_role for a in self.actors()
+        return next((a.taskmate_role for a in self.managers()
                      if a.actor_id == session_user_id and a.project_id == project_id), None)
 
 
-# Vai trò dự án Plane (REST v2 `role`, đã xác minh Live 2026-11-26: chỉ thấy 'admin' ↔ v1 20, 'contributor' ↔ v1 15)
-# → vai trò TaskMate theo quyết định chính sách (A có kiểm soát). Giá trị khác (guest/commenter/viewer/không rõ) →
-# KHÔNG có vai trò TaskMate (fail closed). KHÔNG BAO GIỜ dùng vai trò workspace hay quyền của service token.
+# ---------------------------------------------------------------- phạm vi MVP (một nơi duy nhất quyết định)
+# Người được ĐĂNG NHẬP / quản lý dự án trong TaskMate AI (cả hai dùng chung giao diện, Agent, F07→F06→F07→F08):
+#   - Workspace Owner: role_slug WORKSPACE trên Plane = 'owner' (MCP get_workspace_members, xác minh Live) → quản lý
+#     MỌI dự án của workspace mà Plane thực sự cho họ quyền ghi: có trong roster dự án đầy đủ với project role
+#     admin hoặc contributor (F07/F08 vẫn yêu cầu approver là thành viên dự án có quyền ghi — không đổi).
+#   - Project Admin: project role Plane = 'admin' → chỉ các dự án đó.
+# Member/Guest (contributor không phải Workspace Owner, guest/commenter/viewer) và mọi giá trị lạ/không đọc được →
+# KHÔNG có vai trò TaskMate (không đăng nhập, không mở dự án, không duyệt; fail closed). Dữ liệu của họ (roster,
+# Work Item, kỹ năng) KHÔNG bị lọc: F03/RAG/Proactive vẫn đọc đầy đủ để phân tích và đề xuất nhân sự.
+# Cả hai vai trò ánh xạ vào ApproverRole.OWNER NỘI BỘ (mức phê duyệt F07 hiện có) — "OWNER" nội bộ KHÔNG phải nhãn
+# "Workspace Owner"; nhãn hiển thị lấy từ SCOPE_* bên dưới.
+SCOPE_WORKSPACE_OWNER = 'WORKSPACE_OWNER'
+SCOPE_PROJECT_ADMIN = 'PROJECT_ADMIN'
+SCOPE_LABEL = {SCOPE_WORKSPACE_OWNER: 'Workspace Owner', SCOPE_PROJECT_ADMIN: 'Project Admin'}
+WORKSPACE_OWNER_SLUG = 'owner'
+LOGIN_ROLES = frozenset({ApproverRole.OWNER})
+LOGIN_SCOPE_MESSAGE = ('Không tìm thấy thành viên trong danh tính được phép. TaskMate AI chỉ dành cho Workspace Owner '
+                       'và Project Admin trên Plane.')
+"""Vai trò TaskMate nội bộ được đăng nhập (danh bạ phiên): chỉ OWNER. MEMBER / AUTHORIZED_ROLE / lạ → không."""
+
+# Vai trò dự án Plane (REST v2 `role`, đã xác minh Live 2026-11-26: chỉ thấy 'admin' ↔ v1 20, 'contributor' ↔ v1 15).
+# Chỉ project admin tự nó cho vai trò TaskMate; contributor chỉ đủ khi người đó là Workspace Owner.
 PLANE_PROJECT_ROLE_TO_TASKMATE: dict[str, ApproverRole] = {
     'project:admin': ApproverRole.OWNER,
-    'project:contributor': ApproverRole.MEMBER,
 }
+_WORKSPACE_OWNER_PROJECT_ROLES = frozenset({'project:admin', 'project:contributor'})
 PLANE_ACTOR_PREFIX = 'plane:'
+
+
+def _display_role(roles: set[ApproverRole] | None) -> ApproverRole | None:
+    """Vai trò cao nhất để HIỂN THỊ (OWNER > AUTHORIZED_ROLE > MEMBER); không dùng cho kiểm tra quyền."""
+    for role in (ApproverRole.OWNER, ApproverRole.AUTHORIZED_ROLE, ApproverRole.MEMBER):
+        if roles and role in roles:
+            return role
+    return None
+
+
+def _display_scope(scopes: set[str] | None) -> str | None:
+    """Nhãn phạm vi cao nhất để HIỂN THỊ (Workspace Owner > Project Admin); không dùng cho kiểm tra quyền."""
+    for scope in (SCOPE_WORKSPACE_OWNER, SCOPE_PROJECT_ADMIN):
+        if scopes and scope in scopes:
+            return scope
+    return None
+
+
+def scope_label(scope: str | None, role: ApproverRole | None = None) -> str:
+    """Nhãn hiển thị: 'Workspace Owner' / 'Project Admin'; thiếu phạm vi → tên vai trò nội bộ (không gọi là Owner)."""
+    if scope in SCOPE_LABEL:
+        return SCOPE_LABEL[scope]
+    return 'Project Admin' if role == ApproverRole.OWNER else (role.value if role is not None else '—')
 
 
 def plane_actor_id(member_id: str) -> str:
@@ -2158,12 +2220,24 @@ def plane_actor_id(member_id: str) -> str:
     return f'{PLANE_ACTOR_PREFIX}{member_id}'
 
 
-def taskmate_role_from_plane(member: Any) -> ApproverRole | None:
-    """Vai trò TaskMate của MỘT dòng roster dự án đã đọc ĐỦ: member active, không phải bot (eligible), role dự án đã
-    xác minh. Mọi trường hợp khác → None."""
+def management_scope(member: Any, *, workspace_owner: bool = False) -> str | None:
+    """Phạm vi quản lý của MỘT dòng roster dự án đã đọc ĐỦ (member active, không phải bot, role dự án đã xác minh):
+    SCOPE_WORKSPACE_OWNER | SCOPE_PROJECT_ADMIN | None (Member/Guest/không rõ — fail closed).
+    workspace_owner: bằng chứng role_slug workspace = 'owner' đọc từ Plane trong CÙNG lần kiểm tra."""
     if member is None or getattr(member, 'status', None) != 'active' or getattr(member, 'eligible', False) is not True:
         return None
-    return PLANE_PROJECT_ROLE_TO_TASKMATE.get(getattr(member, 'role', None))
+    role = getattr(member, 'role', None)
+    if workspace_owner is True and role in _WORKSPACE_OWNER_PROJECT_ROLES:
+        return SCOPE_WORKSPACE_OWNER
+    if role in PLANE_PROJECT_ROLE_TO_TASKMATE:
+        return SCOPE_PROJECT_ADMIN
+    return None
+
+
+def taskmate_role_from_plane(member: Any, *, workspace_owner: bool = False) -> ApproverRole | None:
+    """Vai trò TaskMate của MỘT dòng roster dự án đã đọc ĐỦ theo phạm vi MVP (management_scope). Workspace Owner và
+    Project Admin → ApproverRole.OWNER nội bộ; mọi trường hợp khác → None."""
+    return ApproverRole.OWNER if management_scope(member, workspace_owner=workspace_owner) in SCOPE_LABEL else None
 
 
 class PlaneRoleDirectory:
@@ -2273,6 +2347,38 @@ class PlaneRoleDirectory:
     def candidate_projects(self, member_id: str) -> frozenset[str]:
         return self.project_ids()
 
+    OWNER_READ_TIMEOUT_S = 10.0
+
+    def workspace_owners(self) -> frozenset[str]:
+        """member_id có role_slug WORKSPACE = 'owner' theo Plane, đọc MỚI mỗi lần hỏi (adapter live dùng chung hồ sơ
+        workspace tối đa PROFILE_SHARE_S). Không đọc được / adapter không hỗ trợ → rỗng: không ai được coi là Workspace
+        Owner (Project Admin vẫn theo project role) — fail closed, thu hồi có hiệu lực ở lần kiểm tra kế tiếp."""
+        fn = getattr(self._plane, 'workspace_member_roles', None)
+        if not callable(fn):
+            return frozenset()
+        try:
+            res = fn(timeout_s=self.OWNER_READ_TIMEOUT_S)
+        except Exception:  # noqa: BLE001
+            return frozenset()
+        data = getattr(res, 'data', None)
+        if getattr(res, 'status', None) not in ('SUCCESS', 'INCOMPLETE') or not isinstance(data, dict):
+            return frozenset()
+        return frozenset(m for m, r in data.items() if r == WORKSPACE_OWNER_SLUG)
+
+    def scope_of(self, member: Any, *, owners: frozenset[str] | None = None) -> str | None:
+        """Phạm vi quản lý của dòng roster (management_scope). owners=None → đọc workspace_owners() khi cần."""
+        if management_scope(member, workspace_owner=True) is None:
+            return None                                    # không thể có vai trò: không đọc thêm
+        if owners is None:
+            owners = self.workspace_owners()
+        return management_scope(member, workspace_owner=getattr(member, 'member_id', None) in owners)
+
+    def role_of(self, member: Any, *, owners: frozenset[str] | None = None) -> ApproverRole | None:
+        """Vai trò TaskMate (kiểm quyền F07/F08/backend). Project Admin không cần đọc vai trò workspace."""
+        if taskmate_role_from_plane(member) is not None:
+            return ApproverRole.OWNER
+        return ApproverRole.OWNER if self.scope_of(member, owners=owners) in SCOPE_LABEL else None
+
     def _roster(self, project_id: str) -> dict[str, Any] | None:
         if self._plane is None or project_id not in self.project_ids():
             return None
@@ -2287,17 +2393,18 @@ class PlaneRoleDirectory:
             member = roster.get(member_id) if roster is not None else None
         if member is None or member.member_id != member_id or member.project_id != project_id:
             return None
-        role = taskmate_role_from_plane(member)
-        if role is None:
+        scope = self.scope_of(member)
+        if scope not in SCOPE_LABEL:
             return None
         return AgentActor(plane_actor_id(member_id), member.full_name or member.preferred_name, project_id, member_id,
-                          role)
+                          ApproverRole.OWNER, scope)
 
-    def login_members(self, rosters: dict[str, Any]) -> dict[str, str]:
+    def login_members(self, rosters: dict[str, Any], *, owners: frozenset[str] | None = None) -> dict[str, str]:
+        owners = self.workspace_owners() if owners is None else owners
         out: dict[str, str] = {}
         for roster in rosters.values():
             for mid, m in (roster or {}).items():
-                if taskmate_role_from_plane(m) is not None:
+                if self.scope_of(m, owners=owners) is not None:
                     out.setdefault(mid, m.full_name or m.preferred_name)
         return out
 
@@ -2340,9 +2447,7 @@ class PlaneRoleDirectory:
                 if m.project_id == project_id
             }
 
-        return taskmate_role_from_plane(
-            roster.get(member_id)
-        ) if roster is not None else None
+        return self.role_of(roster.get(member_id)) if roster is not None else None
 def _uuid_like(value: str) -> bool:
     try:
         uuid.UUID(value)
@@ -2513,6 +2618,9 @@ def _failure_details(failure: ReadFailure | None) -> dict[str, Any] | None:
 class MemberOption:
     member_id: str
     full_name: str
+    role: ApproverRole | None = None     # CHỈ HIỂN THỊ ở màn hình đăng nhập (vai trò cao nhất theo role mapping hiện có);
+    #                                      không cấp quyền — mở dự án / duyệt / F07 / F08 vẫn xác minh lại từng dự án.
+    scope: str | None = None             # CHỈ HIỂN THỊ: phạm vi cao nhất (WORKSPACE_OWNER > PROJECT_ADMIN)
 
 
 @dataclass(frozen=True)
@@ -2530,6 +2638,7 @@ class MyProject:
     taskmate_role: ApproverRole
     plane_role: str | None = None
     note: str | None = None
+    scope: str | None = None             # CHỈ HIỂN THỊ: 'WORKSPACE_OWNER' | 'PROJECT_ADMIN'
 
 
 @dataclass(frozen=True)
@@ -2616,5 +2725,6 @@ class _WorkspaceSessions:
                 self._projects.revoke(tok)
 
 
-__all__ = ['AgentBackend', 'AgentActor', 'ActorDirectory', 'PlaneRoleDirectory', 'taskmate_role_from_plane', 'UnavailableLLM', 'DEFAULT_ACTORS', 'MAPPING_NOTES',
+__all__ = ['AgentBackend', 'AgentActor', 'ActorDirectory', 'PlaneRoleDirectory', 'taskmate_role_from_plane', 'management_scope', 'scope_label',
+           'UnavailableLLM', 'DEFAULT_ACTORS', 'MAPPING_NOTES',
            'describe_state', 'MemberOption', 'MemberLoginView', 'MyProject', 'MyProjectsView']

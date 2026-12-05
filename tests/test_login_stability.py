@@ -25,7 +25,7 @@ from runtime.wiring import PlaneReadSnapshotBridge
 from shared.contracts import ToolResult
 from shared.models import ErrorCode, MemberSummary, PaginatedResult
 from tests.agent_doubles import ScriptedLLM
-from tests.test_workspace_multiproject import DEV, M1, OWNER_M, SBX
+from tests.test_workspace_multiproject import DEV, M4, OWNER_M, SBX
 from tests.test_workspace_plane_roles import Env
 from ui.demo_backend import BackendError
 
@@ -240,10 +240,10 @@ def test_persistent_missing_data_fails_closed_with_reason_then_retry_succeeds(en
 
 def test_removed_member_is_still_denied_even_if_seen_in_the_display_list(env):
     b = env.backend
-    assert M1 in {m.member_id for m in b.list_login_members().members}
-    del env.state.roles[SBX][M1]
+    assert M4 in {m.member_id for m in b.list_login_members().members}              # Project Admin của DEV
+    del env.state.roles[DEV][M4]
     with pytest.raises(BackendError) as e:
-        b.login_member(M1)
+        b.login_member(M4)
     assert e.value.error.code == ErrorCode.NOT_FOUND                                 # gợi ý không cấp quyền
 
 

@@ -24,6 +24,21 @@ LOGOUT_LABEL = 'Đổi actor / Đăng xuất'
 WORKSPACE_LOGOUT_LABEL = 'Đăng xuất'
 SWITCH_LABEL = 'Đổi dự án'          # giữ hằng số cho tương thích import; workspace mode không còn nút này
 ROLE_LABEL = {'OWNER': 'Owner', 'MEMBER': 'Member', 'AUTHORIZED_ROLE': 'Authorized role'}
+SCOPE_LABEL = {'WORKSPACE_OWNER': 'Workspace Owner', 'PROJECT_ADMIN': 'Project Admin'}
+"""Nhãn phạm vi MVP (khớp ui.agent_backend.SCOPE_LABEL). 'OWNER' nội bộ là mức phê duyệt F07, KHÔNG phải nhãn
+Workspace Owner: workspace mode luôn hiển thị theo phạm vi (scope) backend trả."""
+
+
+def role_label(obj) -> str:
+    """Nhãn vai trò hiển thị của ActorContext / MemberOption / MyProject: phạm vi (Workspace Owner / Project Admin)
+    nếu backend trả; không có (chế độ sandbox cũ) → tên vai trò TaskMate nội bộ."""
+    scope = getattr(obj, 'scope', None)
+    if scope in SCOPE_LABEL:
+        return SCOPE_LABEL[scope]
+    role = getattr(obj, 'taskmate_role', None) or getattr(obj, 'role', None)
+    if role is None:
+        return ''
+    return ROLE_LABEL.get(role.value, role.value)
 ALL_KEY = ''                         # giá trị widget cho "Tất cả dự án" — chỉ ở UI, không truyền đi đâu
 
 # (id trang, nhãn, icon Material Symbols). Trang không đăng ký (vd. chưa hỗ trợ) tự ẩn khỏi menu.
@@ -179,8 +194,7 @@ def render_sidebar(actor: ActorContext | None, current_page: str | None, *, memb
             for page_id, label, icon_name in BOTTOM:
                 _item(page_id, label, icon_name, current, pages)
             if actor is not None:
-                role = ROLE_LABEL.get(actor.taskmate_role.value, actor.taskmate_role.value)
-                _user_card(actor.display_name, f'{role} · Plane {actor.plane_role}')
+                _user_card(actor.display_name, f'{role_label(actor)} · Plane {actor.plane_role}')
             elif member is not None:
                 _user_card(member.full_name, common.ALL_SCOPE_LABEL)
             if workspace:

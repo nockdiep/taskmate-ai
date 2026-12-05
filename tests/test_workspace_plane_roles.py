@@ -4,8 +4,10 @@ OFFLINE: Plane MOCK (MockPlaneWriteAdapter/PlaneMockAdapter) + roster REST v2 gi
 schema đã xác minh Live (data/has_more/next_cursor; role 'admin'|'contributor'), ScriptedLLM; F06/F07/F08 thật.
 KHÔNG phải bằng chứng tích hợp Live.
 
-Chính sách (quyết định A có kiểm soát): project admin → OWNER, contributor → MEMBER; guest/commenter/viewer/không rõ,
-bot, inactive, roster thiếu → không có vai trò (fail closed). Không dùng vai trò workspace / service token.
+Chính sách MVP: Project Admin (project role admin) và Workspace Owner (role_slug workspace = 'owner', trong mọi dự án
+mình là admin/contributor) → OWNER nội bộ; Member/Guest (contributor không phải Workspace Owner, guest/commenter/viewer),
+không rõ, bot, inactive, roster thiếu → không có vai trò, không đăng nhập (fail closed). Không dùng quyền service token.
+Dữ liệu mock: OWNER_M (member_5) có role_slug workspace 'owner'; M4 chỉ là Project Admin của DEV; M1 là Member.
 """
 from __future__ import annotations
 
@@ -86,10 +88,10 @@ def plane_snapshot():
 
 
 class Env:
-    def __init__(self, tmp, llm):
+    def __init__(self, tmp, llm, *, directory_cls=PlaneRoleDirectory):
         self.state = PlaneState()
         self.plane = MockPlaneWriteAdapter('read-back', snapshot=plane_snapshot(), id_factory=lambda: str(uuid.uuid4()))
-        self.directory = PlaneRoleDirectory(self.state.discovery)
+        self.directory = directory_cls(self.state.discovery)
         self.read = FreshPlaneRead(lambda: self.plane.read_adapter(
             project_member_source=self.state.membership(), allowed_project_ids=self.directory.project_ids))
         self.directory.bind(self.read)
@@ -143,6 +145,17 @@ def _roles(view):
     return {p.project_id: p.taskmate_role for p in view.projects}
 
 
+def _scopes(view):
+    return {p.project_id: p.scope for p in view.projects}
+
+
+def _set_workspace_role(env, member_id, slug):
+    """Đổi role_slug WORKSPACE của member trong 'Plane' mock (owner/admin = 20, member = 15)."""
+    for m in env.plane.snapshot['workspace_members']:
+        if m['id'] == member_id:
+            m['role_slug'], m['role'] = slug, (20 if slug in ('owner', 'admin') else 15)
+
+
 def _approve_pending(b, token):
     groups = [g for g in b.get_review_view(token).groups if g.review.status == 'PENDING']
     group = groups[0]
@@ -163,13 +176,22 @@ def _m(role, *, status='active', eligible=True):
 
 
 @pytest.mark.parametrize('role,expected', [
-    ('project:admin', ApproverRole.OWNER), ('project:contributor', ApproverRole.MEMBER),
+    ('project:admin', ApproverRole.OWNER), ('project:contributor', None),
     ('project:guest', None), ('project:commenter', None), ('project:viewer', None), ('project:Admin', None),
     ('project:20', None), ('project:15', None), ('project:owner', None),
     ('workspace:admin', None), ('workspace:owner', None), ('workspace:member', None), ('admin', None),
 ])
 def test_role_mapping_uses_only_verified_project_roles(role, expected):
     assert taskmate_role_from_plane(_m(role)) == expected
+
+
+@pytest.mark.parametrize('role,expected', [
+    ('project:admin', ApproverRole.OWNER), ('project:contributor', ApproverRole.OWNER),
+    ('project:guest', None), ('project:commenter', None), ('project:viewer', None), ('project:Contributor', None),
+    ('workspace:owner', None), ('workspace:member', None),
+])
+def test_workspace_owner_needs_writable_project_membership(role, expected):
+    assert taskmate_role_from_plane(_m(role), workspace_owner=True) == expected
 
 
 def test_bot_inactive_or_missing_member_has_no_role():
@@ -231,23 +253,39 @@ def test_discovery_never_returns_partial_or_inconsistent_lists(pages):
 def test_login_members_come_from_plane_rosters_with_project_roles(env):
     view = env.backend.list_login_members()
     ids = {m.member_id for m in view.members}
-    assert ids == {OWNER_M, M1, M4}                    # M3 = guest → không có danh tính thao tác; M2 không trong dự án
+    assert ids == {OWNER_M, M4}          # M1 = Member, M3 = guest → không đăng nhập; M2 không trong dự án
     assert view.names_verified is True
-    with pytest.raises(BackendError):
-        env.backend.login_member(M3)
+    for member in (M1, M3):
+        with pytest.raises(BackendError) as e:
+            env.backend.login_member(member)
+        assert e.value.error.code == ErrorCode.NOT_FOUND
     with pytest.raises(BackendError):
         env.backend.login_member(M2)
+
+
+def test_login_list_labels_workspace_owner_and_project_admin(env):
+    """Nhãn đăng nhập: Workspace Owner / Project Admin (không nhầm với OWNER nội bộ); chỉ là nhãn."""
+    from ui.views.login import member_label
+    view = env.backend.list_login_members()
+    by_id = {m.member_id: m for m in view.members}
+    assert {m: o.scope for m, o in by_id.items()} == {OWNER_M: 'WORKSPACE_OWNER', M4: 'PROJECT_ADMIN'}
+    assert {m: o.role for m, o in by_id.items()} == {OWNER_M: ApproverRole.OWNER, M4: ApproverRole.OWNER}
+    assert member_label(by_id[OWNER_M]) == f'{by_id[OWNER_M].full_name} (Workspace Owner)'
+    assert member_label(by_id[M4]) == f'{by_id[M4].full_name} (Project Admin)'
 
 
 def test_member_in_many_projects_gets_role_per_project(env):
     b = env.backend
     m = b.login_member(OWNER_M)
-    assert _roles(b.list_my_projects(m)) == {SBX: ApproverRole.OWNER, DEV: ApproverRole.MEMBER}
+    view = b.list_my_projects(m)
+    # Workspace Owner: mọi dự án mình tham gia (admin ở SBX, contributor ở DEV) đều quản lý được.
+    assert _roles(view) == {SBX: ApproverRole.OWNER, DEV: ApproverRole.OWNER}
+    assert _scopes(view) == {SBX: 'WORKSPACE_OWNER', DEV: 'WORKSPACE_OWNER'}
     sbx, dev = b.whoami(b.select_project(m, SBX)), b.whoami(b.select_project(m, DEV))
     assert (sbx.taskmate_role, sbx.actor_id, sbx.plane_role) == (ApproverRole.OWNER, plane_actor_id(OWNER_M),
                                                                  'project:admin')
-    assert (dev.taskmate_role, dev.actor_id) == (ApproverRole.MEMBER, plane_actor_id(OWNER_M))
-    # Vai trò workspace của chủ token / member KHÔNG thay project role: member_5 là workspace admin nhưng DEV = MEMBER.
+    assert (dev.taskmate_role, dev.actor_id, dev.plane_role, dev.scope) == (
+        ApproverRole.OWNER, plane_actor_id(OWNER_M), 'project:contributor', 'WORKSPACE_OWNER')
 
 
 def test_new_project_and_new_workspace_member_appear_after_refresh(env):
@@ -259,7 +297,7 @@ def test_new_project_and_new_workspace_member_appear_after_refresh(env):
                                                     'id': NEW_M, 'display_name': 'newbie', 'first_name': 'Người',
                                                     'last_name': 'Mới'})
     env.add_project(NEW_P, 'Dự án mới', {M4: 'contributor', NEW_M: 'admin'})
-    assert _roles(b.list_my_projects(m4)) == {DEV: ApproverRole.OWNER, NEW_P: ApproverRole.MEMBER}
+    assert _roles(b.list_my_projects(m4)) == {DEV: ApproverRole.OWNER}     # Admin ở DEV, Member ở NEW_P
     assert NEW_M in {x.member_id for x in b.list_login_members().members}
     new = b.login_member(NEW_M)
     assert [p.name for p in b.list_my_projects(new).projects] == ['Dự án mới']
@@ -268,7 +306,7 @@ def test_new_project_and_new_workspace_member_appear_after_refresh(env):
 
 def test_membership_pagination_is_walked(env):
     env.state.requests.clear()
-    env.backend.list_my_projects(env.backend.login_member(M1))
+    env.backend.list_my_projects(env.backend.login_member(OWNER_M))
     sbx_calls = [c for p, c in env.state.requests if p == SBX]
     assert None in sbx_calls and '1' in sbx_calls and '2' in sbx_calls           # 3 trang (per_page=1)
 
@@ -334,15 +372,24 @@ def test_removed_member_is_blocked_but_session_data_is_kept_and_restored(env):
     assert b.get_review_view(tok).groups[0].actions[0].action == group.actions[0].action
 
 
-def test_role_change_updates_session_role_without_losing_conversation(env):
+def test_demotion_to_member_revokes_access_but_keeps_conversation(env):
     b = env.backend
     m = b.login_member(OWNER_M)
     tok = b.select_project(m, SBX)
     b.send_chat(tok, f'Tạo task "{TITLE}"')
-    env.state.roles[SBX][OWNER_M] = 'contributor'                        # hạ quyền
+    # Hạ thành Member: hết Workspace Owner VÀ hết Admin ở SBX → không còn quyền (kể cả với token đang mở).
+    _set_workspace_role(env, OWNER_M, 'member')
+    env.state.roles[SBX][OWNER_M] = 'contributor'
+    with pytest.raises(BackendError) as e:
+        b.select_project(m, SBX)
+    assert e.value.error.code == ErrorCode.FORBIDDEN
+    with pytest.raises(BackendError) as e:
+        b.get_work_items_view(tok)
+    assert e.value.error.code == ErrorCode.FORBIDDEN
+    assert env.directory.taskmate_role(session_user_id=plane_actor_id(OWNER_M), project_id=SBX) is None
+    env.state.roles[SBX][OWNER_M] = 'admin'                              # cấp lại Project Admin
     assert b.select_project(m, SBX) == tok
-    assert b.whoami(tok).taskmate_role == ApproverRole.MEMBER
-    assert len(b.get_chat(tok)) == 2
+    assert b.whoami(tok).scope == 'PROJECT_ADMIN' and len(b.get_chat(tok)) == 2
 
 
 def test_pending_approval_is_not_executed_after_removal_and_runs_after_restore(env):
@@ -492,13 +539,13 @@ def test_login_with_overview_rejects_removed_member(env):
     b = env.backend
 
     view = b.list_login_members()
-    assert M1 in {m.member_id for m in view.members}
+    assert M4 in {m.member_id for m in view.members}
 
     # Thành viên bị loại sau khi màn hình đăng nhập đã tải.
-    del env.state.roles[SBX][M1]
+    del env.state.roles[DEV][M4]
 
     with pytest.raises(BackendError) as e:
-        b.login_member_with_overview(M1)
+        b.login_member_with_overview(M4)
 
     assert e.value.error.code == ErrorCode.NOT_FOUND
 

@@ -5,6 +5,7 @@ import streamlit as st
 
 from shared.models import ErrorCode
 from ui.demo_backend import BackendError
+from ui.components.sidebar import role_label
 from ui.views import common, layout
 from ui.views import ui_kit as ui
 
@@ -115,7 +116,7 @@ def render_member() -> None:
         with ui.card('login'):
             ui.html(ui.card_head('Vào TaskMate', 'user'))
             by_id = {m.member_id: m for m in view.members}
-            member_id = st.selectbox('Thành viên', list(by_id), format_func=lambda mid_: by_id[mid_].full_name)
+            member_id = st.selectbox('Thành viên', list(by_id), format_func=lambda mid_: member_label(by_id[mid_]))
             if not view.names_verified:
                 st.caption('Một số dự án chưa đọc đủ dữ liệu thành viên trên Plane — danh sách có thể chưa đầy đủ.'
                            if plane else 'Một số tên chưa đọc được từ Plane — đang hiển thị tên trong danh bạ phiên.')
@@ -147,6 +148,13 @@ def render_member() -> None:
         _identity_help(workspace=True)
 
 
+def member_label(option) -> str:
+    """'Họ tên (Workspace Owner)' / 'Họ tên (Project Admin)' theo phạm vi backend trả; không có vai trò → chỉ họ
+    tên. Chỉ là nhãn: đăng nhập và mở dự án vẫn xác minh quyền trên Plane như cũ."""
+    label = role_label(option)
+    return f'{option.full_name} ({label})' if label else option.full_name
+
+
 def _show_login_error(slot, err: dict) -> None:
     details = err.get('details') or {}
     wait = details.get('retry_after_s')
@@ -156,8 +164,10 @@ def _show_login_error(slot, err: dict) -> None:
 
 
 def _identity_help(workspace: bool = False) -> None:
-    first = ('1. Bạn chọn thành viên; khi chọn một dự án, backend kiểm tra quyền của bạn trong dự án đó (vai trò '
-             'dự án trên Plane, đọc đầy đủ) rồi mới mở dự án.\n' if workspace else
+    first = ('1. Chỉ **Workspace Owner** (quản lý mọi dự án mình tham gia trên Plane) và **Project Admin** (chỉ dự án '
+             'mình là Admin) được đăng nhập; Member/Guest không đăng nhập nhưng dữ liệu của họ vẫn được AI phân tích. '
+             'Khi chọn một dự án, backend kiểm tra lại quyền trong dự án đó (roster Plane đọc đầy đủ) rồi mới mở.\n'
+             if workspace else
              '1. Bạn chọn actor + project → backend kiểm tra actor có membership trong project (mock Plane members).\n')
     with st.expander('Danh tính hoạt động thế nào trong demo?', icon=':material/help:'):
         st.markdown(

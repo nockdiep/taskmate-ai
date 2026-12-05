@@ -171,6 +171,17 @@ class FreshPlaneRead:
     def list_states(self, *, project_id: str, page_cursor: str | None = None, timeout_s: float):
         return self._call('list_states', project_id=project_id, page_cursor=page_cursor, timeout_s=timeout_s)
 
+    def workspace_member_roles(self, *, timeout_s: float):
+        """Vai trò WORKSPACE (nhận diện Workspace Owner) — ngoài 7 contract PlaneReadPort; adapter không có → None."""
+        adapter = self._factory()
+        try:
+            fn = getattr(adapter, 'workspace_member_roles', None)
+            return fn(timeout_s=timeout_s) if callable(fn) else None
+        finally:
+            close = getattr(adapter, 'close', None)
+            if callable(close):
+                close()
+
 
 def _retry_sleep(seconds: float) -> None:
     time.sleep(seconds)

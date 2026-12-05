@@ -1252,6 +1252,27 @@ class PlaneMCPReadAdapter:
 
         return self._execute('list_members', timeout_s, pre, body)
 
+    def workspace_member_roles(self, *, timeout_s: float) -> ToolResult[dict[str, str]]:
+        """member_id → role_slug WORKSPACE (MCP get_workspace_members, đã xác minh Live: 'owner' | 'admin' | 'member' |
+        'guest'), chỉ member active và không phải bot. Dùng để nhận diện Workspace Owner (role_slug == 'owner'); KHÔNG
+        dùng để liệt kê thành viên dự án (H-04). Dòng thiếu role_slug dạng chuỗi bị bỏ qua (không suy từ số 20, vì
+        admin và owner cùng 20) → không ai được coi là Owner khi thiếu bằng chứng (fail closed). Dùng chung cửa sổ hồ
+        sơ workspace với list_members (PROFILE_SHARE_S)."""
+        def pre() -> None:
+            return None
+
+        async def body():
+            rows, complete = await self._workspace_profiles(set(), 'workspace')
+            roles: dict[str, str] = {}
+            for r in rows:
+                slug = r.get('role_slug')
+                if (isinstance(r.get('id'), str) and r.get('is_active') is True and r.get('is_bot') is False
+                        and isinstance(slug, str) and slug):
+                    roles[r['id']] = slug          # nguyên văn: giá trị lạ ('Owner', ' owner') không khớp → fail closed
+            return roles, complete
+
+        return self._execute('workspace_member_roles', timeout_s, pre, body)
+
     async def _workspace_profiles(self, member_ids: set[str], project_id: str) -> tuple[list[dict[str, Any]], bool]:
         """Hồ sơ workspace cho list_members: kết quả THÀNH CÔNG gần nhất nếu còn trong cửa sổ dùng chung VÀ phủ đủ
         mọi member của roster vừa đọc với cờ is_active/is_bot hợp lệ; ngược lại gọi MCP (không chờ ai). Tuổi dữ liệu

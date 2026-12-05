@@ -5,6 +5,9 @@ nằm trong bộ nhớ process UI → worker luôn thấy None → approval MEMB
 
 OFFLINE: Plane MOCK + roster REST v2 giả (harness của test_workspace_plane_roles); worker mở store F06 RIÊNG (= process
 khác). Kiểm tra: thực thi qua worker, sau restart, document cũ thiếu khóa, requester sai / sai kiểu → fail closed.
+
+Phạm vi MVP không cho Member đăng nhập (ui.agent_backend.PlaneRoleDirectory). File này kiểm tra ENGINE F06/F07 (giữ
+nguyên) bên dưới chính sách đăng nhập, nên dùng _EngineMemberDirectory — CHỈ trong test — ánh xạ contributor → MEMBER.
 """
 from __future__ import annotations
 
@@ -16,10 +19,31 @@ import pytest
 
 from agent.durable_hitl import SQLiteReviewService
 from runtime.wiring import RequesterTrackingReviewService
-from shared.models import ActionStatus, CreateWorkItemPayload
+from shared.models import ActionStatus, ApproverRole, CreateWorkItemPayload
 from tests.agent_doubles import ScriptedLLM
 from tests.f07_helpers import action as make_action
 from tests.test_workspace_plane_roles import M1, OWNER_M, SBX, TITLE, Env, _approve_pending, _propose
+from ui.agent_backend import AgentActor, PlaneRoleDirectory, plane_actor_id
+
+
+class _EngineMemberDirectory(PlaneRoleDirectory):
+    """KHÔNG phải chính sách sản phẩm: chỉ để chạy lại luồng MEMBER của engine F07/F06 (contributor → MEMBER)."""
+
+    @staticmethod
+    def _member(m):
+        return (m is not None and m.status == 'active' and m.eligible is True and m.role == 'project:contributor')
+
+    def scope_of(self, member, *, owners=None):
+        return super().scope_of(member, owners=owners) or ('MEMBER' if self._member(member) else None)
+
+    def role_of(self, member, *, owners=None):
+        return super().role_of(member, owners=owners) or (ApproverRole.MEMBER if self._member(member) else None)
+
+    def entry(self, member_id, project_id, member=None):
+        if member is not None and self._member(member) and member.member_id == member_id:
+            return AgentActor(plane_actor_id(member_id), member.preferred_name, project_id, member_id,
+                              ApproverRole.MEMBER, 'MEMBER')
+        return super().entry(member_id, project_id, member=member)
 
 ROLE_001 = 'F07-ROLE-001'
 MISSING = object()
@@ -27,7 +51,8 @@ MISSING = object()
 
 @pytest.fixture
 def env(tmp_path):
-    e = Env(tmp_path, ScriptedLLM([*_propose(SBX)], [{'title': TITLE, 'project_text': 'Sandbox'}]))
+    e = Env(tmp_path, ScriptedLLM([*_propose(SBX)], [{'title': TITLE, 'project_text': 'Sandbox'}]),
+            directory_cls=_EngineMemberDirectory)
     yield e
     e.backend.close()
 

@@ -224,8 +224,7 @@ def test_filters_are_local_and_all_shows_every_project(monkeypatch):
     at.selectbox(key='tm_al_rule').set_value('P01').run()
     assert cards() == 1
     assert backend.calls == 1                            # đổi bộ lọc không gọi lại backend / AI
-    at.button(key='tm_al_refresh').click().run()
-    assert backend.calls == 2
+    assert 'tm_al_refresh' not in [b.key for b in at.button]   # không còn nút Làm mới: trang tự cập nhật
 
 
 def test_member_names_replace_uuids_on_card(monkeypatch):

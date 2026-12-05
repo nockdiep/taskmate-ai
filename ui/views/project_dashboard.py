@@ -9,6 +9,7 @@ from datetime import date, datetime, timezone
 
 import streamlit as st
 
+from ui.components.sidebar import role_label
 from ui.demo_backend import BackendError
 from ui.project_overview import (GROUP_COLOR, GROUP_LABEL, UNKNOWN_COLOR, ProjectOverview, build_overview,
                                  item_group, upcoming_due)
@@ -101,7 +102,7 @@ def _info_card(actor, o: ProjectOverview) -> None:
             ui.info_row('folder', 'Tên dự án', ui.esc(o.name)),
             ui.info_row('history', 'Thời hạn hoàn thành', ui.esc(deadline)),
             ui.info_row('check', 'Trạng thái', ui.badge(o.status_label, o.status_tone, dot=True)),
-            ui.info_row('user', 'Vai trò của bạn', ui.esc(f'{actor.taskmate_role.value} · Plane {actor.plane_role}')),
+            ui.info_row('user', 'Vai trò của bạn', ui.esc(f'{role_label(actor)} · Plane {actor.plane_role}')),
             ui.info_row('activity', 'Cycle', ui.esc(cycles)),
         ]))
 

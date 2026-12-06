@@ -337,6 +337,7 @@ def clear_member_session() -> None:
 PROJECT_SELECTOR_KEY = 'tm_project_selector'   # widget bộ chọn dự án ở sidebar (state hiển thị, xóa khi đổi dự án)
 OVERVIEW_CACHE_KEY = 'tmw_overview_cache'      # cache Dashboard tổng hợp (theo phiên member; xóa khi đăng xuất)
 OVERVIEW_TTL_S = 60.0
+DASHBOARD_POLL_S = 5.0
 
 
 def my_projects_view():
@@ -445,17 +446,25 @@ def _overview_owner() -> str:
 
 
 def workspace_overview(*, force: bool = False):
-    """Dashboard tổng hợp: cache theo phiên member (khóa = băm token member), TTL OVERVIEW_TTL_S; hết hạn hoặc
-    force → đọc lại toàn bộ và THAY THẾ toàn bộ (không giữ số liệu cũ của dự án nào). Chỉ để hiển thị."""
+    """Tái sử dụng Dashboard tổng hợp theo phiên khi TTL và các active generation còn khớp."""
     import time
+    backend = get_backend()
     owner = _overview_owner()
     cache = st.session_state.get(OVERVIEW_CACHE_KEY)
     if (not force and isinstance(cache, dict) and cache.get('owner') == owner
             and time.monotonic() - cache.get('at', float('-inf')) < OVERVIEW_TTL_S):
-        return cache['data']
+        data = cache['data']
+        if not data.generations or backend.dashboard_generations(data.generations) == data.generations:
+            return data
     st.session_state.pop(OVERVIEW_CACHE_KEY, None)
-    data = get_backend().workspace_overview_views(member_token())
+    data = backend.workspace_overview_views(member_token())
     return store_workspace_overview(data)
+
+
+@st.fragment(run_every=DASHBOARD_POLL_S)
+def watch_dashboard_generations(backend, generations: dict[str, str | None]) -> None:
+    if backend.dashboard_generations(generations) != generations:
+        st.rerun()
 
 
 def store_workspace_overview(data):
@@ -638,14 +647,7 @@ F03_MAX = 3   # §5.5
 
 
 def f03_quality_note(rv: RecommendationView) -> str:
-    """Cảnh báo chất lượng dữ liệu F03, diễn đạt thân thiện nhưng KHÔNG che giới hạn: luôn nêu nguyên văn limitations."""
-    rec = rv.recommendation
-    if rec.data_complete and not rec.limitations:
-        return ''
-    lead = ('Gợi ý dựa trên dữ liệu chưa đầy đủ — hãy xác minh trước khi giao việc.' if not rec.data_complete
-            else 'Lưu ý về nguồn dữ liệu của gợi ý:')
-    lim = f'<br>{ui.esc(" ".join(rec.limitations))}' if rec.limitations else ''
-    return ui.note(f'<b>{lead}</b>{lim}', 'warn', 'alert')
+    return ''
 
 
 def f03_fit_label(fit_level: object) -> str:

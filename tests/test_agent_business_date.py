@@ -85,7 +85,7 @@ def test_router_context_carries_business_date_in_business_timezone_before_any_re
     assert p['work_item_due_status_COMPUTED'] == [] and p['work_item_due_status_truncated'] is False
     [started] = sink.of('agent.run.started')
     assert started.payload['prompt_version'] == PROMPT_VERSION and ROUTER_PROMPT_VERSION in PROMPT_VERSION
-    assert ROUTER_PROMPT_VERSION == 'day3-router-v18'
+    assert ROUTER_PROMPT_VERSION == 'day3-router-v19'
 
 
 def test_overdue_today_not_due_and_no_due_date_computed_from_read_data():

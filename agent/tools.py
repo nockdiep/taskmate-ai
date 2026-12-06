@@ -100,8 +100,9 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                  'F03: gợi ý tối đa 3 người, không tự giao việc. Cách gọi theo luồng: (1) Work Item đang soạn từ F05 '
                  '(đã có f05_extraction): CHỈ truyền project_id (và candidate_member_ids nếu cần) — KHÔNG truyền '
                  'title/description, backend dùng bản nháp F05 đã trích xuất; (2) MỘT hạng mục F01 CREATE: truyền '
-                 'title/description đúng của hạng mục; (3) MỘT action F02 chưa có người phụ trách: truyền title và '
-                 'description = quote của action đó.',
+                 'title/description đúng của hạng mục; (3) MỘT action F02 chưa có người phụ trách: truyền project_id, '
+                 'extract_id từ F02 extraction và candidate_member_ids (null nếu xét toàn dự án). Router nhận '
+                 'extract_id trước khi backend chuyển thành title/description theo schema thực thi bên dưới.',
                  counts_agent_time=False),
     )
 }

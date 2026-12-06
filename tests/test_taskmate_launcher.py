@@ -14,15 +14,18 @@ def test_fresh_terminal_resolves_both_children_from_files(monkeypatch, tmp_path)
     actors.write_text(json.dumps({'actors': [dict(actor_id='owner', display_name='Owner', project_id='proj',
                                                  plane_member_id='member', taskmate_role='OWNER')]}))
     (tmp_path / '.env').write_text('PLANE_API_HOST_URL=https://api.plane.so\nPLANE_API_TOKEN=read-test\n'
-                                  'PLANE_WORKSPACE_SLUG=test\nLLM_API_KEY=llm-test\n')
+                                  'PLANE_WORKSPACE_SLUG=test\nLLM_API_KEY=llm-test\n'
+                                  'TASKMATE_PROACTIVE_AUTO_ANALYZE=1\nTASKMATE_SYNC_ENABLED=0\n')
     (tmp_path / '.env.executor').write_text('PLANE_WRITE_TOKEN=write-test')
     monkeypatch.setattr(launch.shutil, 'which', lambda name: name)
-    with patch.dict(launch.os.environ, {}, clear=True):
+    with patch.dict(launch.os.environ, {'TASKMATE_PROACTIVE_AUTO_ANALYZE': '0',
+                                       'TASKMATE_SYNC_ENABLED': '1'}, clear=True):
         token = launch.prepare_config('proj', actors, 8501)
         ui, worker = launch.child_environments(dict(launch.os.environ), tmp_path, tmp_path)
         assert token == 'write-test' and 'PLANE_WRITE_TOKEN' not in ui
         assert 'LLM_API_KEY' not in worker and worker['TASKMATE_PROCESS_ROLE'] == 'executor'
         assert ui['PYTHONIOENCODING'] == worker['PYTHONIOENCODING'] == 'utf-8'
+        assert ui['TASKMATE_PROACTIVE_AUTO_ANALYZE'] == ui['TASKMATE_SYNC_ENABLED'] == '1'
         for env in (ui, worker):
             assert env['PLANE_MCP_SERVER_VERSION'] == '0.1.5'
             assert env['PLANE_API_BASE_URL'] == 'https://api.plane.so'

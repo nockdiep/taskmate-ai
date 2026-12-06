@@ -78,6 +78,49 @@ def test_one_work_item_one_group_with_separate_detector_evidence(store):
     assert len(active_jobs(store, wi['alert_id'])) == 1
 
 
+def test_restart_queues_new_eligible_groups_without_backfilling_old_groups(tmp_path, monkeypatch):
+    from runtime.v3 import build_v3
+    from shared.config import load_ui_dotenv
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('TASKMATE_PROACTIVE_ENABLED', '1')
+    monkeypatch.setenv('TASKMATE_PROACTIVE_AUTO_ANALYZE', '0')
+    path = tmp_path / 'v3_alerts.sqlite3'
+    old = [p01(), p02(), p07(), p02('old-waiting')]
+    new = [p01('new'), p02('new'), p07('new'), p02('waiting'), p01('upcoming', overdue=False)]
+    paused = AlertStore(path, auto_analyze=False)
+    try:
+        paused.upsert_findings('ws', 'p1', 'g1', old, NOW)
+        assert all(not paused.jobs(group['alert_id']) for group in groups(paused).values())
+    finally:
+        paused.close()
+
+    (tmp_path / '.env').write_text('TASKMATE_PROACTIVE_AUTO_ANALYZE=1\n')
+    load_ui_dotenv()
+    runtime = build_v3(data_dir=tmp_path, live_plane=None, workspace='ws',
+                       project_ids=lambda: ['p1'], interactive_busy=lambda: False)
+    try:
+        resumed_at = NOW + timedelta(hours=25)
+        for generation in ('g2', 'g3'):
+            runtime.alerts.upsert_findings('ws', 'p1', generation, old + new, resumed_at)
+        view = groups(runtime.alerts)
+        assert not runtime.alerts.jobs(view['w1']['alert_id'])
+        assert not runtime.alerts.jobs(view['old-waiting']['alert_id'])
+        [job] = runtime.alerts.jobs(view['new']['alert_id'])
+        assert job['manual'] == 0
+        claimed = runtime.alerts.claim_job(resumed_at)
+        assert claimed['job_id'] == job['job_id']
+        assert runtime.alerts.complete_job(claimed, {'status': 'READY'}, resumed_at)
+        assert runtime.alerts.claim_job(resumed_at) is None
+        [waiting] = runtime.alerts.jobs(view['waiting']['alert_id'])
+        assert datetime.fromisoformat(waiting['next_attempt_at']) == resumed_at + timedelta(seconds=P02_GRACE_S)
+        assert not runtime.alerts.jobs(view['upcoming']['alert_id'])
+        assert runtime.alerts.request_reanalysis(view['w1']['alert_id'], resumed_at)[:2] == (True, 'QUEUED')
+        assert runtime.alerts.claim_job(resumed_at)['manual'] == 1
+    finally:
+        runtime.close()
+
+
 def test_single_combined_agent_run_with_p03_as_related_context(store):
     seen: list[dict] = []
 

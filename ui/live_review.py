@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from uuid import UUID
 
-from shared.config import PLANE_MCP_PIN, WRITE_TOKEN_ENV, load_dotenv
+from shared.config import PLANE_MCP_PIN, WRITE_TOKEN_ENV, load_ui_dotenv
 
 
 def main() -> None:
@@ -17,7 +17,7 @@ def main() -> None:
                        help='đăng nhập theo member rồi chọn dự án; phạm vi = danh bạ TASKMATE_UI_ACTORS_FILE')
     args = parser.parse_args()
     project = str(args.project_id) if args.project_id is not None else None
-    load_dotenv()
+    load_ui_dotenv()
     if WRITE_TOKEN_ENV in os.environ or os.environ.get('TASKMATE_PROCESS_ROLE') == 'executor':
         parser.error('Start the READ-only UI in a shell separate from the F08 credentials')
     host = os.environ.get('PLANE_API_HOST_URL') or os.environ.get('PLANE_API_BASE_URL', '')

@@ -61,21 +61,18 @@ LOGIN_LIST_KEY = '_workspace_login_members'
 LOGIN_ERROR_KEY = '_workspace_login_error'
 LOGIN_LIST_TTL_S = 300.0
 """Danh sách thành viên ĐẦY ĐỦ (mọi roster đọc đủ) giữ tối đa 5 phút — chỉ để hiển thị lựa chọn."""
-LOGIN_LIST_PARTIAL_TTL_S = 20.0
-"""Danh sách CHƯA đầy đủ (có roster lỗi/thiếu) chỉ giữ rất ngắn: lần dựng trang sau đọc lại, không lưu vô thời hạn."""
 
 
 def _login_list(backend, *, force: bool = False):
     """Danh sách hiển thị (không cấp quyền: bấm Đăng nhập luôn xác minh lại roster Plane mới)."""
     import time
     cached = st.session_state.get(LOGIN_LIST_KEY)
-    if not force and isinstance(cached, dict):
-        ttl = LOGIN_LIST_TTL_S if cached['view'].names_verified else LOGIN_LIST_PARTIAL_TTL_S
-        if time.monotonic() - cached['at'] < ttl:
+    if not force and isinstance(cached, dict) and cached['view'].names_verified:
+        if time.monotonic() - cached['at'] < LOGIN_LIST_TTL_S:
             return cached['view']
     st.session_state.pop(LOGIN_LIST_KEY, None)
     view = backend.list_login_members()
-    if view.members:
+    if view.members and view.names_verified:
         st.session_state[LOGIN_LIST_KEY] = {'view': view, 'at': time.monotonic()}
     return view
 

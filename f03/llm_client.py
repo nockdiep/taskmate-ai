@@ -537,7 +537,7 @@ CLAUDE_TIMEOUT_S = 34.0
 CLAUDE_TEMPERATURE = 0.1
 # F03-only (khong doi cau hinh token toan he thong). usage.output_tokens GOM thinking: Quick Eval live v6 dung toi
 # 3679/4096 -> nang 8192 de du lieu that (nhieu ho so/lich su hon) khong bi cat; thoi gian van bi chan boi timeout.
-CLAUDE_MAX_TOKENS = 8192
+CLAUDE_MAX_TOKENS = 12288
 RANKER_PROMPT_VERSION = "f03-rank-v8"  # v6 + data_status (doc thieu), chinh sach muc phu hop/bang chung, gaps nhat
 #                                        quan voi rationale, gioi han do dai output; v8: completion cua evidence, tach
 #                                        nang luc/bang chung voi rui ro tien do (fit_level = muc phu hop tong the)

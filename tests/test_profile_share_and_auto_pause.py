@@ -4,8 +4,11 @@ số đo Plane thật nằm trong báo cáo (scratchpad/ab_profile.py), không s
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from types import SimpleNamespace as NS
 from uuid import UUID
@@ -46,7 +49,7 @@ def _calls(session):
 
 def test_profiles_shared_within_window_and_roster_still_read_fresh():
     roster = {P: [A, B], Q: [B, C]}
-    session = FakeSession({'get_workspace_members': _profiles(A, B, C)})
+    session = FakeSession({'get_workspace_members': {'results': _profiles(A, B, C), 'total_count': 3}})
     with mcp.PlaneMCPReadAdapter(session, allowed_project_ids=[P, Q], project_member_source=_roster(roster)) as ad:
         r1 = ad.list_members(project_id=P, timeout_s=3)
         r2 = ad.list_members(project_id=Q, timeout_s=3)
@@ -68,7 +71,7 @@ def test_member_missing_from_shared_profiles_forces_a_fresh_profile_read():
 
 
 def test_active_bot_flags_still_checked_on_shared_profiles():
-    session = FakeSession({'get_workspace_members': _profiles(A, B, active=False)})
+    session = FakeSession({'get_workspace_members': {'results': _profiles(A, B, active=False), 'total_count': 2}})
     with mcp.PlaneMCPReadAdapter(session, allowed_project_ids=[P, Q],
                                  project_member_source=_roster({P: [A], Q: [B]})) as ad:
         ad.list_members(project_id=P, timeout_s=3)
@@ -84,7 +87,7 @@ def test_failed_profile_read_is_never_shared_and_window_expires(monkeypatch):
         assert ad.list_members(project_id=P, timeout_s=3).status == 'INCOMPLETE'
         session.responses['get_workspace_members'] = _profiles(A)
         assert ad.list_members(project_id=P, timeout_s=3).status == 'SUCCESS'       # lỗi không bị dùng lại
-        ad._profiles = (ad._profiles[0] - ad._profile_share_s - 1, *ad._profiles[1:])   # quá cửa sổ
+        ad._profiles = ad._profiles._replace(started=ad._profiles.started - ad._profile_share_s - 1)
         assert ad.list_members(project_id=P, timeout_s=3).status == 'SUCCESS'
     assert len(_calls(session)) == 3
 
@@ -97,6 +100,60 @@ def test_share_can_be_disabled(monkeypatch):
         ad.list_members(project_id=P, timeout_s=3)
         ad.list_members(project_id=P, timeout_s=3)
     assert len(_calls(session)) == 2
+
+
+def test_partial_workspace_is_only_reusable_for_verified_project_members():
+    rows = [dict(r, role_slug='owner') for r in _profiles(A, B)]
+    session = FakeSession({'get_workspace_members': rows})
+    with mcp.PlaneMCPReadAdapter(session, allowed_project_ids=[P, Q],
+                                 project_member_source=_roster({P: [A], Q: [C]})) as ad:
+        assert ad.list_members(project_id=P, timeout_s=3).status == 'SUCCESS'
+        assert ad.workspace_member_roles_for(member_ids={A}, timeout_s=3).data == {A: 'owner'}
+        assert len(_calls(session)) == 1
+        session.responses['get_workspace_members'] = _profiles(B)
+        assert ad.workspace_member_roles(timeout_s=3).status == 'INCOMPLETE'
+        assert ad.list_members(project_id=Q, timeout_s=3).status == 'INCOMPLETE'
+        session.responses['get_workspace_members'] = _profiles(C)
+        assert ad.list_members(project_id=Q, timeout_s=3).status == 'SUCCESS'
+        assert len(_calls(session)) == 4
+
+
+def test_write_check_reloads_profiles_inside_share_window():
+    session = FakeSession({'get_workspace_members': [dict(_profiles(A)[0], role_slug='owner')]})
+    with mcp.PlaneMCPReadAdapter(session, allowed_project_ids=[P], project_member_source=_roster({P: [A]})) as ad:
+        assert ad.list_members(project_id=P, timeout_s=3).read_complete
+        session.responses['get_workspace_members'] = [dict(_profiles(A)[0], role_slug='member')]
+        with ad.fresh_profile_scope():
+            assert ad.list_members(project_id=P, timeout_s=3).read_complete
+            assert ad.workspace_member_roles_for(member_ids={A}, timeout_s=3).data == {A: 'member'}
+        assert len(_calls(session)) == 2
+
+
+@pytest.mark.parametrize('short_owner', [True, False])
+def test_overlapping_project_reads_keep_individual_deadlines(short_owner):
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowSession(FakeSession):
+        async def call_tool(self, name, arguments=None):
+            entered.set()
+            while not release.is_set():
+                await asyncio.sleep(0.005)
+            return await super().call_tool(name, arguments)
+
+    session = SlowSession({'get_workspace_members': _profiles(A, B)})
+    with mcp.PlaneMCPReadAdapter(session, allowed_project_ids=[P, Q],
+                                 project_member_source=_roster({P: [A], Q: [B]})) as ad, ThreadPoolExecutor(2) as pool:
+        first = pool.submit(ad.list_members, project_id=P, timeout_s=0.4 if short_owner else 4)
+        assert entered.wait(2)
+        second = pool.submit(ad.list_members, project_id=Q, timeout_s=4 if short_owner else 0.15)
+        short, long = (first, second) if short_owner else (second, first)
+        try:
+            assert short.result(2).error_code.value == 'TIMEOUT'
+        finally:
+            release.set()
+        result = long.result(3)
+        assert result.read_complete and {m.member_id for m in result.data.items} == ({B} if short_owner else {A})
 
 
 # ------------------------------------------------------------------ 2. tắt tự động: không chạy job tự động tồn đọng
@@ -179,19 +236,21 @@ def test_backend_hides_paused_auto_job_so_card_offers_manual_request(env):
     assert AgentBackend._alert_job(fake, a, env.t)['state'] == 'QUEUED'
 
 
-def test_alert_created_while_auto_off_is_enqueued_after_auto_is_turned_back_on(env):
+def test_alert_created_while_auto_off_remains_manual_after_restart(env):
     env.reopen(auto=False)
     env.publish('g1', _overdue_items())
     aid = env.p01()['alert_id']
     assert env.alerts.jobs(aid) == [] and env.p01()['analysis_status'] == 'PENDING'
     env.reopen(auto=True)
-    env.publish('g2', _overdue_items())                    # snapshot kế tiếp, dữ liệu không đổi
-    assert [j['state'] for j in env.alerts.jobs(aid)] == ['QUEUED']
-    env.publish('g3', _overdue_items())                    # không tạo trùng
-    assert len(env.alerts.jobs(aid)) == 1
+    env.publish('g2', _overdue_items())
+    assert env.alerts.jobs(aid) == [] and env.p01()['analysis_status'] == 'PENDING'
+    assert env.svc.run_jobs() == []
+    assert env.alerts.request_reanalysis(aid, env.t)[:2] == (True, 'QUEUED')
+    env.svc.run_jobs()
+    assert env.calls == [aid]
 
 
-def test_analysed_or_failed_alerts_are_not_requeued_by_the_backfill(env):
+def test_unchanged_analysed_alert_is_not_requeued(env):
     env.publish('g1', _overdue_items())
     env.svc.run_jobs()
     aid = env.p01()['alert_id']

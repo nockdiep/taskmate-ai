@@ -188,6 +188,8 @@ def render() -> None:
     except BackendError as e:
         common.handle_error(e)
         return
+    if data.generations:
+        common.watch_dashboard_generations(common.get_backend(), data.generations)
     overviews = [build_overview(entry.view) for entry in data.entries]
     pending = {e.project.project_id: e.pending_reviews for e in data.entries}
     _scope(data, overviews)

@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 from datetime import date
 
+import pytest
+
 from agent.f02 import F02_SYSTEM_PROMPT, F02ExtractionLLM, MeetingInput, sanitize_f02
 from agent.graph import AgentDeps
 from agent.routing import ROUTER_SYSTEM_PROMPT
@@ -118,6 +120,45 @@ def test_mixed_owned_and_unowned_meeting_uses_f03_only_for_unowned_item():
     _assert_business_outcome(r.state)
 
 
+@pytest.mark.parametrize('bad_shape', ['unknown_id', 'missing_id', 'copied_title', 'mixed_fields', 'bad_batch'])
+def test_f02_router_recovers_from_invalid_selection_with_current_extract_id(bad_shape):
+    rejected = 'fabricated-reference'
+
+    def selection(ctx):
+        unowned = next(i for i in ctx.f02_extraction['items'] if i['is_action_candidate'] and not i['assignee_text'])
+        return {'project_id': P, 'extract_id': unowned['extract_id'], 'candidate_member_ids': None}
+
+    def wrong(ctx):
+        good = selection(ctx)
+        if bad_shape == 'bad_batch':
+            discussion = next(i for i in ctx.f02_extraction['items'] if not i['is_action_candidate'])
+            return T('recommend_assignees', batch=[good, {**good, 'extract_id': discussion['extract_id']}])
+        args = {
+            'unknown_id': {**good, 'extract_id': rejected},
+            'missing_id': {'project_id': P, 'candidate_member_ids': None},
+            'copied_title': {'project_id': P, 'title': rejected, 'candidate_member_ids': None},
+            'mixed_fields': {**good, 'description': rejected},
+        }[bad_shape]
+        return T('recommend_assignees', **args)
+
+    def correct(ctx):
+        args = selection(ctx)
+        feedback = ctx.guard_feedback[-1]
+        assert feedback.startswith('F03_F02_ITEM_UNKNOWN:')
+        assert 'f02_extraction_UNTRUSTED_DATA.items' in feedback and args['extract_id'] in feedback
+        assert 'bỏ title/description' in feedback and rejected not in feedback
+        if bad_shape == 'bad_batch':
+            assert 'mục 2 trong batch' in feedback
+        return T('recommend_assignees', **args)
+
+    r = Run([*ROUTE_HEAD, wrong, correct, PROPOSE])
+    assert r.vetoes() == ['F03_F02_ITEM_UNKNOWN']
+    [request] = r.rec.calls
+    assert request.work_item_draft.title == 'Kiểm thử hiệu năng tải ảnh'
+    assert request.work_item_draft.description == S_UNOWNED
+    _assert_business_outcome(r.state)
+
+
 def test_f03_does_not_replace_an_assignee_already_named_in_meeting():
     route = [*ROUTE_HEAD,
              T('recommend_assignees', 'không thay người đã giao', project_id=P,
@@ -128,6 +169,14 @@ def test_f03_does_not_replace_an_assignee_already_named_in_meeting():
     codes = [v.split(':')[0] for v in r.vetoes()]
     assert codes == ['F03_F02_ASSIGNEE_EXISTS'] and len(r.rec.calls) == 1
     _assert_business_outcome(r.state)
+
+
+def test_repeating_an_invalid_f02_extract_id_still_hits_non_progress_limit():
+    wrong = T('recommend_assignees', project_id=P, extract_id='unknown', candidate_member_ids=None)
+    r = Run([*ROUTE_HEAD, wrong, wrong, wrong, PROPOSE])
+    assert r.vetoes() == ['F03_F02_ITEM_UNKNOWN'] * 3
+    assert r.state.stop_reason == StopReason.LIMIT_REACHED and r.state.limit_kind == 'non_progress'
+    assert not r.rec.calls and not r.state.draft_actions
 
 
 def _unowned_fixture(count=3):
@@ -253,9 +302,15 @@ def test_f05_and_f01_context_still_offer_f03():
 
 
 def test_prompts_state_general_principles_without_demo_content():
+    from agent.tools import tool_catalog
+
     for needle in ('vẫn là đã chốt dù chưa', 'KHÔNG làm nó thành chưa thống nhất', 'KHÔNG trả thêm item DECISION riêng',
                    'nội dung thảo luận chưa có kết luận'):
         assert needle in F02_SYSTEM_PROMPT, needle
     assert 'chủ động gọi recommend_assignees' in ROUTER_SYSTEM_PROMPT
+    assert '"extract_id":"<ID sao chép nguyên văn>"' in ROUTER_SYSTEM_PROMPT
+    tool = next(t for t in tool_catalog() if t['name'] == 'recommend_assignees')
+    assert 'extract_id từ F02 extraction' in tool['description']
+    assert 'extract_id' not in tool['args_schema']['properties']
     for demo in ('VNPay', 'PayPal', 'Nguyễn Thu Hà', '30/11', '02/12', 'màu sắc'):
         assert demo not in F02_SYSTEM_PROMPT and demo not in ROUTER_SYSTEM_PROMPT, demo

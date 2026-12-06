@@ -274,6 +274,34 @@ def test_login_list_labels_workspace_owner_and_project_admin(env):
     assert member_label(by_id[M4]) == f'{by_id[M4].full_name} (Project Admin)'
 
 
+def test_login_list_reports_missing_workspace_roles_and_stale_discovery(env, monkeypatch):
+    assert env.backend.list_login_members().names_verified
+    with monkeypatch.context() as patch:
+        patch.setattr(env.read, 'workspace_member_roles', lambda **_: None)
+        partial = env.backend.list_login_members()
+        assert not partial.names_verified and M4 in {m.member_id for m in partial.members}
+    env.state.discovery_ok = False
+    env.directory.refresh()
+    assert not env.backend.list_login_members().names_verified
+
+
+def test_personnel_save_and_delete_recheck_owner_and_target(env, monkeypatch):
+    from ui.services import personnel_store
+    writes = []
+    monkeypatch.setattr(personnel_store, 'save_skill', lambda *args: writes.append('save'))
+    monkeypatch.setattr(personnel_store, 'delete_skill', lambda *args: writes.append('delete'))
+    token = env.backend.login_member(OWNER_M)
+    assert env.backend.personnel_view(token, project_id=DEV)[2] == {DEV}
+    _set_workspace_role(env, OWNER_M, 'member')
+    with pytest.raises(BackendError):
+        env.backend.change_personnel_skill(token, DEV, M4, skill='SQL')
+    _set_workspace_role(env, OWNER_M, 'owner')
+    del env.state.roles[DEV][M4]
+    with pytest.raises(BackendError):
+        env.backend.change_personnel_skill(token, DEV, M4, skill_id='skill', delete=True)
+    assert not writes
+
+
 def test_member_in_many_projects_gets_role_per_project(env):
     b = env.backend
     m = b.login_member(OWNER_M)

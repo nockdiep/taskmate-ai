@@ -1,7 +1,7 @@
 """Cấu hình dùng chung. Không chứa credential ghi Plane.
 
 - Đọc biến môi trường LÚC GỌI load_settings(), không phải lúc import (test và .env mới có tác dụng).
-- load_dotenv() nạp file .env (không cần thư viện ngoài), KHÔNG ghi đè biến đã có, và luôn BỎ QUA
+- load_dotenv() nạp file .env (không cần thư viện ngoài), mặc định giữ biến đã có, và luôn BỎ QUA
   PLANE_WRITE_TOKEN: token ghi chỉ được cấp riêng cho process F08 (xem executor/credentials.py).
 """
 from __future__ import annotations
@@ -120,10 +120,10 @@ def load_settings() -> Settings:
     return s
 
 
-def load_dotenv(path: str | Path = '.env') -> list[str]:
+def load_dotenv(path: str | Path = '.env', *, override_keys: frozenset[str] = frozenset()) -> list[str]:
     """Nạp KEY=VALUE từ file .env vào os.environ. Trả về các key đã nạp.
 
-    Không ghi đè biến đã có; bỏ qua dòng trống/comment; luôn bỏ qua PLANE_WRITE_TOKEN.
+    Chỉ ghi đè biến đã có nếu được chỉ định trong override_keys; luôn bỏ qua PLANE_WRITE_TOKEN.
     """
     p = Path(path)
     if not p.is_file():
@@ -135,8 +135,13 @@ def load_dotenv(path: str | Path = '.env') -> list[str]:
             continue
         key, value = line.split('=', 1)
         key, value = key.strip(), value.strip().strip('"').strip("'")
-        if key.upper() == WRITE_TOKEN_ENV or key in os.environ:
+        if key.upper() == WRITE_TOKEN_ENV or (key in os.environ and key not in override_keys):
             continue
         os.environ[key] = value
         loaded.append(key)
     return loaded
+
+
+def load_ui_dotenv() -> list[str]:
+    """A restart from a long-lived shell must pick up the workspace's explicit auto-analysis switch."""
+    return load_dotenv(override_keys=frozenset({'TASKMATE_PROACTIVE_AUTO_ANALYZE'}))

@@ -25,7 +25,7 @@ def test_live_review_launcher_limits_scope_and_isolates_credentials(monkeypatch,
     from ui import live_review
 
     monkeypatch.setattr(os, 'environ', os.environ.copy())
-    monkeypatch.setattr(live_review, 'load_dotenv', lambda: None)
+    monkeypatch.setattr(live_review, 'load_ui_dotenv', lambda: None)
     monkeypatch.setattr(sys, 'argv', ['live_review', '--project-id', P])
     monkeypatch.setenv('PLANE_API_BASE_URL', 'https://api.plane.so')
     monkeypatch.delenv('PLANE_API_HOST_URL', raising=False)

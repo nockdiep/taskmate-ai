@@ -109,25 +109,25 @@ class _RosterPlane:
                           provenance='test', observed_at=now)
 
 
-def test_roster_timeout_is_retried_once_within_the_same_budget(caplog, monkeypatch):
+def test_roster_can_finish_slow_first_attempt_and_never_restart_after_deadline(monkeypatch):
     import runtime.wiring as wiring
-    from runtime.wiring import ROSTER_FIRST_ATTEMPT_SHARE, PlaneReadSnapshotBridge
-    caplog.set_level(logging.WARNING, logger='runtime.wiring')
+    from runtime.wiring import PlaneReadSnapshotBridge
     clock = {'t': 1000.0}
     monkeypatch.setattr(wiring.time, 'monotonic', lambda: clock['t'])
 
     class Timed(_RosterPlane):                     # TIMEOUT thật chỉ xảy ra khi đã tiêu hết ngân sách của lần thử
         def list_members(self, *, project_id, page_cursor=None, timeout_s):
-            if self.script[0] == 'TIMEOUT':
-                clock['t'] += timeout_s
+            clock['t'] += min(8.6, timeout_s) if self.script[0] == 'OK' else timeout_s
+            if self.script[0] == 'OK' and timeout_s < 8.6:
+                self.script[0] = 'TIMEOUT'
             return super().list_members(project_id=project_id, page_cursor=page_cursor, timeout_s=timeout_s)
-    plane = Timed(['TIMEOUT', 'OK'])
+    plane = Timed(['OK'])
     page = PlaneReadSnapshotBridge(plane, PID, timeout_s=10.0).list_members()
     assert page.complete and [m.member_id for m in page.items] == ['9fe4ed1e-ca35-4e32-908e-47a17e6aad96']
-    first, second = plane.timeouts
-    assert first == pytest.approx(10.0 * ROSTER_FIRST_ATTEMPT_SHARE, abs=0.2)
-    assert first + second <= 10.0 + 0.2                                 # không kéo dài ngân sách
-    assert any('retry once after TIMEOUT' in r.getMessage() for r in caplog.records)
+    assert plane.timeouts == [10.0]
+    plane = Timed(['TIMEOUT', 'OK'])
+    assert not PlaneReadSnapshotBridge(plane, PID, timeout_s=10.0).list_members().complete
+    assert plane.timeouts == [10.0]
 
 
 def test_roster_failing_twice_still_fails_closed():

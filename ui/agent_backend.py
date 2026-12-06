@@ -27,11 +27,11 @@ from weakref import WeakValueDictionary
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from pydantic import ValidationError
 
@@ -337,7 +337,7 @@ class AgentBackend:
                           directory=directory)
             backend.v3 = v3
             backend._gate = gate
-            gate.wrap(backend, InteractiveGate.UI_READS)   # UI chờ dữ liệu → nền nhường lượt kế tiếp
+            gate.wrap(backend, (*InteractiveGate.UI_READS, 'login_member', 'personnel_view', 'change_personnel_skill'))
             v3.start()
             backend._exit = stack.pop_all()
         backend.write_label = hook.get('write_label')
@@ -439,11 +439,21 @@ class AgentBackend:
         (PlaneRoleDirectory). Full name từ roster Plane; roster chưa đọc đủ → báo rõ, không coi là đầy đủ."""
         import time as _time
         directory = self._require_workspace()
-        pids = sorted(directory.project_ids())
+        plane_dir = isinstance(directory, PlaneRoleDirectory)
+        if plane_dir:
+            projects, verified = directory.discovered_names()
+            pids = sorted(projects)
+        else:
+            pids = sorted(directory.project_ids())
+            verified = True
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix='login-list') as pool:
             rosters = dict(zip(pids, pool.map(self._roster_or_none, pids)))
-        plane_dir = isinstance(directory, PlaneRoleDirectory)
-        owners = directory.workspace_owners() if plane_dir else frozenset()
+        owners = frozenset()
+        if plane_dir:
+            candidates = {mid for roster in rosters.values() for mid, member in (roster or {}).items()
+                          if management_scope(member, workspace_owner=True) is not None}
+            owners, roles_verified = directory.workspace_owner_evidence(candidates)
+            verified = verified and roles_verified
         # Gợi ý THỨ TỰ cho đăng nhập: dự án có thành viên với vai trò TaskMate trong roster đầy đủ vừa đọc. Không cấp
         # quyền — login_member vẫn đọc roster mới.
         hints: dict[str, list[str]] = {}
@@ -463,7 +473,7 @@ class AgentBackend:
         for roster in rosters.values():
             for mid, m in (roster or {}).items():
                 names.setdefault(mid, m.full_name or m.preferred_name)
-        verified = all(r is not None for r in rosters.values())
+        verified = verified and all(r is not None for r in rosters.values())
         # Nhãn vai trò hiển thị: vai trò cao nhất của thành viên theo role mapping hiện có (roster Plane đã đọc ở trên
         # hoặc danh bạ phiên). Một người có thể là Owner ở dự án này, Member ở dự án khác → hiển thị mức cao nhất.
         # Phạm vi MVP: chỉ Workspace Owner / Project Admin xuất hiện (Member/Guest không đăng nhập).
@@ -792,6 +802,7 @@ class AgentBackend:
         plane_names, names_complete = self._plane_project_names(rec.member_id)
         entries, unverified = [], []
         pids = sorted(directory.candidate_projects(rec.member_id))
+        generations = self.dashboard_generations(pids)
         # Lần đầu, roster chưa đọc phải tải cả membership REST và hồ sơ workspace trong cùng một lượt.
         roster_timeout = FIRST_OVERVIEW_ROSTER_TIMEOUT_S if handoff is not None else DEFAULT_READ_TIMEOUT_S
 
@@ -834,9 +845,11 @@ class AgentBackend:
                                          if e.project.scope == SCOPE_WORKSPACE_OWNER})
         self._log_login('overview', rec.member_id, t0, projects=len(pids), reused=len(_snapshots or {}),
                         unverified=len(unverified))
+        visible_projects = {e.project.project_id for e in entries} | {p.project_id for p in unverified}
         return WorkspaceOverview(member=MemberOption(rec.member_id, rec.full_name), entries=entries,
                                  unverified=unverified, names_complete=names_complete,
-                                 directory_error=directory.error, fetched_at=datetime.now(timezone.utc))
+                                 directory_error=directory.error, fetched_at=datetime.now(timezone.utc),
+                                 generations={pid: gen for pid, gen in generations.items() if pid in visible_projects})
 
     def login_sandbox(self, actor_id: str, project_id: str) -> str:
         """Đăng nhập GIẢ LẬP: điểm duy nhất nhận actor_id từ UI, chỉ để chọn danh tính trong danh bạ phía server."""
@@ -1287,6 +1300,14 @@ class AgentBackend:
             self._review_view(actor, snap, refresh=False, display=cached),
         )
 
+    def dashboard_generations(self, project_ids: Iterable[str]) -> dict[str, str | None]:
+        """Return active generation IDs for invalidating Dashboard display data."""
+        gateway = getattr(self.v3, 'gateway', None)
+        if gateway is None:
+            return {}
+        return {pid: info['generation_id'] if (info := gateway.store.snapshot_info(gateway.workspace, pid)) else None
+                for pid in project_ids}
+
     def session_proposal_views(self, token: str | None) -> list[ActionView]:
         """Thẻ tóm tắt đề xuất của hội thoại trong PHIÊN này (mới nhất trước), KHÔNG đọc Plane: thẻ chỉ dùng action
         (tiêu đề, thao tác, trạng thái). Trạng thái vẫn đọc lại F06/Execution bền như get_result_view. View trả về chỉ
@@ -1446,8 +1467,8 @@ class AgentBackend:
         def verify(pid):
             try:
                 _, entry, _, snap = self._verify_project(member_token, pid)
-            except BackendError:
-                if project_id is not None:
+            except BackendError as exc:
+                if project_id is not None or exc.error.code == ErrorCode.AUTH_FAILED:
                     raise
                 return None
             return entry, self._roster_or_none(pid, snap)
@@ -1505,9 +1526,9 @@ class AgentBackend:
         ]
 
     def require_personnel_editor(self, member_token, project_id, member_id):
-        _, entry, _, snap = self._verify_project(
-            member_token, project_id
-        )
+        profile_scope = getattr(self.runtime.plane, 'fresh_profile_scope', nullcontext)
+        with profile_scope():
+            _, entry, _, snap = self._verify_project(member_token, project_id)
         roster = self._roster_or_none(project_id, snap)
 
         if (
@@ -2080,7 +2101,7 @@ def _recommendation_view(st: AgentGraphState, action: Any) -> RecommendationView
     lựa chọn đi qua EDIT → F07 validate + F06 approval + F07 revalidate như mọi thay đổi khác."""
     rec, outcome = st.recommendation, st.f03_outcome
     rec_id = getattr(action, 'recommendation_id', None)
-    if rec_id is not None and action.source_feature == SourceFeature.F01:
+    if rec_id is not None and action.source_feature in (SourceFeature.F01, SourceFeature.F02):
         # §4.5: F03 cho TỪNG hạng mục F01 (state.item_recommendations; guard F01 đã đối chiếu id + title + project).
         item_rec = st.item_recommendations.get(rec_id)
         if item_rec is None or item_rec.recommendation_id != rec_id or item_rec.project_id != action.project_id:
@@ -2392,6 +2413,7 @@ class PlaneRoleDirectory:
         self._scope: dict[str, str] = {}
         self._scope_until = float('-inf')
         self._good_at: float | None = None
+        self._discovery_complete = False
         self.error: str | None = None
         self.failure: ReadFailure | None = None
 
@@ -2437,6 +2459,7 @@ class PlaneRoleDirectory:
             with self._lock:
                 now = self._clock()
                 self.failure = failure if found is None else None
+                self._discovery_complete = found is not None
                 if found is not None:
                     self._scope = {p.project_id: p.name for p in found}
                     self._scope_until = now + self.SCOPE_TTL_S
@@ -2463,7 +2486,8 @@ class PlaneRoleDirectory:
 
     def discovered_names(self) -> tuple[dict[str, str], bool]:
         names = self._projects()
-        return names, self.error is None
+        with self._lock:
+            return names, self._discovery_complete and names == self._scope
 
     def projects_of_member(self, member_id: str) -> frozenset[str]:
         """actor_projects cho adapter list_projects: chỉ là phạm vi hiển thị; quyền luôn kiểm tra qua roster."""
@@ -2478,24 +2502,32 @@ class PlaneRoleDirectory:
         """member_id có role_slug WORKSPACE = 'owner' theo Plane, đọc MỚI mỗi lần hỏi (adapter live dùng chung hồ sơ
         workspace tối đa PROFILE_SHARE_S). Không đọc được / adapter không hỗ trợ → rỗng: không ai được coi là Workspace
         Owner (Project Admin vẫn theo project role) — fail closed, thu hồi có hiệu lực ở lần kiểm tra kế tiếp."""
-        fn = getattr(self._plane, 'workspace_member_roles', None)
-        if not callable(fn):
-            return frozenset()
+        return self.workspace_owner_evidence(None)[0]
+
+    def workspace_owner_evidence(self, member_ids: set[str] | None) -> tuple[frozenset[str], bool]:
+        if member_ids == set():
+            return frozenset(), True
+        scoped = getattr(self._plane, 'workspace_member_roles_for', None)
         try:
-            res = fn(timeout_s=self.OWNER_READ_TIMEOUT_S)
-        except Exception:  # noqa: BLE001
-            return frozenset()
+            if member_ids is not None and callable(scoped):
+                res = scoped(member_ids=member_ids, timeout_s=self.OWNER_READ_TIMEOUT_S)
+            else:
+                res = self._plane.workspace_member_roles(timeout_s=self.OWNER_READ_TIMEOUT_S)
+        except Exception:
+            return frozenset(), False
         data = getattr(res, 'data', None)
         if getattr(res, 'status', None) not in ('SUCCESS', 'INCOMPLETE') or not isinstance(data, dict):
-            return frozenset()
-        return frozenset(m for m, r in data.items() if r == WORKSPACE_OWNER_SLUG)
+            return frozenset(), False
+        covered = (res.status == 'SUCCESS' and res.read_complete if member_ids is None
+                   else all(isinstance(data.get(mid), str) and data[mid] for mid in member_ids))
+        return frozenset(m for m, r in data.items() if r == WORKSPACE_OWNER_SLUG), covered
 
     def scope_of(self, member: Any, *, owners: frozenset[str] | None = None) -> str | None:
         """Phạm vi quản lý của dòng roster (management_scope). owners=None → đọc workspace_owners() khi cần."""
         if management_scope(member, workspace_owner=True) is None:
             return None                                    # không thể có vai trò: không đọc thêm
         if owners is None:
-            owners = self.workspace_owners()
+            owners, _ = self.workspace_owner_evidence({member.member_id})
         return management_scope(member, workspace_owner=getattr(member, 'member_id', None) in owners)
 
     def role_of(self, member: Any, *, owners: frozenset[str] | None = None) -> ApproverRole | None:
@@ -2791,6 +2823,7 @@ class WorkspaceOverview:
     names_complete: bool
     directory_error: str | None
     fetched_at: datetime
+    generations: dict[str, str | None] = field(default_factory=dict)
 
 
 @dataclass

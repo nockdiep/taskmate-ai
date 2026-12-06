@@ -229,6 +229,8 @@ def _members_tab(wi, o: ProjectOverview) -> None:
 
 def render(actor) -> None:
     backend, token = common.get_backend(), common.token()
+    read_generations = getattr(backend, 'dashboard_generations', None)
+    generations = read_generations([actor.project_id]) if callable(read_generations) else {}
     try:
         with st.spinner('Đang tải dữ liệu dự án…'):
             dashboard_views = getattr(backend, 'dashboard_views', None)
@@ -244,6 +246,8 @@ def render(actor) -> None:
         layout.page_header(actor, actor.project_name, icon_name='folder')
         common.handle_error(e)
         return
+    if generations:
+        common.watch_dashboard_generations(backend, generations)
     o = build_overview(wi)
     with st.container(key='tm_back'):
         if st.button(f'← {common.ALL_SCOPE_LABEL}', key='tm_project_all_projects', type='secondary'):

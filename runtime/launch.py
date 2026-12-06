@@ -17,7 +17,7 @@ import time
 from urllib.request import urlopen
 from uuid import UUID
 
-from shared.config import (PLANE_MCP_PIN, WRITE_TOKEN_ENV, llm_api_key_env, llm_provider_from_env, load_dotenv,
+from shared.config import (PLANE_MCP_PIN, WRITE_TOKEN_ENV, llm_api_key_env, llm_provider_from_env, load_ui_dotenv,
                            load_settings)
 
 # F08 (worker ghi Plane) không giữ bất kỳ credential LLM nào, của mọi provider.
@@ -54,7 +54,7 @@ def prepare_config(project: str | None, actors_file: Path | None, port: int, *, 
     cần danh bạ; 'directory': danh bạ --actors-file như giai đoạn 1A. project=<uuid>: chế độ cũ, cần danh bạ."""
     from ui.agent_backend import ActorDirectory, _load_actors
 
-    load_dotenv()
+    load_ui_dotenv()
     errors = []
     try:
         token = executor_token()

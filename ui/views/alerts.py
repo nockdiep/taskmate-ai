@@ -171,6 +171,7 @@ def claim_html(res: dict[str, Any], names: dict[str, str] | None = None) -> str:
 
 
 ALERTS_CACHE_KEY = 'tm_alerts_cache'
+_FILTER_STATE_KEY = '_alerts_filters'
 REFRESH_S = 5                      # tự cập nhật từ store nội bộ (không Plane / AI)
 SCOPE_RECHECK_S = common.OVERVIEW_TTL_S   # kiểm lại quyền dự án LIVE trên Plane định kỳ (và ngay khi có dấu hiệu đổi)
 VIEW_LABEL = {'VISIBLE': 'Đang hiển thị', 'HIDDEN': 'Đã ẩn', 'ALL': 'Tất cả'}
@@ -196,12 +197,15 @@ def _cache(token: str | None) -> dict[str, Any] | None:
     return cache if isinstance(cache, dict) and cache.get('owner') == _owner(token) else None
 
 
-def _verify(backend, token) -> dict[str, Any]:
+def _verify(backend, token, project_id: str | None) -> dict[str, Any]:
     """Danh sách nhóm cảnh báo + KIỂM QUYỀN LIVE (backend.list_alerts đọc roster Plane). Không chạy đồng bộ, không AI."""
     import time
-    data = backend.list_alerts(token)
-    cache = {'owner': _owner(token), 'verified_at': time.monotonic(), 'rows': list(data.get('alerts') or []),
-             'projects': dict(data.get('projects') or {}), 'last_sync_at': data.get('last_sync_at'),
+    data = backend.list_alerts(token, project_id=project_id) if project_id is not None else backend.list_alerts(token)
+    projects = {pid: name for pid, name in (data.get('projects') or {}).items()
+                if project_id is None or pid == project_id}
+    rows = [row for row in data.get('alerts') or [] if row['project_id'] in projects]
+    cache = {'owner': _owner(token), 'project_id': project_id, 'verified_at': time.monotonic(), 'rows': rows,
+             'projects': projects, 'last_sync_at': data.get('last_sync_at'),
              'analyzing': [], 'notice': None}
     st.session_state[ALERTS_CACHE_KEY] = cache
     return cache
@@ -226,9 +230,10 @@ def _merge(cache: dict[str, Any], act: dict[str, Any]) -> None:
     - dự án mà roster đồng bộ vẫn cho quyền: thay bằng danh sách nhóm hiện hành (nhóm mới hiện, nhóm đóng biến mất);
     - dự án chưa có roster đồng bộ: giữ thẻ đã tải, cập nhật trạng thái; thẻ đã đóng biến mất;
     - dự án bị loại theo roster đồng bộ: bỏ toàn bộ thẻ và kiểm lại quyền LIVE ở lượt kế tiếp."""
-    revoked = set(act.get('revoked_projects') or [])
+    projects = cache['projects']
+    revoked = set(act.get('revoked_projects') or []) & projects.keys()
     groups = act.get('groups')
-    content = set(act.get('content_projects') or []) - revoked if groups is not None else set()
+    content = (set(act.get('content_projects') or []) & projects.keys()) - revoked if groups is not None else set()
     live = act.get('alerts') or {}
     rows = [dict(g) for g in groups or [] if g.get('project_id') in content]
     for r in cache['rows']:
@@ -250,7 +255,9 @@ def _merge(cache: dict[str, Any], act: dict[str, Any]) -> None:
     if 'last_sync_at' in act:
         cache['last_sync_at'] = act['last_sync_at']
     if 'analyzing' in act:
-        cache['analyzing'] = list(act.get('analyzing') or [])
+        selected = cache.get('project_id')
+        cache['analyzing'] = [job for job in act.get('analyzing') or []
+                              if selected is None or job.get('project_id') in cache['projects']]
 
 
 def _poll(backend, token, cache: dict[str, Any], alert_ids: list[str] | None = None) -> None:
@@ -268,7 +275,8 @@ def _poll(backend, token, cache: dict[str, Any], alert_ids: list[str] | None = N
 
 
 def render() -> None:
-    layout.page_header(None, 'Cảnh báo', 'Phát hiện chủ động từ dữ liệu Plane đã đồng bộ', icon_name='alert')
+    actor = common.current_actor()
+    layout.page_header(actor, 'Cảnh báo', actor.project_name if actor else common.ALL_SCOPE_LABEL, icon_name='alert')
     backend = common.get_backend()
     if not getattr(backend, 'alerts_enabled', False):
         st.info('Tính năng cảnh báo chưa bật.')
@@ -277,22 +285,22 @@ def render() -> None:
     if flash:
         st.info(flash)
     ui.html(_PAGE_CSS)
-    _live_page(backend, common.member_token())
+    _live_page(backend, common.member_token(), actor.project_id if actor else None)
 
 
 @st.fragment(run_every=REFRESH_S)
-def _live_page(backend, token) -> None:
+def _live_page(backend, token, project_id: str | None) -> None:
     """Toàn bộ nội dung trang tự cập nhật mỗi REFRESH_S giây từ store nội bộ (danh sách, kết quả, thống kê) — chỉ phần
     này vẽ lại, giữ bộ lọc và vị trí cuộn. Quyền dự án được kiểm LIVE khi tải lần đầu, định kỳ SCOPE_RECHECK_S và ngay
     khi roster đồng bộ cho thấy quyền đổi. Không gọi AI, không tạo job."""
     import time
     cache = _cache(token)
     try:
-        if cache is None:
+        if cache is None or cache.get('project_id') != project_id:
             with st.spinner('Đang tải cảnh báo…'):
-                cache = _verify(backend, token)
+                cache = _verify(backend, token, project_id)
         elif time.monotonic() - cache['verified_at'] >= SCOPE_RECHECK_S:
-            cache = _verify(backend, token)
+            cache = _verify(backend, token, project_id)
     except BackendError as e:
         st.session_state.pop(ALERTS_CACHE_KEY, None)
         common.handle_error(e)
@@ -310,19 +318,29 @@ def _live_page(backend, token) -> None:
         return
     summary = st.container()
     running_box = st.container()
-    c1, c2, c3, c4 = st.columns(4)
-    pid = c1.selectbox('Dự án', ['', *projects], format_func=lambda p: projects.get(p, 'Tất cả'), key='tm_al_proj')
-    rule = c2.selectbox('Loại rủi ro', ['', *RULE_LABEL], format_func=lambda r: RULE_LABEL.get(r, 'Tất cả'),
+    saved = st.session_state.get(_FILTER_STATE_KEY)
+    if saved and saved['owner'] == cache['owner']:
+        for key, value in saved['values'].items():
+            st.session_state.setdefault(key, value)
+    c1, c2, c3 = st.columns(3)
+    rule = c1.selectbox('Loại rủi ro', ['', *RULE_LABEL], format_func=lambda r: RULE_LABEL.get(r, 'Tất cả'),
                         key='tm_al_rule')
-    sev = c3.selectbox('Mức độ', ['', *SEVERITY_LABEL], format_func=lambda s: SEVERITY_LABEL.get(s, 'Tất cả'),
+    sev = c2.selectbox('Mức độ', ['', *SEVERITY_LABEL], format_func=lambda s: SEVERITY_LABEL.get(s, 'Tất cả'),
                        key='tm_al_sev')
-    view = c4.selectbox('Hiển thị', list(VIEW_LABEL), format_func=VIEW_LABEL.get, key='tm_al_view')
+    view = c3.selectbox('Hiển thị', list(VIEW_LABEL), format_func=VIEW_LABEL.get, key='tm_al_view')
+    st.session_state[_FILTER_STATE_KEY] = {
+        'owner': cache['owner'], 'values': {'tm_al_rule': rule, 'tm_al_sev': sev, 'tm_al_view': view},
+    }
     rows = [a for a in cache['rows']
-            if (not pid or a['project_id'] == pid) and (not rule or rule in _rules(a))
+            if (not rule or rule in _rules(a))
             and (not sev or a.get('severity') == sev)
             and (view == 'ALL' or bool(a.get('hidden')) == (view == 'HIDDEN'))]
+    last_sync_at = cache.get('last_sync_at') if project_id is None else max(
+        (row['snapshot_as_of'] for row in cache['rows'] if isinstance(row.get('snapshot_as_of'), datetime)),
+        default=None,
+    )
     with summary:
-        _summary(rows, cache.get('last_sync_at'))
+        _summary(rows, last_sync_at, show_sync=project_id is None or last_sync_at is not None)
     with running_box:
         _running(cache.get('analyzing') or [], cache['rows'])
     if not rows:
@@ -332,15 +350,16 @@ def _live_page(backend, token) -> None:
         _card_body(backend, token, a)
 
 
-def _summary(rows: list[dict[str, Any]], last_sync_at: Any) -> None:
+def _summary(rows: list[dict[str, Any]], last_sync_at: Any, *, show_sync: bool = True) -> None:
     """Ba ô thống kê THEO NHÓM cảnh báo (một Work Item = một cảnh báo) khớp bộ lọc + lần đồng bộ gần nhất."""
     analyzed = sum(1 for a in rows if live_analysis_state(a)['key'] in ('READY', 'ABSTAIN'))
     m1, m2, m3 = st.columns(3)
     m1.metric('Cảnh báo đang mở', len(rows))
     m2.metric('Chưa phân tích', len(rows) - analyzed)
     m3.metric('Đã phân tích', analyzed)
-    st.caption('Đồng bộ dữ liệu Plane gần nhất: '
-               + (_tz_time(last_sync_at) if isinstance(last_sync_at, datetime) else 'chưa có'))
+    if show_sync:
+        st.caption('Đồng bộ dữ liệu Plane gần nhất: '
+                   + (_tz_time(last_sync_at) if isinstance(last_sync_at, datetime) else 'chưa có'))
 
 
 def _running(analyzing: list[dict[str, Any]], rows: list[dict[str, Any]]) -> None:

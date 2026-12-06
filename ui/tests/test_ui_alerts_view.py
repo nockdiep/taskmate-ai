@@ -193,11 +193,16 @@ class CountingBackend(FakeBackend):
         super().__init__(rows)
         self.projects = projects
         self.calls = 0
+        self.scopes = []
+        self.live_groups = None
 
     def list_alerts(self, token, **kw):
         self.calls += 1
-        assert kw == {}                                  # không lọc ở backend: lọc tại chỗ
+        self.scopes.append(kw.get('project_id'))
         return {'alerts': self.rows, 'projects': self.projects}
+
+    def alert_activity(self, token, *, alert_ids=None):
+        return self.live_groups or {}
 
 
 def _app(monkeypatch, backend):
@@ -212,18 +217,56 @@ def _app(monkeypatch, backend):
     return AppTest.from_function(page, default_timeout=30).run()
 
 
-def test_filters_are_local_and_all_shows_every_project(monkeypatch):
-    rows = [alert(alert_id='a1', project_id='p1', rule='P01'), alert(alert_id='a2', project_id='p2', rule='P07'),
-            alert(alert_id='a3', project_id='p2', rule='P01')]
-    backend = CountingBackend(rows, {'p1': 'Dự án Web', 'p2': 'Dự án App'})
-    at = _app(monkeypatch, backend)
-    cards = lambda: len([b for b in at.button if (b.key or '').startswith('tm_al_act_')])   # noqa: E731
-    assert not at.exception and cards() == 3                                                # "Tất cả": đủ 2 dự án
-    at.selectbox(key='tm_al_proj').set_value('p2').run()
-    assert cards() == 2
+def test_sidebar_scope_controls_cards_stats_and_live_updates(monkeypatch):
+    from types import SimpleNamespace
+
+    from streamlit.testing.v1 import AppTest
+
+    from ui.views import common
+
+    rows = [alert(alert_id='a1', project_id='p1', rule='P01', snapshot_as_of=NOW + timedelta(hours=1)),
+            alert(alert_id='a2', project_id='p2', rule='P07', snapshot_as_of=NOW),
+            alert(alert_id='a3', project_id='p2', rule='P01', snapshot_as_of=NOW)]
+    backend = CountingBackend(rows, {'p1': 'Dự án Web', 'p2': 'MiniShop'})
+    backend.whoami = lambda token: SimpleNamespace(project_id=token, project_name=backend.projects[token])
+    monkeypatch.setattr(common, 'get_backend', lambda: backend)
+
+    def page():
+        import streamlit as st
+        from ui.views import alerts, common
+
+        def switch():
+            common.clear_ui_session()
+            if selected := st.session_state['test_sidebar_scope']:
+                st.session_state[common.TOKEN_KEY] = selected
+
+        st.sidebar.selectbox('Dự án', ['', 'p2'], key='test_sidebar_scope', on_change=switch)
+        alerts.render()
+
+    at = AppTest.from_function(page, default_timeout=30).run()
+
+    def check(*ids):
+        assert not at.exception, at.exception
+        assert {b.key for b in at.button if (b.key or '').startswith('tm_al_act_')} == {
+            f'tm_al_act_{alert_id}' for alert_id in ids
+        }
+        assert at.metric[0].value == str(len(ids))
+
+    check('a1', 'a2', 'a3')
+    at.sidebar.selectbox[0].set_value('p2').run()
+    check('a2', 'a3')
+    assert f'Đồng bộ dữ liệu Plane gần nhất: {view._tz_time(NOW)}' in [c.value for c in at.caption]
     at.selectbox(key='tm_al_rule').set_value('P01').run()
-    assert cards() == 1
-    assert backend.calls == 1                            # đổi bộ lọc không gọi lại backend / AI
+    check('a3')
+    backend.live_groups = {'groups': rows + [alert(alert_id='a4', project_id='p2', rule='P01')],
+                           'content_projects': ['p1', 'p2'],
+                           'analyzing': [{'alert_id': 'a1', 'project_id': 'p1', 'title': 'Outside scope'}]}
+    at.run()
+    check('a3', 'a4')
+    assert not any('Outside scope' in m.value for m in at.markdown)
+    at.sidebar.selectbox[0].set_value('').run()
+    check('a1', 'a3', 'a4')
+    assert backend.scopes == [None, 'p2', None]
     assert 'tm_al_refresh' not in [b.key for b in at.button]   # không còn nút Làm mới: trang tự cập nhật
 
 

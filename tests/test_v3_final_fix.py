@@ -201,6 +201,10 @@ def test_auto_analysis_off_detects_and_tracks_p06_but_calls_ai_only_on_request(t
         [a] = [x for x in s.by_rule('P01')]
         assert a['analysis_status'] == 'STALE'
         assert [j['state'] for j in s.alerts.jobs(a['alert_id'])] == ['SUCCEEDED']
+        s.alerts.auto_analyze = True
+        s.publish('g3', *_staffing_changed())
+        assert s.alerts.get_group(a['alert_id'])['analysis_status'] == 'STALE'
+        assert [j['state'] for j in s.alerts.jobs(a['alert_id'])] == ['SUCCEEDED']
         assert s.alerts.request_reanalysis(a['alert_id'], s.t)[1] == 'TOO_SOON'              # có giới hạn tần suất
         assert s.alerts.request_reanalysis(a['alert_id'], s.t + timedelta(minutes=11))[0]
     finally:

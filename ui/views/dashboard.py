@@ -286,6 +286,8 @@ def render() -> None:
     actor = common.require_actor()
     layout.page_header(actor, 'Chào mừng đến với TaskMate AI 👋', actor.project_name, icon_name='dashboard')
     backend, token = common.get_backend(), common.token()
+    read_generations = getattr(backend, 'dashboard_generations', None)
+    generations = read_generations([actor.project_id]) if callable(read_generations) else {}
     try:
         with st.spinner('Đang tải dữ liệu dự án…'):
             # Agent runtime: ba view dùng CHUNG một bản đọc Plane của lần dựng trang này (không đọc lại members/cycles).
@@ -299,6 +301,8 @@ def render() -> None:
     except BackendError as e:
         common.handle_error(e)
         return
+    if generations:
+        common.watch_dashboard_generations(backend, generations)
     now = datetime.now(timezone.utc)
     # Không giữ snapshot dữ liệu dự án trong session UI: thiết kế hiện tại chỉ cho UI giữ token opaque.
     if data_state(wi) == 'PARTIAL':

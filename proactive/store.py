@@ -351,8 +351,6 @@ class AlertStore:
         if not new and not reopened and fp == g['fingerprint']:
             c.execute('UPDATE alert_groups SET severity=?, title=?, risks_json=?, eligible_at=? WHERE group_id=?',
                       (*shared, gid))
-            if self.auto_analyze and self._missed_while_paused(c, gid):
-                self._enqueue(c, gid, fp, now)   # bật lại: nhóm phát sinh / đổi lúc tắt tự động
             return 'unchanged'
         # P06: một rủi ro đổi / thêm / hết (hoặc nhóm mở lại) → đánh giá lại cả nhóm
         c.execute("UPDATE alert_groups SET severity=?, title=?, risks_json=?, eligible_at=?, fingerprint=?, "
@@ -363,24 +361,6 @@ class AlertStore:
                   f"{_ACTIVE}", (gid, fp))
         self._enqueue(c, gid, fp, now, manual=manual)
         return 'new' if new else 'changed'
-
-    @staticmethod
-    def _missed_while_paused(c: sqlite3.Connection, gid: str) -> bool:
-        """Nhóm cần phân tích nhưng KHÔNG có job cho fingerprint hiện tại — chỉ xảy ra khi nó phát sinh / đổi / bị
-        P06 đánh STALE (CHANGED) lúc phân tích tự động đang tắt. Không đụng: đã có job (kể cả FAILED/SUCCEEDED đã chạy),
-        STALE do dữ liệu UNKNOWN (P06 giữ theo dõi, không enqueue)."""
-        g = c.execute('SELECT analysis_status, fingerprint FROM alert_groups WHERE group_id=?', (gid,)).fetchone()
-        if g is None or g['analysis_status'] not in ('PENDING', 'STALE'):
-            return False
-        if c.execute(f"SELECT 1 FROM analysis_jobs WHERE alert_id=? AND fingerprint=? AND state IN {_ACTIVE}",
-                     (gid, g['fingerprint'])).fetchone():
-            return False
-        if g['analysis_status'] == 'PENDING':
-            return c.execute('SELECT 1 FROM analysis_jobs WHERE alert_id=? AND fingerprint=?',
-                             (gid, g['fingerprint'])).fetchone() is None
-        unknown = c.execute('SELECT 1 FROM analysis_dependencies WHERE alert_id=? AND fingerprint=? AND unknown=1',
-                            (gid, g['fingerprint'])).fetchone()
-        return unknown is None
 
     def _enqueue(self, c: sqlite3.Connection, gid: str, fp: str, now: datetime, *, manual: bool = False,
                  keep_flag: bool = False) -> None:

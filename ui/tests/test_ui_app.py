@@ -171,7 +171,7 @@ def test_personnel_shows_skills_inline_and_opens_dialog_only_for_edit(backend, m
         assert 'Python · SQL' in _texts(at.markdown) and reads == [MKT] and not edit_checks
         at.button(key=f'tm_personnel_edit_{MKT}_{member.member_id}').click().run()
     assert not at.exception
-    assert reads == [MKT] and edit_checks == [(MKT, member.member_id)]
+    assert reads == [MKT] and not edit_checks
     assert at.text_area[0].label == 'Danh sách kỹ năng'
     assert any(button.label == 'Lưu tất cả' for button in at.button)
 

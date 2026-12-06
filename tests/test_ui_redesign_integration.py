@@ -131,6 +131,58 @@ def test_overview_reads_only_allowed_projects_without_changing_context_or_writin
     assert len(calls) == 2                                            # Làm mới thủ công
 
 
+def test_dashboard_refreshes_cached_work_items_only_after_generation_is_published(ws_ui, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from datetime import datetime, timezone
+
+    from streamlit.testing.v1.local_script_runner import LocalScriptRunner
+    from runtime.v3 import V3Services
+    from sync.read_adapter import CachedPlaneRead
+    from sync.store import SyncStore
+    from ui.views import common
+
+    b = ws_ui.backend
+    token = b.login_member(OWNER_M)
+    initial = b.workspace_overview_views(token)
+    [item, *_] = next(e.view.items for e in initial.entries if e.project.project_id == SBX)
+    new_item = item.model_copy(update={'work_item_id': 'new-dashboard-item', 'title': 'New Dashboard Work Item'})
+    now = datetime.now(timezone.utc)
+    store = SyncStore(tmp_path / 'dashboard.sqlite3')
+    monkeypatch.setattr(b, 'v3', V3Services(workspace='ws', gateway=CachedPlaneRead(b.runtime.plane, store, workspace='ws')))
+    try:
+        first = store.begin('ws', SBX, 'FULL', now)
+        store.stage('ws', SBX, first, 'WORK_ITEM', [(item.work_item_id, item.model_dump_json())], now)
+        store.publish('ws', SBX, first, now, page_count=1, full=True)
+        at = _overview(ws_ui, token, None)
+
+        def displayed():
+            data = at.session_state[common.OVERVIEW_CACHE_KEY]['data']
+            return data.generations[SBX], [i.work_item_id for e in data.entries if e.project.project_id == SBX
+                                           for i in e.view.items]
+
+        second = store.begin('ws', SBX, 'FULL', now)
+        store.stage('ws', SBX, second, 'WORK_ITEM', [(i.work_item_id, i.model_dump_json()) for i in (item, new_item)], now)
+        at.run()
+        assert not at.exception and displayed() == (first, [item.work_item_id])
+
+        store.publish('ws', SBX, second, now, page_count=1, full=True)
+        # Trigger the scheduled Dashboard fragment the same way a connected browser does.
+        fragment_id, = at._fragment_storage._fragments
+        request_rerun = LocalScriptRunner.request_rerun
+
+        def tick(runner, request):
+            runner._requests.on_scriptrunner_ready()
+            return request_rerun(runner, replace(request, fragment_id_queue=[fragment_id]))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(LocalScriptRunner, 'request_rerun', tick)
+            at.run()
+        generation, ids = displayed()
+        assert not at.exception and generation == second and set(ids) == {item.work_item_id, new_item.work_item_id}
+    finally:
+        store.close()
+
+
 def test_overview_entries_respect_phase1b_access_and_never_create_sessions(env):
     b = env.backend
     m = b.login_member(OWNER_M)

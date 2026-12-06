@@ -71,6 +71,28 @@ def test_fast_sync_carries_over_static_kinds_and_full_after_reconcile_window(env
     assert gens.count('PUBLISHED') <= 2
 
 
+def test_due_fast_sync_refreshes_items_after_full_metadata_failure(env):
+    clock, plane, store, svc, published = env
+    initial = svc.sync_project(P)
+    assert initial.status == 'PUBLISHED'
+    last_full = store.head(WS, P)['last_full_at']
+    work_items = plane.data['work_items'][P]
+    work_items.append({**work_items[0], 'work_item_id': 'new-item'})
+    clock.advance(901)
+    plane.errors['list_states'] = [ErrorCode.TIMEOUT] * 4
+    [failed] = svc.run_cycle()
+    assert (failed.mode, failed.error_code) == ('FULL', 'INCOMPLETE_STATE')
+    assert svc.run_cycle() == [] and len(published) == 1
+    clock.advance(backoff_for(0) + 1)
+    [fresh] = svc.run_cycle()
+    assert fresh.mode == 'FAST' and fresh.status == 'PUBLISHED'
+    rows, _ = store.entities(WS, P, 'WORK_ITEM')
+    assert any(row['work_item_id'] == 'new-item' for row in rows)
+    assert published[-1] == (P, fresh.generation_id)
+    assert store.head(WS, P)['last_full_at'] == last_full
+    assert svc.due(P, clock.now()) == 'FULL'
+
+
 def test_lease_fencing_blocks_second_worker(env):
     clock, plane, store, svc, _ = env
     other = SyncService(store, plane, workspace=WS, project_ids=lambda: [P], now=clock.now)

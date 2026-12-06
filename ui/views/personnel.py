@@ -191,12 +191,9 @@ def render_directory(backend, token, project_token, members, profiles_by_member,
                 details, actions = st.columns([5, 2], vertical_alignment="center")
                 if actions.button("Chỉnh sửa hồ sơ", icon=":material/edit:",
                                   key=f"tm_personnel_edit_{m.project_id}_{m.member_id}"):
-                    try:
-                        backend.require_personnel_editor(token, m.project_id, m.member_id)
-                    except BackendError as exc:
-                        common.handle_error(exc)
-                    else:
-                        edit(m, profiles)
+                    # The dialog displays this page's verified data. Each save/delete
+                    # rechecks the session, owner role and target membership server-side.
+                    edit(m, profiles)
             details.markdown(f"**{common.md_inline(m.preferred_name)}**")
             if profiles:
                 details.markdown(" · ".join(common.md_inline(p.skill) for p in profiles))

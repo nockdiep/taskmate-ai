@@ -23,7 +23,7 @@ from sync.store import SyncStore
 
 logger = logging.getLogger(__name__)
 
-POLL_S = 300.0
+POLL_S = 60.0
 FULL_RECONCILE_S = 900.0
 CONCURRENCY = 3
 BACKOFF_MIN_S = 30.0
@@ -31,6 +31,7 @@ BACKOFF_MAX_S = 300.0
 LEASE_TTL_S = 120.0
 FAST_KINDS = ('MEMBER', 'WORK_ITEM')
 CARRY_KINDS = ('STATE', 'CYCLE', 'LABEL')
+FULL_ONLY_ERRORS = {f'INCOMPLETE_{kind}' for kind in CARRY_KINDS}
 _READERS = {'MEMBER': 'list_members', 'WORK_ITEM': 'search_work_items', 'STATE': 'list_states',
             'CYCLE': 'list_cycles', 'LABEL': 'list_labels'}
 _ID = {'MEMBER': 'member_id', 'WORK_ITEM': 'work_item_id'}
@@ -222,11 +223,16 @@ class SyncService:
             return 'FULL' if not nxt or datetime.fromisoformat(nxt) <= now else None
         if head.get('next_attempt_at') and datetime.fromisoformat(head['next_attempt_at']) > now:
             return None
+        last = head.get('last_success_at')
+        fast_due = not last or (now - datetime.fromisoformat(last)).total_seconds() >= self.poll_s
+        # After backoff, a static metadata failure must not keep delaying already-due Work Items.
+        # FAST still verifies both dynamic kinds and leaves last_full_at due for reconciliation.
+        if fast_due and head.get('last_error_code') in FULL_ONLY_ERRORS:
+            return 'FAST'
         last_full = head.get('last_full_at')
         if not last_full or (now - datetime.fromisoformat(last_full)).total_seconds() >= self.full_reconcile_s:
             return 'FULL'
-        last = head.get('last_success_at')
-        if not last or (now - datetime.fromisoformat(last)).total_seconds() >= self.poll_s:
+        if fast_due:
             return 'FAST'
         return None
 

@@ -121,7 +121,7 @@ def test_persistent_transient_failure_gives_up_after_one_retry_within_budget():
 def test_shared_deadline_caps_each_read():
     plane = Scripted(_ok())
     b = PlaneReadSnapshotBridge(plane, SBX, timeout_s=10.0, deadline=time.monotonic() + 2.0)
-    assert b.list_members().complete and plane.calls[0] <= 2.0 * 0.6 + 0.01        # phần còn lại của ngân sách chung
+    assert b.list_members().complete and 1.9 < plane.calls[0] <= 2.0
 
 
 def test_retry_after_parsing_and_status_mapping():

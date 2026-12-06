@@ -21,6 +21,7 @@ NAV: list[tuple[str, str, str]] = [
     ('chat', 'AI Workspace', 'chat_bubble'),
     ('review', 'Phê duyệt', 'fact_check'),
     ('work_items', 'Work Items', 'list_alt'),
+    ('personnel', 'Nhân sự', 'groups'),
     ('trace', 'Trace & Audit', 'shield'),
     ('settings', 'Cài đặt', 'settings'),
 ]

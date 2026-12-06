@@ -21,7 +21,7 @@ from ui.demo_backend import BackendError
 
 st_testing = pytest.importorskip('streamlit.testing.v1')
 APP = str(Path(__file__).resolve().parents[1] / 'ui' / 'app.py')
-EXPECTED_PAGES = {'dashboard', 'chat', 'review', 'work_items', 'trace', 'settings', 'proposal', 'history'}
+EXPECTED_PAGES = {'dashboard', 'chat', 'review', 'work_items', 'personnel', 'trace', 'settings', 'proposal', 'history'}
 UNSUPPORTED_BUTTONS = {'Hoàn tác', 'Duyệt & tạo', 'Đổi dự án'}
 
 

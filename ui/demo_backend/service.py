@@ -1101,6 +1101,15 @@ class DemoBackend:
 
     # ------------------------------------------------------------------ Work Items (READ-only)
 
+    def list_project_members(self, token: str | None) -> list[MemberSummary]:
+        actor, _ = self._ctx(token)
+        with self._lock:
+            reader = self._state[actor.project_id].svc.store.reader()
+            page = reader.list_members(actor.project_id)
+        if not page.complete:
+            raise BackendError(ErrorCode.PAGINATION_INCOMPLETE, 'Chưa tải được đầy đủ danh sách thành viên Plane.')
+        return [m for m in page.items if m.project_id == actor.project_id]
+
     def get_work_items_view(self, token: str | None) -> WorkItemsView:
         """Đọc Work Item / member / cycle / label của project trong phiên qua adapter READ của Plane MOCK.
 

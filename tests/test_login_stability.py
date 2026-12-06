@@ -195,6 +195,34 @@ def test_login_reads_the_project_where_member_was_seen_first_and_grants_immediat
     assert set(_roster_pids(env)) == {SBX, DEV}
 
 
+def test_first_overview_completes_slow_live_roster_without_duplicate_reads(env, monkeypatch):
+    import runtime.wiring as wiring
+
+    b = env.backend
+    b.list_login_members()
+    env.state.requests.clear()
+    token = b.login_member(OWNER_M)
+    [remaining_project] = {SBX, DEV} - set(_roster_pids(env))
+    read_members = env.read.list_members
+    calls = []
+    elapsed = 0.0
+    monkeypatch.setattr(wiring, 'time', NS(monotonic=lambda: time.monotonic() + elapsed))
+
+    def cold_roster(*, project_id, timeout_s, **kwargs):
+        nonlocal elapsed
+        calls.append(project_id)
+        elapsed += min(timeout_s, 9.0)  # REST membership plus workspace profile lookup
+        if timeout_s < 9.0:
+            return _error(ErrorCode.TIMEOUT)
+        return read_members(project_id=project_id, timeout_s=timeout_s, **kwargs)
+
+    monkeypatch.setattr(env.read, 'list_members', cold_roster)
+    overview = b.workspace_overview_views(token)
+    assert not overview.unverified
+    assert {entry.project.project_id for entry in overview.entries if entry.view.read_complete} == {SBX, DEV}
+    assert calls == [remaining_project]
+
+
 def test_transient_roster_incomplete_at_login_is_retried_and_succeeds(env):
     b = env.backend
     env.faults.plan[SBX] = [httpx.Response(503, headers={'Retry-After': '1'})]

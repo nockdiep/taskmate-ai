@@ -41,7 +41,7 @@ from agent.runner import ThreadBusyError
 from agent.routing import read_only_recommendation
 from agent.state import AgentGraphState
 from runtime import Runtime, StaticSessionDirectory, build_runtime
-from runtime.wiring import PlaneReadSnapshotBridge
+from runtime.wiring import DEFAULT_READ_TIMEOUT_S, PlaneReadSnapshotBridge
 from plane import telemetry as plane_telemetry
 from plane.read_failure import ReadFailure
 from shared.models import (
@@ -51,6 +51,7 @@ from shared.models import (
     SourceFeature,
     StopReason,
     ToolBudget,
+    MemberSummary,
     EventEnvelope,
     ProjectSummary,
     ReviewDecisionInput,
@@ -791,10 +792,13 @@ class AgentBackend:
         plane_names, names_complete = self._plane_project_names(rec.member_id)
         entries, unverified = [], []
         pids = sorted(directory.candidate_projects(rec.member_id))
+        # Lần đầu, roster chưa đọc phải tải cả membership REST và hồ sơ workspace trong cùng một lượt.
+        roster_timeout = FIRST_OVERVIEW_ROSTER_TIMEOUT_S if handoff is not None else DEFAULT_READ_TIMEOUT_S
 
         def read(pid: str):
             # Chỉ phần đọc Plane chạy song song (giới hạn 3 luồng); quyền vẫn xác minh từng dự án bằng roster mới.
-            snap = (_snapshots or {}).get(pid) or PlaneReadSnapshotBridge(self.runtime.plane, pid)
+            snap = (_snapshots or {}).get(pid) or PlaneReadSnapshotBridge(
+                self.runtime.plane, pid, timeout_s=roster_timeout)
             status, entry, member = self._access(rec.member_id, pid, snap)
             view = None
             if status == 'OK':
@@ -803,10 +807,9 @@ class AgentBackend:
                                    plane_member_id=rec.member_id, taskmate_role=entry.taskmate_role,
                                    plane_role=member.role or 'unknown', scope=entry.scope)
                 # Quyền đã xác minh bằng roster LIVE (snap); dữ liệu hiển thị đọc qua cache nếu bật (V3.2 §6).
-                # Snapshot nhận từ lần đăng nhập mang deadline của lần đăng nhập: chỉ dùng lại ROSTER; Work Item đọc bằng
-                # bridge mới (ngân sách riêng của overview).
+                # Lần đầu, Work Item dùng ngân sách đọc thông thường, độc lập với thời hạn đọc roster.
                 data = self._cache_bridge(pid) or (PlaneReadSnapshotBridge(self.runtime.plane, pid)
-                                                   if handoff and pid in handoff else snap)
+                                                   if handoff is not None else snap)
                 view = self._workspace_dashboard_view(ctx, data, roster=snap)
             return status, entry, member, view, snap.failure('list_members')
 
@@ -1422,6 +1425,128 @@ class AgentBackend:
                           audit_events=sorted(audits, key=lambda e: e.occurred_at), trace_events=_dedupe(events),
                           batch_summaries=batches, plane_writes=writes)
 
+    def list_project_members(self, token: str | None) -> list[MemberSummary]:
+        actor, _, _ = self._ctx(token)
+        roster = self._roster_or_none(actor.project_id, self._snapshot(actor))
+        if roster is None:
+            raise BackendError(ErrorCode.PAGINATION_INCOMPLETE, 'Chưa tải được đầy đủ danh sách thành viên Plane.')
+        return list(roster.values())
+
+    def personnel_view(self, member_token, *, project_id=None):
+        """Load profiles only for members of projects verified in this request."""
+        from ui.services.personnel_store import list_skills_for_members
+
+        rec = self._member(member_token)
+        directory = self._require_workspace()
+        members = {}
+        editable_projects = set()
+        incomplete = False
+        project_ids = [project_id] if project_id is not None else sorted(directory.candidate_projects(rec.member_id))
+
+        def verify(pid):
+            try:
+                _, entry, _, snap = self._verify_project(member_token, pid)
+            except BackendError:
+                if project_id is not None:
+                    raise
+                return None
+            return entry, self._roster_or_none(pid, snap)
+
+        if len(project_ids) > 1:
+            with ThreadPoolExecutor(max_workers=3, thread_name_prefix='personnel') as pool:
+                verified = list(pool.map(verify, project_ids))
+        else:
+            verified = list(map(verify, project_ids))
+
+        for pid, result in zip(project_ids, verified):
+            if result is None:
+                incomplete = True
+                continue
+            entry, roster = result
+            members.update(roster or {})
+            if entry.scope == SCOPE_WORKSPACE_OWNER:
+                editable_projects.add(pid)
+
+        path = Path(__file__).resolve().parents[1] / "data/ui_live_review/workspace-chuyen-de-thuc-te/f03/f03_index.sqlite3"
+        profiles = list_skills_for_members(path, members)
+        return list(members.values()), profiles, editable_projects, incomplete
+
+    def personnel_skills(self, member_token, project_id, member_id):
+        from pathlib import Path
+        from ui.services.personnel_store import list_skills
+
+        path = (
+            Path(__file__).resolve().parents[1]
+            / "data/ui_live_review/workspace-chuyen-de-thuc-te/f03/f03_index.sqlite3"
+        )
+
+        _, _, _, snap = self._verify_project(
+            member_token, project_id
+        )
+        roster = self._roster_or_none(project_id, snap)
+
+        if roster is None or member_id not in roster:
+            raise BackendError(
+                ErrorCode.FORBIDDEN,
+                "Không xác minh được quyền xem hồ sơ."
+            )
+
+        if not path.is_file():
+            raise ValueError("Không tìm thấy SQLite kỹ năng.")
+
+        return [
+            p.model_copy(update={
+                "evidence": [
+                    e for e in p.evidence
+                    if e.project_id in (None, project_id)
+                ]
+            })
+            for p in list_skills(path, member_id)
+        ]
+
+    def require_personnel_editor(self, member_token, project_id, member_id):
+        _, entry, _, snap = self._verify_project(
+            member_token, project_id
+        )
+        roster = self._roster_or_none(project_id, snap)
+
+        if (
+            entry.scope != SCOPE_WORKSPACE_OWNER
+            or roster is None
+            or member_id not in roster
+        ):
+            raise BackendError(
+                ErrorCode.FORBIDDEN,
+                "Không có quyền sửa hồ sơ."
+            )
+        return roster[member_id]
+
+    def change_personnel_skill(
+        self, member_token, project_id, member_id,
+        *, skill_id=None, skill="",
+        level="UNSPECIFIED", note="", delete=False
+    ):
+        from ui.services.personnel_store import save_skill, delete_skill
+
+        path = (
+            Path(__file__).resolve().parents[1]
+            / "data/ui_live_review/workspace-chuyen-de-thuc-te/f03/f03_index.sqlite3"
+        )
+        member = self.require_personnel_editor(member_token, project_id, member_id)
+
+        if not path.is_file():
+            raise ValueError("Không tìm thấy SQLite kỹ năng.")
+
+        if delete:
+            delete_skill(path, member_id, skill_id)
+        else:
+            if not skill.strip():
+                raise ValueError("Nhập tên kỹ năng.")
+
+            save_skill(
+                path, member,
+                skill, level, note, skill_id
+            )
     def get_work_items_view(self, token: str | None) -> WorkItemsView:
         actor, _, _ = self._ctx(token)
         snap = self._snapshot(actor)    # WI-01: quyền LIVE trước khi đọc cache (như dashboard_views); lỗi → raise
@@ -2574,6 +2699,7 @@ mặc định 10s) — không tăng timeout, chỉ chặn tổng thời gian khi
 LOGIN_HINT_TTL_S = 600.0
 """Gợi ý thứ tự (dự án đã thấy thành viên trong danh sách hiển thị). Chỉ quyết định ĐỌC dự án nào trước — quyền luôn
 xác minh bằng roster đọc mới tại lúc đăng nhập."""
+FIRST_OVERVIEW_ROSTER_TIMEOUT_S = 20.0
 LOGIN_HANDOFF_TTL_S = 30.0
 """Roster đầy đủ đọc trong lần đăng nhập được Dashboard tổng hợp ĐẦU TIÊN của đúng phiên đó dùng lại (một lần, trong
 TTL này) — tránh đọc lại cùng roster vài giây sau. Hết hạn → overview đọc lại như thường."""

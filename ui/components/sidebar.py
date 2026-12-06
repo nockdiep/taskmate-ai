@@ -46,6 +46,7 @@ GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
     ('Làm việc', [('chat', 'AI Workspace', 'chat_bubble'), ('work_items', 'Work Items', 'list_alt'),
                   ('review', 'Phê duyệt', 'fact_check')]),
     ('Theo dõi', [('dashboard', 'Dashboard', 'dashboard'), ('alerts', 'Cảnh báo', 'notifications'),
+                  ('personnel', 'Nhân sự', 'groups'),
                   ('history', 'Lịch sử', 'history'), ('trace', 'Trace & Audit', 'shield')]),
 ]
 BOTTOM = [('settings', 'Cài đặt', 'settings')]

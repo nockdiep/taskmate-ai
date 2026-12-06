@@ -28,6 +28,7 @@ from ui.views import (  # noqa: E402
     history,
     layout,
     login,
+    personnel,
     proposal,
     review,
     settings,
@@ -41,6 +42,7 @@ inject_theme()   # CSS hiện có (giữ nguyên font) + CSS redesign (màu, sid
 _RENDER = {
     'dashboard': dashboard.render, 'chat': chat.render, 'review': review.render,
     'work_items': work_items.render, 'trace': trace.render, 'settings': settings.render,
+    'personnel': personnel.render,
 }
 
 

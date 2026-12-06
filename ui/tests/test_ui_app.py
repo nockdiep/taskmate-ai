@@ -31,7 +31,7 @@ P, MKT = 'proj-taskmate-demo', 'proj-marketing-demo'
 OWNER, MEMBER = 'demo-user-an', 'demo-user-binh'
 TIMEOUT = 30
 DASHBOARD_TITLE = 'Chào mừng đến với TaskMate AI 👋'
-PAGE_KEYS = {'dashboard', 'chat', 'review', 'work_items', 'trace', 'settings', 'proposal'}
+PAGE_KEYS = {'dashboard', 'chat', 'review', 'work_items', 'personnel', 'trace', 'settings', 'proposal'}
 
 
 @pytest.fixture
@@ -100,6 +100,85 @@ def test_login_opens_dashboard_and_ui_keeps_only_opaque_token(backend):
     assert backend.whoami(token).actor_id == MEMBER
     assert any(backend.whoami(token).display_name in m for m in _texts(at.sidebar.markdown))
     assert all(MEMBER not in m for m in _texts(at.sidebar.markdown))
+
+
+def test_personnel_loads_on_open_and_searches_only_the_current_project(backend, monkeypatch):
+    reads = []
+    list_members = backend.list_project_members
+
+    def track_read(token):
+        reads.append(token)
+        return list_members(token)
+
+    monkeypatch.setattr(backend, 'list_project_members', track_read)
+    app = _login(_app(), MEMBER, MKT)
+    token = app.session_state[common.TOKEN_KEY]
+    assert reads == []
+    page = _view('personnel', token)
+    assert not page.exception and reads == [token]
+    assert {'**Phạm Quốc Dũng**', '**Trần Thị Bình**'} <= set(_texts(page.markdown))
+    assert not page.button
+    page.text_input[0].set_value('QUOC  dung').run()
+    assert '**Phạm Quốc Dũng**' in _texts(page.markdown)
+    assert '**Trần Thị Bình**' not in _texts(page.markdown)
+    page.text_input[0].set_value('Nguyễn Văn An').run()
+    assert 'Không tìm thấy nhân sự phù hợp.' in _texts(page.info)
+
+
+def test_personnel_shows_skills_inline_and_opens_dialog_only_for_edit(backend, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from streamlit.testing.v1.local_script_runner import LocalScriptRunner
+
+    token = backend.login_sandbox(MEMBER, MKT)
+    members = backend.list_project_members(token)
+    member = members[0]
+    skills = {member.member_id: [SimpleNamespace(skill='Python'), SimpleNamespace(skill='SQL')]}
+    editable_projects = {MKT}
+    reads = []
+    edit_checks = []
+
+    def personnel_view(member_token, *, project_id):
+        reads.append(project_id)
+        return members, skills, editable_projects, False
+
+    def require_personnel_editor(member_token, project_id, member_id):
+        edit_checks.append((project_id, member_id))
+
+    monkeypatch.setattr(backend, 'personnel_view', personnel_view, raising=False)
+    monkeypatch.setattr(backend, 'require_personnel_editor', require_personnel_editor, raising=False)
+    monkeypatch.setattr(common, 'is_workspace_mode', lambda: True)
+    monkeypatch.setattr(common, 'require_project', lambda: backend.whoami(token))
+    monkeypatch.setattr(common, 'is_all_scope', lambda: False)
+    at = AppTest.from_function(_render_view, args=('personnel',), default_timeout=TIMEOUT).run()
+    assert not at.exception and reads == [MKT]
+    assert 'Python · SQL' in _texts(at.markdown)
+    assert not at.text_area
+    assert {button.label for button in at.button} == {'Chỉnh sửa hồ sơ'}
+
+    # AppTest defaults to full reruns. Route the widget events as the browser would.
+    fragment_id, = at._fragment_storage._fragments
+    request_rerun = LocalScriptRunner.request_rerun
+
+    def rerun_directory(runner, request):
+        # The test runner queues an empty full run on construction.
+        runner._requests.on_scriptrunner_ready()
+        return request_rerun(runner, replace(request, fragment_id_queue=[fragment_id]))
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(LocalScriptRunner, 'request_rerun', rerun_directory)
+        at.text_input(key='tm_personnel_search').set_value(member.preferred_name).run()
+        assert 'Python · SQL' in _texts(at.markdown) and reads == [MKT] and not edit_checks
+        at.button(key=f'tm_personnel_edit_{MKT}_{member.member_id}').click().run()
+    assert not at.exception
+    assert reads == [MKT] and edit_checks == [(MKT, member.member_id)]
+    assert at.text_area[0].label == 'Danh sách kỹ năng'
+    assert any(button.label == 'Lưu tất cả' for button in at.button)
+
+    editable_projects.clear()
+    at.run()
+    assert 'Python · SQL' in _texts(at.markdown)
+    assert not at.button and not at.text_area
 
 
 def test_chat_input_returns_mock_reply(backend):

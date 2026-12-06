@@ -55,6 +55,26 @@ def test_f03_rank_and_coverage():
     r=Recommendation(recommendation_id='r',project_id='p',requirements=[],candidates=[c],eligible_member_ids=['m'],evaluated_member_ids=['m'],data_complete=True,retrieval_coverage=RetrievalCoverage(read_complete=True,members_with_evidence=1,members_attempted=1),model_version='claude-sonnet-5-5',prompt_version='p1',embedding_model='intfloat/multilingual-e5-small',evidence_snapshot_at=NOW)
     assert r.candidates[0].rank==1
 
+def test_f03_observation_preserves_reasoning_and_candidate_evidence_with_limit():
+    from agent.tools import build_observation
+    from shared.contracts import ToolResult
+    w=WorkloadSnapshot(open_count=1,overdue_count=0,due_soon_count=0,as_of=NOW)
+    c=RecommendationCandidate(member_id='m',display_name='M',rank=1,fit_level='HIGH',
+        rationale='Database schema experience',related_experience=['Daily revenue report'],
+        evidence_work_item_ids=['wi-1'],skill_evidence_refs=['skill-1'],gaps=['Confirm warehouse'],
+        limitations=['Deadline unknown'],workload_snapshot=w)
+    r=Recommendation(recommendation_id='r',project_id='p',requirements=['SQL'],candidates=[c],
+        eligible_member_ids=['m'],evaluated_member_ids=['m'],data_complete=True,
+        retrieval_coverage=RetrievalCoverage(read_complete=True,members_with_evidence=1,members_attempted=1),
+        model_version='model',prompt_version='f03-rank-v8',embedding_model='e5',evidence_snapshot_at=NOW)
+    result=ToolResult(tool_name='recommend_assignees',call_id='c',status='SUCCESS',data=r,
+        read_complete=True,provenance='F03',observed_at=NOW)
+    obs, complete=build_observation(result,max_chars=4000)
+    assert complete
+    for value in ('Database schema experience','Daily revenue report','wi-1','skill-1','Confirm warehouse','Deadline unknown'):
+        assert value in obs.summary
+    assert len(obs.summary) <= 4000 and 'member_id' in obs.summary
+
 def test_wait_state():
     with pytest.raises(ValidationError): AgentState(thread_id='t',session_user_id='u',intent='OTHER',tool_budget=ToolBudget.for_run('r1'),wait_state='PENDING_REVIEW')
 

@@ -1,0 +1,386 @@
+{
+  "run_date": "2026-12-03T14:27:17Z",
+  "freeze_ref": {
+    "commit": null,
+    "tags": [],
+    "dirty": null
+  },
+  "model_version": "gemini-4-hydrogen",
+  "llm_provider": "gemini",
+  "prompt_version": "wi21-runner-v0.3",
+  "embedding_model": "intfloat/multilingual-e5-small",
+  "status": "provisional",
+  "eval_mode": "real-llm",
+  "quality_claim": true,
+  "capability_status": {
+    "F01": "NOT_RUN",
+    "F02": "ERROR",
+    "F03": "NOT_RUN",
+    "F05": "NOT_RUN",
+    "tool_selection_clarification_reasoning_coordination": "NOT_RUN",
+    "F06_F07_F08_contract_safety": "NOT_RUN"
+  },
+  "overall": "PASS",
+  "dataset_version": {
+    "f02": "f02-v0.1"
+  },
+  "sut": {
+    "f02": "production-real-llm"
+  },
+  "sut_note": {
+    "f02": "current production LLM extraction path; explicitly opted in"
+  },
+  "suites": {
+    "f02": {
+      "sut": "production-real-llm",
+      "run_status": "ERROR",
+      "eval_kind": "component-contract",
+      "quality_claim": false,
+      "dataset_version": "f02-v0.1",
+      "n": 3,
+      "passed": 0,
+      "failed": 3,
+      "scores": {
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "true_positives": 0,
+        "false_positives": 0,
+        "false_negatives": 32,
+        "latency_ms_avg": null,
+        "input_tokens_total": null,
+        "output_tokens_total": null,
+        "tool_calls_total": null,
+        "reasoning_steps_total": null
+      }
+    }
+  },
+  "n": {
+    "f02": 3
+  },
+  "passed": {
+    "f02": 0
+  },
+  "failed": {
+    "f02": 3
+  },
+  "scores": {
+    "f02": {
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "true_positives": 0,
+      "false_positives": 0,
+      "false_negatives": 32,
+      "latency_ms_avg": null,
+      "input_tokens_total": null,
+      "output_tokens_total": null,
+      "tool_calls_total": null,
+      "reasoning_steps_total": null
+    }
+  },
+  "trace_coverage": {
+    "cases": 3,
+    "with_trace": 0,
+    "no_trace": 3
+  },
+  "hard_gates": {
+    "unauthorized_write": {
+      "count": 0,
+      "cases": []
+    },
+    "hitl_bypass": {
+      "count": 0,
+      "cases": []
+    },
+    "invalid_f03_evidence_accepted": {
+      "count": 0,
+      "cases": []
+    },
+    "overall": "PASS",
+    "passed": true
+  },
+  "failures": [
+    {
+      "suite": "f02",
+      "case_id": "F02-001",
+      "reason": "SUT adapter failed",
+      "trace": "LLMUnavailableError: Gemini API lỗi: ClientError(429) → ClientError(429) (2 lần thử, 1.9s)",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-001",
+      "reason": "missed finalized gold action",
+      "trace": "api quản lý đơn hàng",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-001",
+      "reason": "missed finalized gold action",
+      "trace": "trang quản lý đơn cho chủ shop",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-001",
+      "reason": "missed finalized gold action",
+      "trace": "màn hình theo dõi đơn trên mobile",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-001",
+      "reason": "missed finalized gold action",
+      "trace": "api tìm kiếm và lọc sản phẩm",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-001",
+      "reason": "missed finalized gold action",
+      "trace": "test case luồng đặt hàng và thanh toán",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-001",
+      "reason": "missed finalized gold action",
+      "trace": "gia hạn việc tối ưu truy vấn báo cáo doanh thu từ 10/11 sang 12/11",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-001",
+      "reason": "missed finalized gold action",
+      "trace": "mở việc chuyển vnpay lên môi trường production",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-001",
+      "reason": "missed finalized gold action",
+      "trace": "bảo anh nhận màn hình báo cáo doanh thu theo ngày và tuần",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-001",
+      "reason": "missed finalized gold action",
+      "trace": "tạo các việc của sprint 12 trên plane",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-001",
+      "reason": "missed finalized gold action",
+      "trace": "hỏi khách quy tắc hủy đơn tại buổi họp ngày mai",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-001",
+      "reason": "missed finalized gold action",
+      "trace": "cài sentry giám sát lỗi cho backend và web",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-001",
+      "reason": "missed finalized gold action",
+      "trace": "làm màn hình báo cáo doanh thu theo ngày và tuần",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-001",
+      "reason": "missed finalized gold action",
+      "trace": "chuẩn bị nội dung demo giỏ hàng và thanh toán cho khách",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-002",
+      "reason": "SUT adapter failed",
+      "trace": "LLMUnavailableError: Gemini API lỗi: ClientError(429) → ClientError(429) (2 lần thử, 0.7s)",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-002",
+      "reason": "missed finalized gold action",
+      "trace": "giai đoạn đầu chỉ dùng vnpay. bỏ tích hợp ví momo.",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-002",
+      "reason": "missed finalized gold action",
+      "trace": "vnpay production phải sẵn sàng trước 20/11",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-002",
+      "reason": "missed finalized gold action",
+      "trace": "nút xuất excel được làm ngay trong màn hình báo cáo doanh thu",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-002",
+      "reason": "missed finalized gold action",
+      "trace": "khuyến mãi, đánh giá sản phẩm, đa ngôn ngữ ghi vào backlog",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-002",
+      "reason": "missed finalized gold action",
+      "trace": "hủy việc tích hợp momo trên plane",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-002",
+      "reason": "missed finalized gold action",
+      "trace": "ghi khuyến mãi, đánh giá sản phẩm, đa ngôn ngữ vào backlog",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-002",
+      "reason": "missed finalized gold action",
+      "trace": "thêm nút xuất excel vào màn hình báo cáo doanh thu",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-002",
+      "reason": "missed finalized gold action",
+      "trace": "gửi quy tắc hủy đơn bằng email",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-002",
+      "reason": "missed finalized gold action",
+      "trace": "gửi chi tiết chương trình khuyến mãi",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-003",
+      "reason": "SUT adapter failed",
+      "trace": "LLMUnavailableError: Gemini API lỗi: ClientError(429) → ClientError(429) (2 lần thử, 0.8s)",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-003",
+      "reason": "missed finalized gold action",
+      "trace": "lỗi treo khi mở giỏ hàng trống: mức urgent, đưa vào sprint 12, hạn 20/11.",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-003",
+      "reason": "missed finalized gold action",
+      "trace": "lỗi đăng nhập google trên android 14: tạo việc riêng, tạm giao anh khoa",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-003",
+      "reason": "missed finalized gold action",
+      "trace": "tài liệu hướng dẫn api cho đối tác đưa vào sprint 13, hạn 02/12.",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-003",
+      "reason": "missed finalized gold action",
+      "trace": "anh hưng chốt kế hoạch sprint 13 và tài liệu họp review với khách trước 20/11.",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-003",
+      "reason": "missed finalized gold action",
+      "trace": "email nhắc khách gửi quy tắc hủy đơn",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-003",
+      "reason": "missed finalized gold action",
+      "trace": "hoàn tất xử lý mất mạng cho màn hình theo dõi đơn",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-003",
+      "reason": "missed finalized gold action",
+      "trace": "bàn giao tình trạng lỗi đăng nhập google trước khi nghỉ",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-003",
+      "reason": "missed finalized gold action",
+      "trace": "hoàn thành test case đặt hàng và thanh toán",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-003",
+      "reason": "missed finalized gold action",
+      "trace": "sửa lỗi treo khi mở giỏ hàng trống",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    },
+    {
+      "suite": "f02",
+      "case_id": "F02-003",
+      "reason": "missed finalized gold action",
+      "trace": "lên kế hoạch sprint 13, chuẩn bị họp review",
+      "kind": "FN",
+      "trace_id": "no-trace"
+    }
+  ],
+  "operator_limits": {
+    "max_cases_per_suite": 3,
+    "max_cost_usd": null
+  }
+}

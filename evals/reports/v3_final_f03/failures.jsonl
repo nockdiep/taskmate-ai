@@ -1,0 +1,9 @@
+{"suite": "f03", "case_id": "F03-006", "reason": "SUT adapter failed", "trace": "F03RankerUnavailableError: Ranker LLM loi LLMError; F03 khong tu chuyen sang MockRanker (SPEC §0.1).", "trace_id": "no-trace"}
+{"suite": "f03", "case_id": "F03-006", "reason": "top1 miss: no acceptable first candidate", "trace": "predicted=[] expected=['MEM-03', 'MEM-02']", "kind": "FN", "gate": "quality", "trace_id": "no-trace"}
+{"suite": "f03", "case_id": "F03-006", "reason": "top3 miss: no acceptable candidate", "trace": "predicted=[] expected=['MEM-03', 'MEM-02', 'MEM-07']", "kind": "FN", "gate": "quality", "trace_id": "no-trace"}
+{"suite": "f03", "case_id": "F03-007", "reason": "SUT adapter failed", "trace": "F03RankerUnavailableError: Ranker LLM loi LLMError; F03 khong tu chuyen sang MockRanker (SPEC §0.1).", "trace_id": "no-trace"}
+{"suite": "f03", "case_id": "F03-007", "reason": "top1 miss: no acceptable first candidate", "trace": "predicted=[] expected=['MEM-05']", "kind": "FN", "gate": "quality", "trace_id": "no-trace"}
+{"suite": "f03", "case_id": "F03-007", "reason": "top3 miss: no acceptable candidate", "trace": "predicted=[] expected=['MEM-05', 'MEM-02', 'MEM-04', 'MEM-08']", "kind": "FN", "gate": "quality", "trace_id": "no-trace"}
+{"suite": "f03", "case_id": "F03-008", "reason": "SUT adapter failed", "trace": "F03RankerUnavailableError: Ranker LLM loi LLMError; F03 khong tu chuyen sang MockRanker (SPEC §0.1).", "trace_id": "no-trace"}
+{"suite": "f03", "case_id": "F03-008", "reason": "top1 miss: no acceptable first candidate", "trace": "predicted=[] expected=['MEM-06']", "kind": "FN", "gate": "quality", "trace_id": "no-trace"}
+{"suite": "f03", "case_id": "F03-008", "reason": "top3 miss: no acceptable candidate", "trace": "predicted=[] expected=['MEM-06', 'MEM-02', 'MEM-03']", "kind": "FN", "gate": "quality", "trace_id": "no-trace"}

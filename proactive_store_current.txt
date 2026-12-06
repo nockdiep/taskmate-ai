@@ -1,0 +1,279 @@
+﻿"""Alert store (V3.2 §5, §8): alerts / analysis_jobs / alert_user_state + Adaptive P06.
+
+- Unique (workspace, project, rule, subject) cho alert; unique (alert_id, fingerprint) cho job → chống trùng.
+- P06 (adaptive): fingerprint đổi → alert OPEN với fingerprint mới, phân tích cũ STALE, job cũ SUPERSEDED, job mới
+  (tôn trọng cooldown 30 phút). Fingerprint không đổi → không phân tích lại (không vòng gọi LLM liên tục).
+- Snapshot ĐẦY ĐỦ không còn điều kiện → RESOLVED. Không bao giờ resolve từ dữ liệu thiếu (service chỉ gọi khi publish).
+- Job: claim bằng transaction ngắn + lease + fencing; hoàn tất chỉ khi token và fingerprint còn khớp; tối đa 2 lần thử.
+- Trạng thái đọc/ẩn theo từng user, không đổi trạng thái nghiệp vụ của alert.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from proactive.detectors import Finding
+
+COOLDOWN_S = 1800.0
+P02_GRACE_S = 86400.0
+MAX_ATTEMPTS = 2
+JOB_LEASE_S = 90.0
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS alerts (
+    alert_id TEXT PRIMARY KEY, workspace TEXT NOT NULL, project_id TEXT NOT NULL, rule TEXT NOT NULL,
+    subject_id TEXT NOT NULL, severity TEXT NOT NULL, title TEXT NOT NULL, fingerprint TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL, evidence_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('OPEN','RESOLVED')),
+    analysis_status TEXT NOT NULL CHECK (analysis_status IN ('PENDING','READY','FAILED','STALE','SKIPPED')),
+    analysis_json TEXT, analysis_fingerprint TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    resolved_at TEXT, UNIQUE (workspace, project_id, rule, subject_id));
+CREATE TABLE IF NOT EXISTS analysis_jobs (
+    job_id TEXT PRIMARY KEY, alert_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('QUEUED','RUNNING','SUCCEEDED','RETRY_WAIT','FAILED','SUPERSEDED')),
+    attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT NOT NULL, lease_until TEXT, fencing_token INTEGER
+    NOT NULL DEFAULT 0, safe_error_code TEXT, created_at TEXT NOT NULL, UNIQUE (alert_id, fingerprint));
+CREATE TABLE IF NOT EXISTS alert_user_state (
+    alert_id TEXT NOT NULL, member_id TEXT NOT NULL, read_at TEXT, dismissed_at TEXT,
+    PRIMARY KEY (alert_id, member_id));
+"""
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+class AlertStore:
+    def __init__(self, path: str | Path):
+        self.path = str(path)
+        if self.path != ':memory:':
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.path, check_same_thread=False, timeout=10, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
+        with self._lock:
+            self._conn.executescript(_SCHEMA)
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _tx(self):
+        store = self
+
+        class _T:
+            def __enter__(self_inner):
+                store._lock.acquire()
+                store._conn.execute('BEGIN IMMEDIATE')
+                return store._conn
+
+            def __exit__(self_inner, exc_type, *_):
+                try:
+                    store._conn.execute('ROLLBACK' if exc_type else 'COMMIT')
+                finally:
+                    store._lock.release()
+        return _T()
+
+    # ------------------------------------------------------------------ findings → alerts (+ P06)
+
+    def upsert_findings(self, workspace: str, project_id: str, snapshot_id: str, findings: Iterable[Finding],
+                        now: datetime) -> dict[str, int]:
+        """Snapshot ĐẦY ĐỦ của project → cập nhật alert. Trả số đếm {new, changed, unchanged, resolved}."""
+        stats = {'new': 0, 'changed': 0, 'unchanged': 0, 'resolved': 0}
+        seen: set[tuple[str, str]] = set()
+        with self._tx() as c:
+            for f in findings:
+                seen.add((f.rule, f.subject_id))
+                row = c.execute('SELECT * FROM alerts WHERE workspace=? AND project_id=? AND rule=? AND subject_id=?',
+                                (workspace, project_id, f.rule, f.subject_id)).fetchone()
+                ev = json.dumps({'evidence': f.evidence, 'refs': list(f.evidence_refs)}, ensure_ascii=False,
+                                default=str)
+                if row is None:
+                    aid = uuid.uuid4().hex
+                    c.execute("INSERT INTO alerts VALUES (?,?,?,?,?,?,?,?,?,?,'OPEN','PENDING',NULL,NULL,?,?,NULL)",
+                              (aid, workspace, project_id, f.rule, f.subject_id, f.severity, f.title, f.fingerprint,
+                               snapshot_id, ev, _iso(now), _iso(now)))
+                    self._enqueue(c, aid, f.fingerprint, now)
+                    stats['new'] += 1
+                elif row['fingerprint'] == f.fingerprint and row['status'] == 'OPEN':
+                    c.execute('UPDATE alerts SET snapshot_id=? WHERE alert_id=?', (snapshot_id, row['alert_id']))
+                    stats['unchanged'] += 1
+                else:   # P06: dữ liệu nghiệp vụ đổi (hoặc điều kiện quay lại) → đánh giá lại
+                    aid = row['alert_id']
+                    if row['status'] == 'RESOLVED':
+                        c.execute(
+                            "UPDATE alerts SET created_at=? WHERE alert_id=?",
+                            (_iso(now), aid)
+                        )
+                    c.execute("UPDATE alerts SET fingerprint=?, severity=?, title=?, snapshot_id=?, evidence_json=?, "
+                              "status='OPEN', resolved_at=NULL, updated_at=?, analysis_status=CASE WHEN analysis_json "
+                              "IS NULL THEN 'PENDING' ELSE 'STALE' END WHERE alert_id=?",
+                              (f.fingerprint, f.severity, f.title, snapshot_id, ev, _iso(now), aid))
+                    c.execute("UPDATE analysis_jobs SET state='SUPERSEDED' WHERE alert_id=? AND fingerprint<>? AND "
+                              "state IN ('QUEUED','RETRY_WAIT','RUNNING')", (aid, f.fingerprint))
+                    self._enqueue(c, aid, f.fingerprint, now)
+                    stats['changed'] += 1
+            for row in c.execute("SELECT alert_id, rule, subject_id FROM alerts WHERE workspace=? AND project_id=? AND "
+                                 "status='OPEN'", (workspace, project_id)).fetchall():
+                if (row['rule'], row['subject_id']) not in seen:
+                    c.execute("UPDATE alerts SET status='RESOLVED', resolved_at=?, updated_at=? WHERE alert_id=?",
+                              (_iso(now), _iso(now), row['alert_id']))
+                    c.execute("UPDATE analysis_jobs SET state='SUPERSEDED' WHERE alert_id=? AND state IN "
+                              "('QUEUED','RETRY_WAIT')", (row['alert_id'],))
+                    stats['resolved'] += 1
+        return stats
+
+    @staticmethod
+    def _enqueue(c: sqlite3.Connection, alert_id: str, fp: str, now: datetime) -> None:
+        last = c.execute('SELECT MAX(created_at) AS t FROM analysis_jobs WHERE alert_id=?', (alert_id,)).fetchone()['t']
+        start = now
+        alert = c.execute(
+            "SELECT rule, created_at, evidence_json FROM alerts WHERE alert_id=?",
+            (alert_id,)
+        ).fetchone()
+        if alert and alert['rule'] == 'P02':
+            start = max(
+                start,
+                datetime.fromisoformat(alert['created_at'])
+                + timedelta(seconds=P02_GRACE_S)
+            )
+        if last:
+            earliest = datetime.fromisoformat(last) + timedelta(seconds=COOLDOWN_S)
+            start = max(now, earliest)                      # cooldown 30 phút giữa các lần phân tích cùng alert
+        c.execute(
+            "INSERT INTO analysis_jobs "
+            "(job_id, alert_id, fingerprint, state, next_attempt_at, created_at) "
+            "VALUES (?,?,?,'QUEUED',?,?) "
+            "ON CONFLICT(alert_id, fingerprint) DO UPDATE SET "
+            "state='QUEUED', attempts=0, "
+            "next_attempt_at=excluded.next_attempt_at, "
+            "created_at=excluded.created_at, "
+            "lease_until=NULL, safe_error_code=NULL, "
+            "fencing_token=analysis_jobs.fencing_token+1",
+            (uuid.uuid4().hex, alert_id, fp, _iso(start), _iso(now))
+        )
+
+    # ------------------------------------------------------------------ jobs
+
+    def claim_job(self, now: datetime, *, lease_s: float = JOB_LEASE_S) -> dict[str, Any] | None:
+        """Một job tới hạn (QUEUED/RETRY_WAIT hoặc RUNNING đã hết lease). Chỉ 1 job RUNNING còn lease tại một thời điểm."""
+        with self._tx() as c:
+            busy = c.execute("SELECT 1 FROM analysis_jobs WHERE state='RUNNING' AND lease_until>?",
+                             (_iso(now),)).fetchone()
+            if busy:
+                return None
+            exhausted = c.execute(
+                "SELECT job_id, alert_id, fingerprint FROM analysis_jobs "
+                "WHERE state='RUNNING' AND lease_until<=? AND attempts>=?",
+                (_iso(now), MAX_ATTEMPTS)
+            ).fetchall()
+
+            for job in exhausted:
+                c.execute(
+                    "UPDATE analysis_jobs SET state='FAILED', "
+                    "lease_until=NULL, safe_error_code='LEASE_EXPIRED' "
+                    "WHERE job_id=?",
+                    (job['job_id'],)
+                )
+                c.execute(
+                    "UPDATE alerts SET analysis_status='FAILED', updated_at=? "
+                    "WHERE alert_id=? AND fingerprint=? AND status='OPEN'",
+                    (_iso(now), job['alert_id'], job['fingerprint'])
+                )
+
+            row = c.execute(
+                "SELECT j.* FROM analysis_jobs j JOIN alerts a ON a.alert_id=j.alert_id WHERE a.status='OPEN' AND "
+                "a.fingerprint=j.fingerprint AND j.attempts<? AND ((j.state IN ('QUEUED','RETRY_WAIT') AND j.next_attempt_at<=?) OR "
+                "(j.state='RUNNING' AND j.lease_until<=?)) ORDER BY CASE a.severity WHEN 'HIGH' THEN 0 WHEN 'MEDIUM' "
+                "THEN 1 ELSE 2 END, j.created_at LIMIT 1", (MAX_ATTEMPTS, _iso(now), _iso(now))).fetchone()
+            if row is None:
+                return None
+            token = row['fencing_token'] + 1
+            c.execute("UPDATE analysis_jobs SET state='RUNNING', attempts=attempts+1, lease_until=?, fencing_token=? "
+                      'WHERE job_id=?', (_iso(now + timedelta(seconds=lease_s)), token, row['job_id']))
+            out = dict(row)
+            out.update(fencing_token=token, attempts=row['attempts'] + 1, state='RUNNING')
+            return out
+
+    def complete_job(self, job: dict[str, Any], result: dict[str, Any], now: datetime) -> bool:
+        """Ghi kết quả chỉ khi job vẫn RUNNING đúng token VÀ alert còn đúng fingerprint (không ghi đè kết quả mới)."""
+        with self._tx() as c:
+            cur = c.execute("UPDATE analysis_jobs SET state='SUCCEEDED', lease_until=NULL WHERE job_id=? AND "
+                            "state='RUNNING' AND fencing_token=?", (job['job_id'], job['fencing_token']))
+            if cur.rowcount != 1:
+                return False
+            alert = c.execute('SELECT fingerprint FROM alerts WHERE alert_id=?', (job['alert_id'],)).fetchone()
+            if alert is None or alert['fingerprint'] != job['fingerprint']:
+                c.execute("UPDATE analysis_jobs SET state='SUPERSEDED' WHERE job_id=?", (job['job_id'],))
+                return False
+            status = 'READY' if result.get('status') == 'READY' else ('SKIPPED' if result.get('status') == 'SKIPPED'
+                                                                       else 'FAILED')
+            c.execute('UPDATE alerts SET analysis_status=?, analysis_json=?, analysis_fingerprint=?, updated_at=? '
+                      'WHERE alert_id=?', (status, json.dumps(result, ensure_ascii=False, default=str),
+                                           job['fingerprint'], _iso(now), job['alert_id']))
+            return True
+
+    def fail_job(self, job: dict[str, Any], code: str, now: datetime, *, retry_after_s: float = 60.0) -> str:
+        with self._tx() as c:
+            final = job['attempts'] >= MAX_ATTEMPTS
+            state = 'FAILED' if final else 'RETRY_WAIT'
+            cur = c.execute('UPDATE analysis_jobs SET state=?, safe_error_code=?, next_attempt_at=?, lease_until=NULL '
+                            "WHERE job_id=? AND state='RUNNING' AND fencing_token=?",
+                            (state, code[:60], _iso(now + timedelta(seconds=retry_after_s)), job['job_id'],
+                             job['fencing_token']))
+            if cur.rowcount == 1 and final:
+                c.execute("UPDATE alerts SET analysis_status='FAILED', updated_at=? WHERE alert_id=? AND fingerprint=?",
+                          (_iso(now), job['alert_id'], job['fingerprint']))
+            return state if cur.rowcount == 1 else 'LOST'
+
+    def jobs(self, alert_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute('SELECT * FROM analysis_jobs WHERE alert_id=? ORDER BY '
+                                                        'created_at', (alert_id,))]
+
+    # ------------------------------------------------------------------ đọc + trạng thái user
+
+    def get(self, alert_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute('SELECT * FROM alerts WHERE alert_id=?', (alert_id,)).fetchone()
+        return _decode(dict(row)) if row else None
+
+    def list_alerts(self, workspace: str, project_ids: Iterable[str], member_id: str, *, status: str = 'OPEN',
+                    rule: str | None = None, severity: str | None = None, include_dismissed: bool = False
+                    ) -> list[dict[str, Any]]:
+        pids = sorted(set(project_ids))
+        if not pids:
+            return []
+        q = ('SELECT a.*, u.read_at, u.dismissed_at FROM alerts a LEFT JOIN alert_user_state u ON u.alert_id=a.alert_id '
+             f'AND u.member_id=? WHERE a.workspace=? AND a.project_id IN ({",".join("?" * len(pids))}) AND a.status=?')
+        args: list[Any] = [member_id, workspace, *pids, status]
+        if rule:
+            q += ' AND a.rule=?'
+            args.append(rule)
+        if severity:
+            q += ' AND a.severity=?'
+            args.append(severity)
+        if not include_dismissed:
+            q += ' AND u.dismissed_at IS NULL'
+        q += " ORDER BY CASE a.severity WHEN 'HIGH' THEN 0 WHEN 'MEDIUM' THEN 1 ELSE 2 END, a.updated_at DESC"
+        with self._lock:
+            return [_decode(dict(r)) for r in self._conn.execute(q, args)]
+
+    def mark(self, alert_id: str, member_id: str, now: datetime, *, dismiss: bool = False) -> None:
+        col = 'dismissed_at' if dismiss else 'read_at'
+        with self._lock:
+            self._conn.execute(f'INSERT INTO alert_user_state (alert_id, member_id, {col}) VALUES (?,?,?) '
+                               f'ON CONFLICT(alert_id, member_id) DO UPDATE SET {col}=excluded.{col}',
+                               (alert_id, member_id, _iso(now)))
+
+
+def _decode(row: dict[str, Any]) -> dict[str, Any]:
+    row['evidence'] = json.loads(row.pop('evidence_json') or '{}')
+    raw = row.pop('analysis_json', None)
+    row['analysis'] = json.loads(raw) if raw else None
+    return row

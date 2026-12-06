@@ -1,0 +1,9 @@
+ agent/llm_anthropic.py            |  28 [32m++++[m[31m--[m
+ agent/llm_wire.py                 | 131 [32m+++++++++++++++++++++++++++[m
+ runtime/wiring.py                 |  58 [32m++++++++++[m[31m--[m
+ tests/test_agent_units.py         | 186 [32m+++++++++++++++++++++++++++++++++++++[m[31m-[m
+ tests/test_e2e_wi22.py            |  76 [32m+++++++++++++++[m[31m-[m
+ ui/agent_backend.py               |  57 [32m++++++++++[m[31m--[m
+ ui/tests/test_ui_agent_backend.py | 159 [32m+++++++++++++++++++++++++++++++[m[31m-[m
+ ui/views/chat.py                  |  31 [32m+++++++[m
+ 8 files changed, 700 insertions(+), 26 deletions(-)

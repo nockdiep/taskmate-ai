@@ -29,6 +29,11 @@ class ToolResult(UtcModel, Generic[T]):
     error_code: ErrorCode | None = None
     provenance: str | None = None
     observed_at: UtcDatetime
+    # Login stability fix: NGUYÊN NHÂN an toàn khi đọc lỗi/thiếu (mã ngắn, không body/token). INCOMPLETE vẫn mang
+    # error_code=PAGINATION_INCOMPLETE như trước; cause_code là lỗi gốc (TIMEOUT/RATE_LIMITED/AUTH_FAILED/...).
+    failure_reason: str | None = None
+    cause_code: ErrorCode | None = None
+    retry_after_s: float | None = Field(default=None, ge=0)
     @model_validator(mode='after')
     def coherent(self):
         if self.status == 'SUCCESS' and not self.read_complete:
@@ -41,4 +46,6 @@ class ToolResult(UtcModel, Generic[T]):
             raise ValueError('ERROR cannot carry data')
         if isinstance(self.data, PaginatedResult) and self.data.complete != self.read_complete:
             raise ValueError('read_complete must equal data.complete for paginated data')
+        if self.status == 'SUCCESS' and (self.failure_reason or self.cause_code or self.retry_after_s is not None):
+            raise ValueError('SUCCESS cannot carry a failure cause')
         return self

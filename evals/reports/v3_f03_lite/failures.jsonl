@@ -1,0 +1,2 @@
+{"suite": "f03", "case_id": "F03-006", "reason": "top1 miss: no acceptable first candidate", "trace": "predicted=['MEM-07'] expected=['MEM-03', 'MEM-02']", "kind": "FN", "gate": "quality", "trace_id": "no-trace"}
+{"suite": "f03", "case_id": "F03-006", "reason": "fit_level outside expected_fit_levels", "trace": "member_id=MEM-07 fit=MEDIUM expected=['INSUFFICIENT_DATA']", "kind": "FP", "gate": "quality", "trace_id": "no-trace"}

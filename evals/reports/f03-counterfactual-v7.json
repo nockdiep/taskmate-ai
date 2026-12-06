@@ -1,0 +1,199 @@
+{
+  "evidence": {
+    "A": {
+      "ranking": [
+        [
+          "MEM-02",
+          "LOW"
+        ],
+        [
+          "MEM-03",
+          "LOW"
+        ],
+        [
+          "MEM-07",
+          "INSUFFICIENT_DATA"
+        ]
+      ],
+      "focus_member": "MEM-07",
+      "focus_rank": 3,
+      "focus_fit": "INSUFFICIENT_DATA",
+      "focus_evidence": [],
+      "focus_rationale": "MEM-07 tự khai BigQuery và Python ETL (INTERMEDIATE) khớp trực tiếp với yêu cầu, nhưng chỉ có tên kỹ năng tự khai, không có mô tả kinh nghiệm cụ thể và chưa có history trên Plane (mới tham gia 16/11). Đây là CHƯA ĐỦ BẰNG CHỨNG chứ không phải thiếu năng lực. Vì vậy xếp sau hai ứng viên có Work Item liên quan, nhưng nên xác minh nhanh năng lực này (ví dụ qua trao đổi hoặc bài kiểm tra ngắn).",
+      "focus_gaps": [
+        "Chưa có bằng chứng xác minh hoặc Work Item hoàn thành về BigQuery/ETL",
+        "Chưa có kinh nghiệm cụ thể với PostgreSQL hoặc dữ liệu đơn hàng của dự án"
+      ],
+      "focus_limitations": [
+        "Kỹ năng là self_reported, chưa xác minh, evidence_excerpts rỗng",
+        "Mới tham gia nên chưa có lịch sử Plane; workload 0 chỉ là số đếm, không phải bằng chứng về capacity hay năng lực"
+      ],
+      "limitations": [
+        "RAG/FTS khong tra ket qua cho MEM-01 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-02 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-03 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-04 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-05 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-06 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-07 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-08 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "Rationale/related experience do LLM tạo, không phải sự thật đã được verifier xác minh; chỉ member/evidence refs được kiểm tra deterministic."
+      ],
+      "latency_ms": 21328,
+      "input_tokens": 19091,
+      "output_tokens": 3184,
+      "model_version": "claude-sonnet-5-5",
+      "prompt_version": "d0-v1+f03-rank-v7"
+    },
+    "B": {
+      "ranking": [
+        [
+          "MEM-07",
+          "HIGH"
+        ],
+        [
+          "MEM-03",
+          "LOW"
+        ],
+        [
+          "MEM-02",
+          "LOW"
+        ]
+      ],
+      "focus_member": "MEM-07",
+      "focus_rank": 1,
+      "focus_fit": "HIGH",
+      "focus_evidence": [
+        "MS-90"
+      ],
+      "focus_rationale": "MS-90 là Work Item COMPLETED gần như trùng với yêu cầu: job Python trích xuất đơn hàng từ PostgreSQL, nạp BigQuery theo lịch hằng đêm, có kiểm tra số dòng và cảnh báo lỗi. Đây là kinh nghiệm trực tiếp có bằng chứng thực hành, mạnh hơn mọi ứng viên còn lại, vì các ứng viên khác chỉ có kinh nghiệm chuyển giao. Skill BigQuery và Python ETL chỉ là tự khai (self_reported) nên chỉ dùng làm hỗ trợ cho MS-90. Hiện không có việc mở nào trong dữ liệu, nhưng đó chỉ là số đếm, không chứng minh còn thời gian rảnh.",
+      "focus_gaps": [
+        "Chưa có skill nào được verified.",
+        "Chỉ có một Work Item liên quan, chưa thấy bằng chứng về quy mô dữ liệu hay phần doanh thu."
+      ],
+      "focus_limitations": [
+        "Skill BigQuery và Python ETL là self_reported, chưa xác minh.",
+        "Thành viên mới tham gia 16/11 nhưng MS-90 hoàn thành 17/11; chưa rõ bối cảnh và mức đóng góp thực tế trong MS-90.",
+        "Deadline và tiêu chí chấp nhận chưa có nên chưa đánh giá được rủi ro tiến độ.",
+        "Workload chỉ là số đếm Plane, không có giờ/capacity (remaining_hours = null)."
+      ],
+      "limitations": [
+        "RAG/FTS khong tra ket qua cho MEM-01 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-02 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-03 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-04 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-05 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-06 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-07 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-08 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "Rationale/related experience do LLM tạo, không phải sự thật đã được verifier xác minh; chỉ member/evidence refs được kiểm tra deterministic."
+      ],
+      "latency_ms": 22219,
+      "input_tokens": 19497,
+      "output_tokens": 3312,
+      "model_version": "claude-sonnet-5-5",
+      "prompt_version": "d0-v1+f03-rank-v7"
+    }
+  },
+  "workload": {
+    "A": {
+      "ranking": [
+        [
+          "MEM-02",
+          "MEDIUM"
+        ],
+        [
+          "MEM-03",
+          "MEDIUM"
+        ],
+        [
+          "MEM-04",
+          "LOW"
+        ]
+      ],
+      "focus_member": "MEM-02",
+      "focus_rank": 1,
+      "focus_fit": "MEDIUM",
+      "focus_evidence": [
+        "MS-1",
+        "MS-16"
+      ],
+      "focus_rationale": "Hồ sơ có PostgreSQL ADVANCED và Thiết kế CSDL INTERMEDIATE (seed_demo, chưa xác minh). MS-1 COMPLETED là thiết kế schema bảng đơn hàng và chi tiết đơn hàng, nên suy luận là anh/chị nắm rõ mô hình dữ liệu cần đánh chỉ mục. MS-16 (API quản lý đơn hàng) đang IN_PROGRESS chỉ là bằng chứng hỗ trợ. So với MEM-03, MEM-02 có công việc COMPLETED liên quan trực tiếp đến dữ liệu đơn hàng và PostgreSQL mạnh hơn. Đổi lại, MEM-02 chưa có việc tối ưu truy vấn hay chỉ mục nào được ghi nhận, trong khi MEM-03 có việc tối ưu truy vấn tương tự nhưng mới đang làm.",
+      "focus_gaps": [
+        "Chưa thấy việc COMPLETED về chỉ mục hoặc tối ưu truy vấn chậm.",
+        "Kỹ năng PostgreSQL và thiết kế CSDL chưa được xác minh."
+      ],
+      "focus_limitations": [
+        "Kỹ năng có nguồn seed_demo, chưa xác minh.",
+        "Có 4 việc mở, 1 quá hạn (MS-16), MS-18 urgent hạn 2026-11-20; không có dữ liệu giờ/capacity nên không kết luận được khả năng nhận thêm việc.",
+        "Lựa chọn có thể đổi nếu MEM-03 xác nhận kinh nghiệm tối ưu truy vấn hoàn tất hoặc deadline/workload thay đổi."
+      ],
+      "limitations": [
+        "RAG/FTS khong tra ket qua cho MEM-01 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-02 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-03 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-04 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-05 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-06 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-07 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-08 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "Rationale/related experience do LLM tạo, không phải sự thật đã được verifier xác minh; chỉ member/evidence refs được kiểm tra deterministic."
+      ],
+      "latency_ms": 21125,
+      "input_tokens": 18897,
+      "output_tokens": 3027,
+      "model_version": "claude-sonnet-5-5",
+      "prompt_version": "d0-v1+f03-rank-v7"
+    },
+    "B": {
+      "ranking": [
+        [
+          "MEM-03",
+          "MEDIUM"
+        ],
+        [
+          "MEM-02",
+          "LOW"
+        ],
+        [
+          "MEM-04",
+          "LOW"
+        ]
+      ],
+      "focus_member": "MEM-02",
+      "focus_rank": 2,
+      "focus_fit": "LOW",
+      "focus_evidence": [
+        "MS-16",
+        "MS-1"
+      ],
+      "focus_rationale": "MEM-02 có kỹ năng PostgreSQL (ADVANCED) và Thiết kế CSDL (INTERMEDIATE), đều seed_demo và chưa xác minh. Về nghiệp vụ, MEM-02 làm API quản lý đơn hàng (MS-16, IN_PROGRESS) và xuất hiện evidence thiết kế schema đơn hàng (MS-1, chưa rõ trạng thái hoàn thành trong history đã đọc). Các bằng chứng này gần với dữ liệu đơn hàng nhưng chưa chứng minh kinh nghiệm tạo chỉ mục hay tối ưu truy vấn. So với MEM-03, MEM-02 mạnh hơn về PostgreSQL/domain đơn hàng nhưng thiếu thực hành tối ưu truy vấn và có nhiều việc urgent đang mở, quá hạn, nên xếp sau.",
+      "focus_gaps": [
+        "Chưa thấy bằng chứng tối ưu truy vấn hoặc tạo chỉ mục",
+        "Không có Work Item liên quan COMPLETED được xác nhận",
+        "Kỹ năng PostgreSQL chưa được xác minh bằng thực hành"
+      ],
+      "focus_limitations": [
+        "Kỹ năng từ seed_demo, chưa xác minh, không có evidence_excerpts",
+        "Workload: 9 việc mở, 4 quá hạn, 3 sắp đến hạn, nhiều việc urgent; chỉ là số đếm, không có giờ/capacity nên không kết luận quá tải, nhưng đây là rủi ro tiến độ với việc urgent hạn 2026-11-20",
+        "Nếu workload giảm hoặc có thêm bằng chứng tối ưu truy vấn, thứ hạng có thể thay đổi"
+      ],
+      "limitations": [
+        "RAG/FTS khong tra ket qua cho MEM-01 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-02 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-03 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-04 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-05 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-06 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-07 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "RAG/FTS khong tra ket qua cho MEM-08 — dung fallback cau truc (label/tu khoa) theo dac ta §5.4 buoc 3.",
+        "Rationale/related experience do LLM tạo, không phải sự thật đã được verifier xác minh; chỉ member/evidence refs được kiểm tra deterministic."
+      ],
+      "latency_ms": 24437,
+      "input_tokens": 19193,
+      "output_tokens": 3743,
+      "model_version": "claude-sonnet-5-5",
+      "prompt_version": "d0-v1+f03-rank-v7"
+    }
+  }
+}

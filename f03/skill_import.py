@@ -71,9 +71,17 @@ def _norm_skill(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text).casefold().split())
 
 
+def normalize_skill_name(text: str) -> str:
+    return _norm_skill(text)
+
+
 def stable_skill_id(member_id: str, skill: str) -> str:
     digest = hashlib.sha256(f"{member_id}|{_norm_skill(skill)}".encode("utf-8")).hexdigest()[:16]
     return f"SK-{digest}"
+
+
+def project_skill_id(project_id: str, member_id: str, skill: str) -> str:
+    return stable_skill_id(f"{project_id}|{member_id}", skill)
 
 
 def _read_project(plane, project_id: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[str]]:

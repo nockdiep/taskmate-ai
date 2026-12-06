@@ -7,7 +7,7 @@ import pytest
 
 from f03.llm_client import MemberBundle, RankingRequest, _claude_user_prompt
 from f03.plane_source import _load_professional_profiles, _load_skill_profiles, load_skill_profile_models
-from f03.skill_import import stable_skill_id
+from f03.skill_import import project_skill_id, stable_skill_id
 from shared.models import EvidenceRef, SkillProfile
 from ui.services.personnel_store import PersonnelProfileStore, PersonnelStoreError
 
@@ -99,4 +99,107 @@ def test_verified_role_requires_evidence(tmp_path):
         store.save_professional_profile(
             project_id=PROJECT_ID, member_id=MEMBER_ID, professional_role='QA',
             provenance='verified', evidence=[], updated_by=MEMBER_ID, updated_at=NOW,
+        )
+
+
+def test_workspace_profiles_inherit_and_project_overrides_stay_scoped(tmp_path, monkeypatch):
+    workspace_id = 'personnel-test-workspace'
+    project_a, project_b = str(uuid4()), str(uuid4())
+    monkeypatch.setenv('PLANE_WORKSPACE_SLUG', workspace_id)
+    store = PersonnelProfileStore(tmp_path / 'f03_index.sqlite3')
+    shared_evidence = EvidenceRef(
+        kind='OTHER', source_id='certificate', project_id=None, excerpt='Chứng chỉ Python',
+        provenance='self_reported', captured_at=NOW,
+    )
+    store.save_professional_profile(
+        project_id=project_a, member_id=MEMBER_ID, professional_role='Backend Engineer',
+        provenance='self_reported', evidence=[], updated_by=MEMBER_ID, updated_at=NOW, scope='workspace',
+    )
+    store.save_workspace_skill(
+        member_id=MEMBER_ID, skill='Python', level='INTERMEDIATE', evidence=[shared_evidence],
+        provenance='verified', updated_at=NOW,
+    )
+
+    role_a = store.get_professional_profile(project_a, MEMBER_ID)
+    role_b = store.get_professional_profile(project_b, MEMBER_ID)
+    inherited_a = store.list_effective_skills(project_a, MEMBER_ID)
+    inherited_b = store.list_effective_skills(project_b, MEMBER_ID)
+    assert role_a and role_a.scope == role_b.scope == 'workspace'
+    assert inherited_a[0].scope == inherited_b[0].scope == 'workspace'
+    assert inherited_a[0].profile.project_id == project_a
+    assert inherited_b[0].profile.project_id == project_b
+    assert inherited_a[0].profile.skill_id != inherited_b[0].profile.skill_id
+    assert inherited_b[0].profile.evidence[0].project_id is None
+
+    local_evidence = _evidence(project_a, 'Đã hoàn thành công việc Python trong project A.')
+    override = SkillProfile(
+        skill_id=project_skill_id(project_a, MEMBER_ID, 'Python'), member_id=MEMBER_ID,
+        project_id=project_a, skill='Python', level='ADVANCED', evidence=[local_evidence],
+        provenance='verified', updated_at=NOW,
+    )
+    store.save_project_skill_override(
+        override, display_name='Test member', plane_role='member', eligible=True,
+        shared_skill_key=inherited_a[0].shared_skill_key,
+    )
+    store.save_professional_profile(
+        project_id=project_a, member_id=MEMBER_ID, professional_role='QA',
+        provenance='self_reported', evidence=[], updated_by=MEMBER_ID, updated_at=NOW,
+    )
+
+    project_a_skills = store.list_effective_skills(project_a, MEMBER_ID)
+    project_b_skills = store.list_effective_skills(project_b, MEMBER_ID)
+    f03_a, limitation_a = _load_skill_profiles(
+        tmp_path / 'f03_index.sqlite3', project_a, {MEMBER_ID})
+    f03_b, limitation_b = _load_skill_profiles(
+        tmp_path / 'f03_index.sqlite3', project_b, {MEMBER_ID})
+    assert project_a_skills[0].scope == 'project_override'
+    assert project_a_skills[0].profile.level.value == 'ADVANCED'
+    assert project_b_skills[0].scope == 'workspace'
+    assert project_b_skills[0].profile.level.value == 'INTERMEDIATE'
+    assert f03_a[MEMBER_ID][0]['level'] == 'ADVANCED' and limitation_a is None
+    assert f03_b[MEMBER_ID][0]['level'] == 'INTERMEDIATE' and limitation_b is None
+    models_a = load_skill_profile_models(tmp_path / 'f03_index.sqlite3', project_a)
+    models_b = load_skill_profile_models(tmp_path / 'f03_index.sqlite3', project_b)
+    assert models_a[0].project_id == project_a
+    assert models_a[0].evidence[0].project_id == project_a
+    assert models_b[0].project_id == project_b
+    assert models_b[0].evidence[0].project_id is None
+    roles_a, _ = _load_professional_profiles(
+        tmp_path / 'f03_index.sqlite3', project_a, {MEMBER_ID})
+    roles_b, _ = _load_professional_profiles(
+        tmp_path / 'f03_index.sqlite3', project_b, {MEMBER_ID})
+    assert roles_a[MEMBER_ID]['professional_role'] == 'QA'
+    assert roles_b[MEMBER_ID]['professional_role'] == 'Backend Engineer'
+
+    store.hide_workspace_skill_in_project(project_b, MEMBER_ID, inherited_b[0].shared_skill_key)
+    assert store.list_effective_skills(project_b, MEMBER_ID) == []
+    hidden = store.list_hidden_workspace_skills(project_b, MEMBER_ID)
+    assert [profile.skill for profile in hidden] == ['Python']
+    store.delete_project_skill_override(project_b, MEMBER_ID, hidden[0].skill_key)
+    assert store.list_effective_skills(project_b, MEMBER_ID)[0].scope == 'workspace'
+    store.delete_project_skill_override(project_a, MEMBER_ID, inherited_a[0].shared_skill_key)
+    assert store.list_effective_skills(project_a, MEMBER_ID)[0].scope == 'workspace'
+
+
+def test_workspace_skill_rejects_project_evidence_and_duplicate_renames(tmp_path, monkeypatch):
+    monkeypatch.setenv('PLANE_WORKSPACE_SLUG', 'personnel-test-workspace')
+    store = PersonnelProfileStore(tmp_path / 'f03_index.sqlite3')
+    store.save_workspace_skill(
+        member_id=MEMBER_ID, skill='Python', level='INTERMEDIATE', evidence=[],
+        provenance='self_reported', updated_at=NOW,
+    )
+    store.save_workspace_skill(
+        member_id=MEMBER_ID, skill='TypeScript', level='INTERMEDIATE', evidence=[],
+        provenance='self_reported', updated_at=NOW,
+    )
+    with pytest.raises(PersonnelStoreError, match='cùng tên'):
+        store.save_workspace_skill(
+            member_id=MEMBER_ID, skill='python', level='ADVANCED', evidence=[],
+            provenance='self_reported', updated_at=NOW, existing_skill_key='typescript',
+        )
+    with pytest.raises(PersonnelStoreError, match='không thể chứa bằng chứng thuộc một project'):
+        store.save_workspace_skill(
+            member_id=MEMBER_ID, skill='SQL', level='ADVANCED',
+            evidence=[_evidence(PROJECT_ID, 'Work Item evidence')],
+            provenance='verified', updated_at=NOW,
         )

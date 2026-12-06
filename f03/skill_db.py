@@ -15,3 +15,8 @@ def skill_db_path_from_env() -> Path:
     if not index_dir:
         index_dir = str(Path(os.getenv("TASKMATE_UI_DATA_DIR") or "data/ui_agent") / "f03")
     return Path(index_dir).expanduser() / SKILL_DB_NAME
+
+
+def workspace_scope_from_env() -> str:
+    """Stable non-secret namespace for shared profiles in the configured Plane workspace."""
+    return (os.getenv("PLANE_WORKSPACE_SLUG") or "").strip().casefold() or "default"

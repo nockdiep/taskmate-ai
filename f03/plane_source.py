@@ -31,6 +31,7 @@ from shared.models import MemberSummary, PaginatedResult, WorkItemSummary, is_du
 from validator.context import InMemoryPlaneSnapshot
 
 from .recommend import F03Store
+from .skill_db import workspace_scope_from_env
 from .seed_f03 import DUE_SOON_WINDOW_DAYS, is_due_soon
 
 OPEN_GROUPS = frozenset({'backlog', 'unstarted', 'started'})
@@ -83,6 +84,68 @@ def read_all_pages(call, *, max_pages: int = MAX_PAGES,
     return items, False, 'PAGINATION_INCOMPLETE', observed
 
 
+def _effective_skill_rows(conn: sqlite3.Connection, project_id: str, workspace_id: str) -> list[dict[str, Any]]:
+    from .skill_import import normalize_skill_name, project_skill_id
+
+    conn.row_factory = sqlite3.Row
+    local_rows = [dict(row) for row in conn.execute(
+        'SELECT skill_id, member_id, project_id, skill, level, evidence_json, provenance, updated_at '
+        'FROM skill_profiles WHERE project_id = ?', (project_id,)).fetchall()]
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+        "('workspace_skill_profiles', 'project_skill_overrides')").fetchall()}
+    shared_rows = []
+    if 'workspace_skill_profiles' in tables:
+        shared_rows = [dict(row) for row in conn.execute(
+            """SELECT member_id, skill_key, skill, level, evidence_json, provenance, updated_at
+               FROM workspace_skill_profiles WHERE workspace_id=?""",
+            (workspace_id,),
+        ).fetchall()]
+    overrides = {}
+    if 'project_skill_overrides' in tables:
+        overrides = {
+            (row['member_id'], row['skill_key']): (row['action'], row['skill_id'])
+            for row in conn.execute(
+                """SELECT member_id, skill_key, action, skill_id FROM project_skill_overrides
+                   WHERE workspace_id=? AND project_id=?""",
+                (workspace_id, project_id),
+            ).fetchall()
+        }
+
+    local_by_id = {row['skill_id']: row for row in local_rows if row['provenance'] != 'seed_demo'}
+    local_by_key = {}
+    for row in local_rows:
+        if row['provenance'] != 'seed_demo':
+            local_by_key.setdefault((row['member_id'], normalize_skill_name(row['skill'])), row)
+    shared_keys = {(row['member_id'], row['skill_key']) for row in shared_rows}
+    effective = []
+    for base in shared_rows:
+        key = (base['member_id'], base['skill_key'])
+        override = overrides.get(key)
+        if override and override[0] == 'hidden':
+            continue
+        if override and override[0] == 'override':
+            local = local_by_id.get(override[1])
+            if local and local['member_id'] == base['member_id'] and local['project_id'] == project_id:
+                effective.append(local)
+            continue
+        local = local_by_key.get(key)
+        if local:
+            effective.append(local)
+            continue
+        effective.append({
+            'skill_id': project_skill_id(project_id, base['member_id'], base['skill']),
+            'member_id': base['member_id'], 'project_id': project_id, 'skill': base['skill'],
+            'level': base['level'], 'evidence_json': base['evidence_json'],
+            'provenance': base['provenance'], 'updated_at': base['updated_at'],
+        })
+    for row in local_rows:
+        key = (row['member_id'], normalize_skill_name(row['skill']))
+        if key not in shared_keys:
+            effective.append(row)
+    return effective
+
+
 def _load_skill_profiles(db_path: Path | None, project_id: str, member_ids: set[str]
                          ) -> tuple[dict[str, list[dict]], str | None]:
     """Bang skill_profiles (SQLite, co provenance) — read-only; chi member cua project. Tra (profiles, limitation)."""
@@ -90,17 +153,19 @@ def _load_skill_profiles(db_path: Path | None, project_id: str, member_ids: set[
         return {}, 'Chua co kho ho so ky nang (SQLite skill_profiles) — F03 chi dua tren lich su Work Item (§5.2).'
     try:
         conn = sqlite3.connect(f'file:{Path(db_path).as_posix()}?mode=ro', uri=True)
+        conn.row_factory = sqlite3.Row
         try:
-            rows = conn.execute(
-                'SELECT skill_id, member_id, project_id, skill, level, evidence_json, provenance, updated_at '
-                'FROM skill_profiles WHERE project_id = ?', (project_id,)).fetchall()
+            rows = _effective_skill_rows(conn, project_id, workspace_scope_from_env())
         finally:
             conn.close()
     except sqlite3.Error:
         return {}, 'Khong doc duoc kho ho so ky nang (SQLite skill_profiles) — F03 chi dua tren lich su Work Item.'
     profiles: dict[str, list[dict]] = {}
     seed_rows = 0
-    for sid, mid, pid, skill, level, ev_json, prov, updated in rows:
+    for row in rows:
+        sid, mid, pid = row['skill_id'], row['member_id'], row['project_id']
+        skill, level, ev_json, prov, updated = (row['skill'], row['level'], row['evidence_json'],
+                                                 row['provenance'], row['updated_at'])
         if mid not in member_ids:
             continue
         if str(prov or '').strip().lower() == 'seed_demo':
@@ -127,29 +192,35 @@ def _load_professional_profiles(db_path: Path | None, project_id: str, member_id
         return {}, None
     try:
         conn = sqlite3.connect(f'file:{Path(db_path).as_posix()}?mode=ro', uri=True)
+        conn.row_factory = sqlite3.Row
         try:
-            has_table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_professional_profiles'"
-            ).fetchone()
-            if not has_table:
-                return {}, None
-            rows = conn.execute(
+            tables = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                "('member_professional_profiles', 'workspace_member_professional_profiles')").fetchall()}
+            project_rows = conn.execute(
                 'SELECT member_id, project_id, professional_role, provenance '
-                'FROM member_professional_profiles WHERE project_id = ?', (project_id,)).fetchall()
+                'FROM member_professional_profiles WHERE project_id = ?', (project_id,)).fetchall() \
+                if 'member_professional_profiles' in tables else []
+            workspace_rows = conn.execute(
+                'SELECT member_id, professional_role, provenance FROM workspace_member_professional_profiles '
+                'WHERE workspace_id = ?', (workspace_scope_from_env(),)).fetchall() \
+                if 'workspace_member_professional_profiles' in tables else []
         finally:
             conn.close()
     except sqlite3.Error:
         return {}, 'Không đọc được hồ sơ vai trò chuyên môn trong SQLite; F03 sẽ chỉ dùng kỹ năng và lịch sử Work Item.'
     profiles = {}
-    for member_id, row_project_id, role, provenance in rows:
-        if member_id not in member_ids or row_project_id != project_id or not role:
-            continue
-        if provenance not in {'self_reported', 'verified'}:
-            return {}, 'Hồ sơ vai trò chuyên môn có nguồn không hợp lệ; F03 bỏ qua phần vai trò.'
-        profiles[member_id] = {
-            'professional_role': role,
-            'professional_role_provenance': provenance,
-        }
+    for row in workspace_rows:
+        member_id, role, provenance = row['member_id'], row['professional_role'], row['provenance']
+        if member_id in member_ids and role:
+            if provenance not in {'self_reported', 'verified'}:
+                return {}, 'Hồ sơ vai trò chuyên môn có nguồn không hợp lệ; F03 bỏ qua phần vai trò.'
+            profiles[member_id] = {'professional_role': role, 'professional_role_provenance': provenance}
+    for member_id, row_project_id, role, provenance in project_rows:
+        if member_id in member_ids and row_project_id == project_id and role:
+            if provenance not in {'self_reported', 'verified'}:
+                return {}, 'Hồ sơ vai trò chuyên môn có nguồn không hợp lệ; F03 bỏ qua phần vai trò.'
+            profiles[member_id] = {'professional_role': role, 'professional_role_provenance': provenance}
     return profiles, None
 
 
@@ -165,21 +236,20 @@ def load_skill_profile_models(db_path: Path | None, project_id: str) -> list:
     try:
         conn = sqlite3.connect(f'file:{Path(db_path).as_posix()}?mode=ro', uri=True)
         try:
-            rows = conn.execute(
-                'SELECT skill_id, member_id, project_id, skill, level, evidence_json, provenance, updated_at '
-                'FROM skill_profiles WHERE project_id = ?', (project_id,)).fetchall()
+            rows = _effective_skill_rows(conn, project_id, workspace_scope_from_env())
         finally:
             conn.close()
     except sqlite3.Error:
         return []
     out = []
-    for sid, mid, pid, skill, level, ev_json, prov, updated in rows:
+    for row in rows:
         try:
-            evidence = json.loads(ev_json or '[]')
+            evidence = json.loads(row['evidence_json'] or '[]')
             out.append(SkillProfile.model_validate({
-                'skill_id': sid, 'member_id': mid, 'project_id': pid, 'skill': skill, 'level': level,
-                'evidence': evidence if isinstance(evidence, list) else [], 'updated_at': updated,
-                'provenance': prov}))
+                'skill_id': row['skill_id'], 'member_id': row['member_id'], 'project_id': row['project_id'],
+                'skill': row['skill'], 'level': row['level'],
+                'evidence': evidence if isinstance(evidence, list) else [], 'updated_at': row['updated_at'],
+                'provenance': row['provenance']}))
         except (ValidationError, json.JSONDecodeError, TypeError):
             continue
     return out

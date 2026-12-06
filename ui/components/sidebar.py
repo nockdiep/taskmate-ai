@@ -29,8 +29,10 @@ ALL_KEY = ''                         # giá trị widget cho "Tất cả dự á
 # (id trang, nhãn, icon Material Symbols). Trang không đăng ký (vd. chưa hỗ trợ) tự ẩn khỏi menu.
 GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
     ('Làm việc', [('chat', 'AI Workspace', 'chat_bubble'), ('work_items', 'Work Items', 'list_alt'),
+                  ('work_item_templates', 'Item Templates', 'library_books'),
                   ('review', 'Phê duyệt', 'fact_check')]),
-    ('Theo dõi', [('dashboard', 'Dashboard', 'dashboard'), ('alerts', 'Cảnh báo', 'notifications'),
+    ('Theo dõi', [('dashboard', 'Dashboard', 'dashboard'), ('personnel', 'Nhân sự', 'groups'),
+                  ('alerts', 'Cảnh báo', 'notifications'),
                   ('history', 'Lịch sử', 'history'), ('trace', 'Trace & Audit', 'shield')]),
 ]
 BOTTOM = [('settings', 'Cài đặt', 'settings')]
@@ -125,7 +127,9 @@ def _item(page_id: str, label: str, icon_name: str, current: str | None, pages: 
         return
     badge_html = f'<span class="tm-sb-badge">{badge}</span>' if badge else ''
     if page_id == current:
-        html(f'<div class="tm-sb-item--active" aria-current="page"><span class="tm-sb-item__icon">{icon_name}</span>'
+        alert_class = ' tm-sb-item--alerts' if page_id == 'alerts' else ''
+        html(f'<div class="tm-sb-item--active{alert_class}" aria-current="page">'
+             f'<span class="tm-sb-item__icon">{icon_name}</span>'
              f'<span class="tm-sb-item__label">{esc(label)}</span>{badge_html}</div>')
         return
     with st.container(key=f'nav_{page_id}'):

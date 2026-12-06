@@ -60,6 +60,39 @@ def test_restart_keeps_approval_boundary_and_live_supervisor_is_exclusive(tmp_pa
     assert recovered == cutoff
 
 
+def test_existing_launcher_requires_fresh_supervisor_and_healthy_ui(tmp_path, monkeypatch):
+    control = tmp_path / 'run-active'
+    control.mkdir()
+    pulse = control / 'supervisor'
+    pulse.touch()
+    (control / 'port').write_text('8501', encoding='ascii')
+    monkeypatch.setattr(launch, 'http_ready', lambda _port: True)
+
+    assert launch.supervisor_active(tmp_path)
+    assert launch.existing_launcher(tmp_path, 8501)
+    assert not launch.existing_launcher(tmp_path, 8502)
+    assert not launch.supervisor_active(tmp_path, now=pulse.stat().st_mtime + 3)
+
+    (control / 'stop').touch()
+    assert not launch.supervisor_active(tmp_path)
+
+
+def test_main_reuses_accessible_existing_launcher(monkeypatch, tmp_path, capsys):
+    def locked_state(_data):
+        raise sqlite3.OperationalError('database is locked')
+
+    monkeypatch.setattr(launch.sys, 'argv', ['launch.py', '--live-write', '--port', '8501'])
+    monkeypatch.setattr(launch, 'prepare_config', lambda *_args, **_kwargs: 'token')
+    monkeypatch.setattr(launch, 'open_launch_state', locked_state)
+    monkeypatch.setattr(launch, 'existing_launcher', lambda _data, port: port == 8501)
+    monkeypatch.setenv('TASKMATE_UI_DATA_DIR', str(tmp_path))
+    monkeypatch.setenv('PLANE_WORKSPACE_SLUG', 'test')
+
+    launch.main()
+
+    assert 'TaskMate AI đã chạy tại http://127.0.0.1:8501' in capsys.readouterr().out
+
+
 def test_supervisor_isolates_credentials_gates_worker_and_stops_children(monkeypatch, tmp_path):
     monkeypatch.delenv('PLANE_WRITE_TOKEN', raising=False)
     monkeypatch.chdir(tmp_path)

@@ -97,6 +97,21 @@ def test_candidate_evidence_quality_is_preserved_in_ranker_prompt():
     assert view["structured_fallback_used"] is True
 
 
+def test_professional_role_is_context_not_skill_evidence():
+    member = MemberBundle(
+        member_id="MEM-1",
+        display_name="",
+        professional_role="Backend Engineer",
+        professional_role_provenance="verified",
+    )
+    prompt = _claude_user_prompt(RankingRequest(draft_title="API", members=[member]))
+    payload = json.loads(prompt[prompt.index("{"):prompt.rindex("}") + 1])
+    view = payload["untrusted_data"]["members"][0]
+    assert view["professional_role"] == "Backend Engineer"
+    assert view["professional_role_provenance"] == "verified"
+    assert "không coi chức danh" in CLAUDE_SYSTEM_PROMPT
+
+
 def test_task_understanding_is_serialized_as_untrusted_data():
     task = understand_task(WorkItemDraft(title="Thanh toán đơn hàng", priority=Priority.URGENT))
     prompt = _claude_user_prompt(RankingRequest(draft_title="Thanh toán đơn hàng", task_understanding=task))

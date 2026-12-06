@@ -183,8 +183,18 @@ def _load_alerts(backend, token, *, force: bool = False) -> dict[str, Any]:
     return data
 
 
+ALERTS_FORCE_REFRESH_KEY = 'tm_al_force_refresh'
+
+
+def _request_refresh() -> None:
+    st.session_state[ALERTS_FORCE_REFRESH_KEY] = True
+
+
 def render() -> None:
-    layout.page_header(None, 'Cảnh báo', 'Phát hiện chủ động từ dữ liệu Plane đã đồng bộ', icon_name='alert')
+    layout.page_header(
+        None, 'Cảnh báo', 'Phát hiện chủ động từ dữ liệu Plane đã đồng bộ', icon_name='alert', icon_tone='danger',
+        actions=[{'label': 'Làm mới', 'key': 'tm_al_refresh', 'icon': 'refresh', 'on_click': _request_refresh}],
+    )
     backend = common.get_backend()
     if not getattr(backend, 'alerts_enabled', False):
         st.info('Tính năng cảnh báo chưa bật.')
@@ -193,7 +203,7 @@ def render() -> None:
     flash = st.session_state.pop(common.FLASH_KEY, None)
     if flash:
         st.info(flash)
-    force = st.button('Làm mới', icon=':material/refresh:', key='tm_al_refresh')
+    force = bool(st.session_state.pop(ALERTS_FORCE_REFRESH_KEY, False))
     try:
         data = _load_alerts(backend, token, force=force)
     except BackendError as e:
@@ -201,22 +211,31 @@ def render() -> None:
         return
     projects = data.get('projects') or {}
     alerts = data.get('alerts') or []
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns([1.5, 1.2, 1.1, 1])
     pid = c1.selectbox('Dự án', ['', *projects], format_func=lambda p: projects.get(p, 'Tất cả'), key='tm_al_proj')
     rule = c2.selectbox('Loại', ['', *RULE_LABEL], format_func=lambda r: RULE_LABEL.get(r, 'Tất cả'), key='tm_al_rule')
     sev = c3.selectbox('Mức độ', ['', *SEVERITY_LABEL], format_func=lambda s: SEVERITY_LABEL.get(s, 'Tất cả'),
                        key='tm_al_sev')
+    read_state = c4.selectbox('Đọc', ['', 'unread', 'read'],
+                              format_func=lambda s: {'': 'Tất cả', 'unread': 'Chưa đọc', 'read': 'Đã đọc'}[s],
+                              key='tm_al_read_filter')
     rows = [a for a in alerts if (not pid or a['project_id'] == pid) and (not rule or a['rule'] == rule)
-            and (not sev or a.get('severity') == sev)]
+            and (not sev or a.get('severity') == sev)
+            and (not read_state or (not a.get('read_at') if read_state == 'unread' else bool(a.get('read_at'))))]
     if not projects:
         ui.html(ui.empty('Chưa xác minh được dự án', 'Chưa đọc đủ quyền dự án từ Plane. Bấm Làm mới để thử lại.'))
         return
-    st.caption(f'{len(rows)} / {len(alerts)} cảnh báo · {len(projects)} dự án trong phạm vi của bạn')
+    _summary_cards(rows)
+    groups = _group_alerts(rows)
+    task_count = sum(not all(a.get('rule') == 'P03' for a in group) for group in groups)
+    project_alert_count = len(groups) - task_count
+    scope_summary = f'{task_count} task' + (f' · {project_alert_count} cảnh báo cấp dự án' if project_alert_count else '')
+    st.caption(f'{len(rows)} vấn đề trên {scope_summary} · {len(projects)} dự án trong phạm vi của bạn')
     if not rows:
         ui.html(ui.empty('Không có cảnh báo', 'Không có cảnh báo nào khớp bộ lọc trong phạm vi của bạn.'))
         return
-    for a in rows:
-        _alert_card(backend, token, a)
+    for index, group in enumerate(sorted(groups, key=_group_sort_key)):
+        _task_card(backend, token, group, index)
 
 
 # Nút hành động chính theo loại cảnh báo (nhãn cố định; NỘI DUNG phương án do Agent lập và backend kiểm chứng).
@@ -344,24 +363,103 @@ def _bullets(lines: list[str]) -> None:
         ui.html('<ul class="tm-alert-list">' + ''.join(f'<li>{ui.esc(x)}</li>' for x in lines) + '</ul>')
 
 
-def _alert_card(backend, token, a: dict[str, Any]) -> None:
+_SEVERITY_RANK = {'HIGH': 3, 'MEDIUM': 2, 'LOW': 1}
+
+
+def _summary_cards(rows: list[dict[str, Any]]) -> None:
+    counts = {
+        'total': len(rows),
+        'high': sum(a.get('severity') == 'HIGH' for a in rows),
+        'medium': sum(a.get('severity') == 'MEDIUM' for a in rows),
+        'low': sum(a.get('severity') == 'LOW' for a in rows),
+        'unread': sum(not a.get('read_at') for a in rows),
+    }
+    stats = [('Tổng vấn đề', counts['total'], ''), ('Mức cao', counts['high'], 'high'),
+             ('Mức trung bình', counts['medium'], 'medium'), ('Mức thấp', counts['low'], ''),
+             ('Chưa đọc', counts['unread'], 'unread')]
+    cards = ''.join(
+        f'<div class="tm-alert-stat tm-alert-stat--{tone}"><div class="tm-alert-stat__label">{ui.esc(label)}</div>'
+        f'<div class="tm-alert-stat__value">{value}</div></div>'
+        for label, value, tone in stats
+    )
+    ui.html(f'<div class="tm-alert-summary" aria-label="Thống kê cảnh báo">{cards}</div>')
+
+
+def _group_alerts(alerts: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    grouped: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for alert in alerts:
+        if alert.get('rule') == 'P03':
+            key = ('project', str(alert.get('alert_id')))
+        else:
+            key = ('work_item', str(alert.get('project_id')), str(alert.get('subject_id') or alert.get('alert_id')))
+        grouped.setdefault(key, []).append(alert)
+    return list(grouped.values())
+
+
+def _group_sort_key(group: list[dict[str, Any]]) -> tuple[int, str, bool, str]:
+    severity = max((_SEVERITY_RANK.get(a.get('severity'), 0) for a in group), default=0)
+    due_dates = [(a.get('evidence') or {}).get('evidence', {}).get('due_date') for a in group]
+    due_date = min((str(value) for value in due_dates if value), default='9999-12-31')
+    unread_first = not any(a.get('read_at') for a in group)
+    title = _work_title(group[0]).casefold()
+    return -severity, due_date, not unread_first, title
+
+
+def _task_state(group: list[dict[str, Any]]) -> str | None:
+    for alert in group:
+        evidence = (alert.get('evidence') or {}).get('evidence') or {}
+        state = evidence.get('state_group')
+        if not state:
+            state = (((alert.get('analysis') or {}).get('claim') or {}).get('facts') or {}).get('state_group')
+        if state:
+            return _GROUP_TEXT.get(state, str(state))
+    return None
+
+
+def _task_card(backend, token, group: list[dict[str, Any]], index: int) -> None:
+    project_level = all(a.get('rule') == 'P03' for a in group)
+    first = group[0]
+    project_name = first.get('project_name') or ''
+    title = first.get('title') if project_level else _work_title(first)
+    severity = max(group, key=lambda a: _SEVERITY_RANK.get(a.get('severity'), 0)).get('severity')
+    unread_count = sum(not a.get('read_at') for a in group)
+    state = None if project_level else _task_state(group)
+    state_html = f'<span class="tm-alert-state">{ui.esc(state)}</span>' if state else ''
+    unread_html = ui.badge(f'{unread_count} chưa đọc', 'blue', dot=True) if unread_count else ''
+    summary = ui.badge(f'{len(group)} vấn đề', 'gray')
+    max_severity = ui.badge(f'Mức cao nhất: {SEVERITY_LABEL.get(severity, str(severity))}',
+                            SEVERITY_TONE.get(severity, 'gray'))
+    with st.container(border=True, key=f'tm_alert_task_{index}'):
+        ui.html(
+            '<div class="tm-alert-task__head">'
+            f'<span class="tm-alert-task__project">{ui.esc(project_name)}</span>'
+            f'<span class="tm-alert-task__meta">{summary}{max_severity}{unread_html}</span>'
+            '</div>'
+            f'<div class="tm-alert-task__title">{ui.esc(title)}{state_html}</div>'
+        )
+        for alert in group:
+            _alert_issue(backend, token, alert)
+
+
+def _alert_issue(backend, token, a: dict[str, Any]) -> None:
     aid = a['alert_id']
     sev = a.get('severity')
-    with st.container(border=True):
-        # ---- 1. Loại, mức độ, dự án, công việc
-        unread = '' if a.get('read_at') else ' ' + ui.badge('Chưa đọc', 'blue')
-        ui.html(f'<div class="tm-card-sub">{ui.badge(RULE_LABEL.get(a["rule"], str(a["rule"])), "violet")} '
-                f'{ui.badge("Mức " + SEVERITY_LABEL.get(sev, str(sev)), SEVERITY_TONE.get(sev, "gray"))}'
-                f'{unread} <span class="tm-cell-muted">{ui.esc(a.get("project_name") or "")} · dữ liệu đồng bộ lúc '
-                f'{_when(a.get("snapshot_as_of"))}</span></div>')
-        st.markdown(f"**{common.md_inline(_work_title(a))}**")
-        # ---- 2. Tình trạng thực tế & nguyên nhân (detector)
-        st.caption('Tình trạng thực tế và nguyên nhân cảnh báo')
-        _bullets(situation_lines(a))
+    with st.container(key=f'tm_alert_issue_{ui.safe_key(aid)}'):
+        unread = ui.badge('Chưa đọc', 'blue', dot=True) if not a.get('read_at') else ''
+        ui.html(
+            '<div class="tm-alert-issue"><div class="tm-alert-issue__head">'
+            f'<span class="tm-alert-issue__badges">{ui.badge(RULE_LABEL.get(a["rule"], str(a["rule"])), "violet")} '
+            f'{ui.badge("Mức " + SEVERITY_LABEL.get(sev, str(sev)), SEVERITY_TONE.get(sev, "gray"))}</span>'
+            f'<span>{unread}</span></div></div>'
+        )
+        situation = [line for line in situation_lines(a) if not line.startswith('Trạng thái:')]
+        if situation:
+            ui.html('<div class="tm-alert-section-label">Tình trạng thực tế và nguyên nhân cảnh báo</div>')
+            _bullets(situation)
         # ---- 3. Phân tích AI (chỉ kết luận đã kiểm chứng)
         state = analysis_state(a)
         note = f' <span class="tm-cell-muted">{state["note"]}</span>' if state['note'] else ''
-        ui.html(f'<div class="tm-card-sub">{ui.badge("Phân tích AI", "violet")} '
+        ui.html(f'<div class="tm-alert-section-label">{ui.badge("Phân tích AI", "violet")} '
                 f'{ui.badge(state["label"], state["tone"], dot=True)}{note}</div>')
         if state['key'] in ('READY', 'ABSTAIN'):
             _bullets(analysis_lines(a))

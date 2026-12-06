@@ -67,6 +67,8 @@ from agent.ports import (
     MeetingSourceRegistrarPort,
     PlaneReadPort,
     RecommenderPort,
+    TemplateCatalogError,
+    TemplateCatalogPort,
     UserReply,
 )
 from agent.planning import check_plan, observe_for_replan, planning_view, read_only_violation
@@ -110,6 +112,7 @@ from agent.state import (
     F03Outcome,
     F02AssigneeTarget,
     F02GroundedAssignee,
+    F05TemplateMatch,
     NodeTimer,
     ObservedRecord,
     PendingObservation,
@@ -213,6 +216,8 @@ class AgentDeps:
     meeting_sources: MeetingSourceRegistrarPort | None = None
     """Kho nguồn biên bản phía server (CÙNG kho F07 đọc để kiểm MEETING_SPAN). None → REGISTER_MEETING_SOURCE bị guard
     từ chối (F02 chỉ qua runner.start_meeting như trước)."""
+    template_catalog: TemplateCatalogPort | None = None
+    """Danh mục Work Item Template chỉ đọc; F05 chỉ dùng để bổ sung description/criteria còn trống."""
 
 
 class _Nodes:
@@ -626,6 +631,7 @@ class _Nodes:
                     work_item_draft=WorkItemDraft(title=args.title.strip(), description=args.description or None))
             ex = state.f05_extraction
             assert ex is not None
+            draft_extraction = _with_f05_template(ex, state.f05_template_match)
             action_id = state.planned_action_id or new_id()
             planned['action_id'] = action_id
             explicit = None
@@ -633,7 +639,8 @@ class _Nodes:
                 res = resolve_member(state, args.project_id, ex.assignee_text)
                 explicit = res.member_id if res.status == 'RESOLVED' else None
             return RecommendAssigneesInput(action_id=action_id, project_id=args.project_id,
-                                           work_item_draft=to_work_item_draft(ex), explicit_assignee=explicit,
+                                           work_item_draft=to_work_item_draft(draft_extraction),
+                                           explicit_assignee=explicit,
                                            request_id=new_id())
 
         outcome = self.dispatcher.dispatch(
@@ -799,11 +806,74 @@ class _Nodes:
             self._stop(upd, StopReason.LIMIT_REACHED, 'agent_time')
             upd['trace_outbox'] = events
             return self._finish_time(state, upd, timer)
+        template_match = None
+        template_status = 'NOT_CONFIGURED'
+        if self.d.template_catalog is not None:
+            missing_description = not (extraction.description or '').strip()
+            missing_criteria = not any(item.strip() for item in extraction.acceptance_criteria or [])
+            if not (missing_description or missing_criteria):
+                template_status = 'NOT_NEEDED'
+            elif not state.project_id:
+                template_status = 'NOT_NEEDED'
+            else:
+                try:
+                    from agent.template_matching import find_template_match
+
+                    candidates = self.d.template_catalog.list_visible_templates(project_id=state.project_id)
+                    match = find_template_match(extraction, candidates)
+                    if match is None:
+                        template_status = 'NO_MATCH'
+                    else:
+                        candidate = match.template
+                        applied_fields: list[str] = []
+                        if missing_description and candidate.description.strip():
+                            applied_fields.append('description')
+                        if missing_criteria and candidate.acceptance_criteria:
+                            applied_fields.append('acceptance_criteria')
+                        if applied_fields:
+                            template_match = F05TemplateMatch(
+                                template_id=candidate.template_id,
+                                template_name=candidate.name,
+                                version=candidate.version,
+                                score=match.score,
+                                fields_applied=applied_fields,
+                                template_description=(candidate.description
+                                                      if 'description' in applied_fields else None),
+                                template_acceptance_criteria=(list(candidate.acceptance_criteria)
+                                                              if 'acceptance_criteria' in applied_fields else []),
+                            )
+                            template_status = 'MATCHED'
+                        else:
+                            template_status = 'NO_MATCH'
+                except TemplateCatalogError:
+                    _log.exception('Work Item template lookup failed')
+                    template_status = 'UNAVAILABLE'
+        if time_exhausted(state, timer):
+            events.append(trace.step(state, self._now(), step_index=state.reasoning_steps,
+                                     selected='template_lookup', decision_kind='F05_TEMPLATE_LOOKUP',
+                                     decision_summary=None, accepted=False,
+                                     guard_reason='AGENT_TIME_EXHAUSTED_AFTER_TEMPLATE_LOOKUP',
+                                     duration_ms=timer.elapsed_ms()))
+            self._stop(upd, StopReason.LIMIT_REACHED, 'agent_time')
+            upd['trace_outbox'] = events
+            return self._finish_time(state, upd, timer)
+        if template_status == 'MATCHED' and template_match is not None:
+            template_note = (f'Đã bổ sung {", ".join(template_match.fields_applied)} từ mẫu '
+                             f'"{template_match.template_name}" v{template_match.version}')
+        elif template_status == 'NO_MATCH':
+            template_note = 'Không tìm thấy mẫu đủ phù hợp'
+        elif template_status == 'UNAVAILABLE':
+            template_note = 'Không thể truy cập thư viện mẫu'
+        else:
+            template_note = None
         events.append(trace.step(state, self._now(), step_index=state.reasoning_steps, selected='f05_extract',
-                                 decision_kind='RUN_F05_EXTRACTION', decision_summary=_f05_summary(extraction),
+                                 decision_kind='RUN_F05_EXTRACTION',
+                                 decision_summary=_f05_summary(
+                                     _with_f05_template(extraction, template_match), template_note=template_note),
                                  accepted=True, guard_reason=None, duration_ms=timer.elapsed_ms()))
         self._verify_plan_step(state, upd)
         upd.update({'f05_extraction': extraction, 'f05_turns_seen': len(state.user_turns), 'invalid_llm_outputs': 0,
+                    'f05_template_match': template_match, 'f05_template_status': template_status,
                     'trace_outbox': events})
         if state.intent is None:
             upd['intent'] = Intent.CHAT_TO_WORK
@@ -1134,7 +1204,8 @@ class _Nodes:
 
     def _f05_action(self, state: AgentGraphState, d, project_id: str, now) -> tuple[list[ProposedAction], dict[str, Any]]:
         spec = d.proposal
-        ex: F05Extraction = state.f05_extraction  # guard đã bảo đảm tồn tại
+        source_extraction: F05Extraction = state.f05_extraction  # guard đã bảo đảm tồn tại
+        ex = _with_f05_template(source_extraction, state.f05_template_match)
         action_id = state.planned_action_id or new_id()
         if any(r.action_id == action_id for r in state.validator_rejected_actions):
             # F07 đã từ chối action_id này: đề xuất lại dùng ID mới để (action_id, revision) không mang 2 payload khác nhau.
@@ -1152,10 +1223,27 @@ class _Nodes:
                                                  match_basis=claim.match_basis, observed_at=rec.observed_at))
         # Kết luận "không trùng" cần: chuỗi trang đầy đủ, liền mạch VÀ LLM đã thấy hết item (H3/M4, §4.3, §7.1).
         read_complete = read_complete_for(state, 'search_work_items', project_id, require_visible=True, current_draft=True)
+        evidence_refs = []
+        if state.f05_template_match is not None:
+            match = state.f05_template_match
+            field_names = {
+                'description': 'mô tả',
+                'acceptance_criteria': 'tiêu chí nghiệm thu',
+            }
+            applied = ', '.join(field_names[field] for field in match.fields_applied)
+            evidence_refs.append(EvidenceRef(
+                kind='OTHER',
+                source_id=f'work-item-template:{match.template_id}:v{match.version}',
+                project_id=project_id,
+                excerpt=(f'Đã điền {applied} từ mẫu "{match.template_name}" (v{match.version}). '
+                         'Hãy rà soát nội dung trước khi duyệt.'),
+                provenance='Work Item Template (SQLite, mẫu đang hoạt động trong phạm vi project)',
+                captured_at=now,
+            ))
         uses_rec = spec.assignment_resolution in (AssignmentResolution.RECOMMENDED, AssignmentResolution.EXPLICIT_COMPARED)
         rec = fresh_recommendation(state, project_id)
         action = _new_action(action_id=action_id, project_id=project_id, source_feature=SourceFeature.F05, payload=payload,
-                             evidence_refs=[], read_complete=read_complete, duplicates=duplicates,
+                             evidence_refs=evidence_refs, read_complete=read_complete, duplicates=duplicates,
                              assignment_resolution=spec.assignment_resolution,
                              recommendation_id=rec.recommendation_id if (uses_rec and rec) else None,
                              snapshot_at=latest_observation_time(state), now=now)
@@ -1822,9 +1910,28 @@ def _read_failed_error(state: AgentGraphState) -> ContractError:
     )
 
 
-def _f05_summary(ex: F05Extraction) -> str:
+def _f05_summary(ex: F05Extraction, *, template_note: str | None = None) -> str:
     present = [k for k in ('title', 'priority', 'due_date', 'project_text', 'assignee_text', 'cycle_text') if getattr(ex, k)]
-    return f'F05 trích xuất: có {present}; thiếu {ex.missing_fields}; bỏ {ex.dropped_fields}'
+    summary = f'F05 trích xuất: có {present}; thiếu {ex.missing_fields}; bỏ {ex.dropped_fields}'
+    return f'{summary}; template: {template_note}' if template_note else summary
+
+
+def _with_f05_template(extraction: F05Extraction, match: F05TemplateMatch | None) -> F05Extraction:
+    if match is None:
+        return extraction
+    updates: dict[str, Any] = {}
+    if 'description' in match.fields_applied and not (extraction.description or '').strip():
+        updates['description'] = match.template_description
+    if ('acceptance_criteria' in match.fields_applied
+            and not any(item.strip() for item in extraction.acceptance_criteria or [])):
+        updates['acceptance_criteria'] = list(match.template_acceptance_criteria)
+    if not updates:
+        return extraction
+    applied_fields = set(updates)
+    updates['missing_fields'] = [
+        field for field in extraction.missing_fields if field not in applied_fields
+    ]
+    return extraction.model_copy(update=updates)
 
 
 class _ChangeBasisError(Exception):

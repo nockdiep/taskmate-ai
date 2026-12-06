@@ -134,9 +134,37 @@ def test_page_ready_shows_verified_staffing_and_detector_separately(monkeypatch)
     # Bố cục mới: tình trạng (detector) tách khỏi phân tích AI; khuyến nghị đã kiểm chứng + nút hành động theo loại.
     assert 'Tình trạng thực tế và nguyên nhân cảnh báo' in text and 'Phân tích AI' in text
     assert 'Gợi ý nhân sự (đã kiểm chứng)' in text and 'Lê Thùy Linh' in text and 'Người duyệt quyết định' in text
+    assert view._when(NOW) not in text and 'dữ liệu Plane đồng bộ' not in text
     act = at.button(key='tm_al_act_a1')
     assert act.label == 'Tạo đề xuất phân công' and not act.disabled
     assert 'văn bản backend' not in text                            # không dùng văn bản tự do làm nội dung
+
+
+def test_same_task_alerts_are_grouped_without_merging_issue_actions(monkeypatch):
+    rows = [
+        alert('overdue', rule='P01', severity='HIGH', title='Hạn chót: Task đăng nhập',
+              evidence={'evidence': {'state_group': 'backlog', 'due_date': '2026-12-05', 'days': -1}}),
+        alert('unassigned', rule='P02', severity='MEDIUM', title='Chưa phân công: Task đăng nhập',
+              evidence={'evidence': {'assignee_ids': []}}),
+    ]
+    at, text = _render(monkeypatch, rows)
+
+    assert text.count('Task đăng nhập') == 1
+    assert 'Dự án Web' in text and 'Backlog' in text
+    assert '2 vấn đề' in text and 'Mức cao nhất: Cao' in text
+    assert 'Hạn chót' in text and 'đã quá 1 ngày' in text and 'Chưa phân công' in text
+    assert at.button(key='tm_al_act_overdue').label == 'Lập phương án xử lý quá hạn'
+    assert at.button(key='tm_al_act_unassigned').label == 'Tạo đề xuất phân công'
+
+
+def test_project_level_alerts_remain_separate_from_task_groups():
+    rows = [alert('task', subject_id='wi-1'),
+            alert('project-load', rule='P03', subject_id='p1', project_id='p1')]
+
+    groups = view._group_alerts(rows)
+
+    assert len(groups) == 2
+    assert {group[0]['alert_id'] for group in groups} == {'task', 'project-load'}
 
 
 def test_page_stale_and_failed_hide_previous_recommendation(monkeypatch):
@@ -224,6 +252,18 @@ def test_filters_are_local_and_all_shows_every_project(monkeypatch):
     assert backend.calls == 1                            # đổi bộ lọc không gọi lại backend / AI
     at.button(key='tm_al_refresh').click().run()
     assert backend.calls == 2
+
+
+def test_unread_filter_shows_only_unread_alerts(monkeypatch):
+    rows = [alert('unread', read_at=None), alert('read', read_at=NOW)]
+    backend = CountingBackend(rows, {'p1': 'Dự án Web'})
+    at = _app(monkeypatch, backend)
+    assert len([b for b in at.button if (b.key or '').startswith('tm_al_act_')]) == 2
+
+    at.selectbox(key='tm_al_read_filter').set_value('unread').run()
+
+    assert len([b for b in at.button if (b.key or '').startswith('tm_al_act_')]) == 1
+    assert at.button(key='tm_al_act_unread').label == 'Tạo đề xuất phân công'
 
 
 def test_member_names_replace_uuids_on_card(monkeypatch):

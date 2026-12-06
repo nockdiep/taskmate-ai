@@ -77,10 +77,59 @@ def _css() -> str:
 .tm-page-head__icon {{ width: 52px; height: 52px; border-radius: 14px; flex: none; display: grid; place-items: center;
   background: linear-gradient(135deg, #DBEAFE 0%, #EFF5FF 100%); color: var(--tm-brand);
   box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.10); }}
+.tm-page-head__icon--danger {{ background: linear-gradient(135deg, #FEE2E2 0%, #FFF1F2 100%); color: #B91C1C;
+  box-shadow: inset 0 0 0 1px rgba(185, 28, 28, 0.12); }}
 .tm-header-badges {{ display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin-top: 0.1rem; }}
 .tm-card-sub {{ color: {_C['text_muted']}; font-size: 0.88rem; margin-bottom: 0.4rem; }}
 .tm-alert-list {{ margin: 0.1rem 0 0.6rem 1.1rem; padding: 0; color: {_C['text']}; font-size: 0.92rem; }}
 .tm-alert-list li {{ margin: 0.15rem 0; }}
+.tm-alert-summary {{ display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin: 0.5rem 0 1rem; }}
+.tm-alert-stat {{ min-width: 0; padding: 14px 16px; background: #FFFFFF; border: 1px solid {_C['border']};
+  border-radius: 12px; }}
+.tm-alert-stat__label {{ color: {_C['text_muted']}; font-size: 0.84rem; font-weight: 600; }}
+.tm-alert-stat__value {{ color: {_C['text']}; font-size: 1.55rem; line-height: 1.2; font-weight: 700; margin-top: 4px; }}
+.tm-alert-stat--high .tm-alert-stat__value {{ color: #B91C1C; }}
+.tm-alert-stat--medium .tm-alert-stat__value {{ color: #B45309; }}
+.tm-alert-stat--unread .tm-alert-stat__value {{ color: #1D4ED8; }}
+.tm-alert-task__head {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  margin-bottom: 10px; }}
+.tm-alert-task__project {{ display: inline-flex; align-items: center; min-height: 30px; padding: 4px 11px;
+  border-radius: 7px; background: #EAF1FF; color: #1D4ED8; font-size: 0.9rem; font-weight: 700; }}
+.tm-alert-task__meta {{ display: flex; align-items: center; gap: 7px; flex-wrap: wrap; color: {_C['text_muted']};
+  font-size: 0.82rem; }}
+.tm-alert-task__meta .tm-badge, .tm-alert-issue__badges .tm-badge {{ font-size: 12px; line-height: 20px; padding: 3px 9px; }}
+.tm-alert-task__title {{ color: {_C['text']}; font-size: 1.25rem; line-height: 1.4; font-weight: 700; margin: 0 0 10px; }}
+.tm-alert-state {{ display: inline-flex; vertical-align: middle; margin-left: 7px; padding: 2px 8px; border-radius: 999px;
+  background: #F1F5F9; color: #475569; font-size: 0.76rem; font-weight: 600; }}
+.tm-alert-issue {{ border-top: 1px solid {_C['border']}; padding: 12px 0 4px; }}
+.tm-alert-issue__head {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-bottom: 5px; }}
+.tm-alert-issue__badges {{ display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }}
+.tm-alert-section-label {{ color: {_C['text_muted']}; font-size: 0.83rem; font-weight: 600; margin: 6px 0 2px; }}
+.tm-alert-unread {{ color: #1D4ED8; font-size: 0.8rem; font-weight: 600; white-space: nowrap; }}
+[class*="st-key-tm_alert_issue_"] .tm-alert-list {{ font-size: 0.96rem; line-height: 1.5; }}
+[class*="st-key-tm_al_act_"] button,
+[class*="st-key-tm_al_re_"] button,
+[class*="st-key-tm_al_read_"] button,
+[class*="st-key-tm_al_hide_"] button,
+[class*="st-key-tm_al_refresh"] button {{ min-height: 42px; }}
+.tm-template-card__top, .tm-template-card__keywords {{ display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }}
+.tm-template-card__top {{ margin-bottom: 10px; }}
+.tm-template-card__title {{ color: {_C['text']}; font-size: 1.15rem; line-height: 1.4; font-weight: 700;
+  margin-bottom: 10px; overflow-wrap: anywhere; }}
+.tm-template-card__keywords {{ margin: 0 0 12px; }}
+.tm-template-card__meta {{ color: {_C['text_muted']}; font-size: 0.82rem; border-top: 1px solid {_C['border']};
+  padding-top: 10px; margin-top: 12px; }}
+[class*="st-key-tm_template_card_"] button {{ min-height: 40px; }}
+.tm-sb-item--active.tm-sb-item--alerts .tm-sb-item__icon {{ color: #F87171 !important; }}
+@media (max-width: 1050px) {{
+  .tm-alert-summary {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
+}}
+@media (max-width: 600px) {{
+  .tm-alert-summary {{ grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }}
+  .tm-alert-stat {{ padding: 11px 12px; }}
+  .tm-alert-task__title {{ font-size: 1.08rem; }}
+}}
 .tm-scope {{ background: #EFF5FF; border: 1px solid #D6E4FF; border-radius: 12px; padding: 0.6rem 0.9rem;
   color: #1E3A8A; font-size: 0.9rem; line-height: 1.5; }}
 

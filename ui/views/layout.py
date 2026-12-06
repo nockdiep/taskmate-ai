@@ -18,9 +18,11 @@ from ui.views import ui_kit as ui
 # Registry trang (key, tiêu đề, icon). Thứ tự hiển thị trên menu do ui/components/sidebar.GROUPS quyết định.
 NAV: list[tuple[str, str, str]] = [
     ('dashboard', 'Dashboard', 'dashboard'),
+    ('personnel', 'Nhân sự', 'groups'),
     ('chat', 'AI Workspace', 'chat_bubble'),
     ('review', 'Phê duyệt', 'fact_check'),
     ('work_items', 'Work Items', 'list_alt'),
+    ('work_item_templates', 'Work Item Templates', 'library_books'),
     ('trace', 'Trace & Audit', 'shield'),
     ('settings', 'Cài đặt', 'settings'),
 ]
@@ -71,8 +73,8 @@ def render_member_sidebar(member) -> None:
 
 def page_header(actor: ActorContext | None, title: str, subtitle: str | None = None, *,
                 icon_name: str | None = None, badge_html: str = '', actions: Iterable[dict] | None = None,
-                breadcrumb: Iterable[str] | None = None) -> None:
+                breadcrumb: Iterable[str] | None = None, icon_tone: str | None = None) -> None:
     """Tiêu đề trang dùng chung (đúng một st.title). Dự án và người dùng hiển thị ở sidebar."""
     del actor  # danh tính hiển thị ở sidebar; giữ tham số để các trang không phải đổi chữ ký gọi
     kit.page_header(title, subtitle, actions=actions, breadcrumb=breadcrumb, icon_name=icon_name,
-                    badge_html=badge_html)
+                    badge_html=badge_html, icon_tone=icon_tone)

@@ -39,7 +39,7 @@ from agent.durable_hitl import SQLiteReviewService
 from agent.graph import AgentDeps
 from agent.hitl import ReviewerContext
 from agent.hitl import ExecutorPort
-from agent.ports import Clock, LLMPort, PlaneReadPort, RecommenderPort
+from agent.ports import Clock, LLMPort, PlaneReadPort, RecommenderPort, TemplateCatalogPort
 from agent.runner import AgentRunner
 from agent.state import AgentGraphState
 from observability.store import TraceStore
@@ -647,7 +647,8 @@ def build_runtime(*, data_dir: str | Path, llm: LLMPort, sessions: SessionDirect
                   recommender: RecommenderPort | None = None, clock: Clock | None = None,
                   read_timeout_s: float = DEFAULT_READ_TIMEOUT_S,
                   recommender_factory: RecommenderFactory | None = None,
-                  analysis_plane: PlaneReadPort | None = None, limits: Any = None) -> Runtime:
+                  analysis_plane: PlaneReadPort | None = None, limits: Any = None,
+                  template_catalog: TemplateCatalogPort | None = None) -> Runtime:
     """Dựng Agent runtime với F07 / F06 durable production + Plane READ + trace.
 
     - plane=None → PlaneMockAdapter offline (MOCK, không chứng minh kết nối Plane; Gate PENDING). Plane thật: truyền
@@ -676,6 +677,8 @@ def build_runtime(*, data_dir: str | Path, llm: LLMPort, sessions: SessionDirect
     if recommender is None and recommender_factory is not None:
         recommender = recommender_factory(agent_plane)  # §5.2: Plane là nguồn members/items (qua snapshot nếu bật)
     wiring['f03'] = type(recommender).__name__ if recommender is not None else 'NOT WIRED (None → F03_UNAVAILABLE)'
+    wiring['template_catalog'] = (type(template_catalog).__name__ if template_catalog is not None
+                                  else 'NOT WIRED')
 
     trace_store = TraceStore(data / 'trace.sqlite3')
     review = RequesterTrackingReviewService(data / 'agent_review.sqlite3')
@@ -697,7 +700,7 @@ def build_runtime(*, data_dir: str | Path, llm: LLMPort, sessions: SessionDirect
                      approval_validator=revalidator if executor is not None else None,
                      executor=executor, execution_store=review,
                      # Ô chat chung → F02: Agent đăng ký nguyên văn tin nhắn vào CÙNG kho F07 đọc (MEETING_SPAN).
-                     meeting_sources=meetings)
+                     meeting_sources=meetings, template_catalog=template_catalog)
     runner = AgentRunner(deps, trace_sink=ObservabilityTraceSink(trace_store),
                          checkpointer=open_sqlite_checkpointer(data / 'agent_checkpoints.sqlite3'))
     wiring.update({'agent': 'LangGraph AgentRunner (SQLite checkpointer)', 'llm': type(llm).__name__,

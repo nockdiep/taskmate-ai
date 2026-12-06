@@ -95,10 +95,12 @@ Sinh lại từ file Excel (chỉ cần `openpyxl` lúc sinh): `python ui/mock/b
 | Menu | File | Nội dung |
 |---|---|---|
 | Dashboard (mặc định) | `views/dashboard.py` | 4 KPI (Work Items, Chưa giao, Chờ phê duyệt, Cần xử lý) **tính từ mock**, donut trạng thái, đề xuất chờ duyệt, hoạt động gần đây (từ trace). Không có lịch sử → không hiển thị xu hướng 7 ngày. |
-| AI Workspace | `views/chat.py` | Chat với Agent F05 mock (một cột rộng), câu hỏi lại. Sau khi Agent lập đề xuất: chỉ hiện **Proposal Summary Card** (tên, loại thao tác, trạng thái dễ hiểu) với nút **Xem đề xuất** → điều hướng thật tới trang chi tiết. Card dựng từ ActionView + trace `f06.review` — không parse phản hồi Agent. F01/F02: chỉ hiển thị trạng thái "chưa có Agent thật". |
+| AI Workspace | `views/chat.py` | Chế độ demo dùng Agent F05 mock; `TASKMATE_UI_BACKEND=agent` chạy Agent LangGraph thật. Ở Agent mode, F05 có thể tra cứu Work Item Template trong project đã chọn trước khi dựng đề xuất. Sau khi lập đề xuất: chỉ hiện **Proposal Summary Card** (tên, loại thao tác, trạng thái dễ hiểu) với nút **Xem đề xuất** → điều hướng thật tới trang chi tiết. |
 | (ẩn khỏi menu) Chi tiết đề xuất | `views/proposal.py` | `/proposal?action=<action_id>` (dự phòng: session). Nội dung đề xuất, F03 xếp dọc (tối đa 3, fit_level, lý do, bằng chứng, workload, lưu ý), cảnh báo dữ liệu không che giới hạn, nút Quay lại / Đi tới Phê duyệt. Thông tin kỹ thuật (nguồn F05/F07/F08, ID, hash, pipeline, JSON) trong mục "Chi tiết kỹ thuật". Chỉ hiển thị — không duyệt. |
 | Phê duyệt (F06) | `views/review.py` + `views/result.py` | Tab Chờ phê duyệt / Đã xử lý / Kết quả thực thi; duyệt, từ chối, EDIT, duyệt lô, lịch sử revision, lỗi F07, Execution + read-back. |
 | Work Items | `views/work_items.py` | Bảng Work Item (Plane MOCK, READ) có tìm kiếm + lọc; form CREATE / UPDATE / ASSIGN / ATTACH_CYCLE theo Schema 1.2.0. Cả 4 form chỉ kiểm tra + xem trước payload; nút gửi khóa, ghi rõ **chưa khả dụng (BLOCKED)** kèm dependency. Không chuyển payload thành câu chat (từng làm mất description / acceptance_criteria). |
+| Work Item Templates | `views/work_item_templates.py` | Thư viện SQLite bền vững (`<TASKMATE_UI_DATA_DIR>/work_item_templates.sqlite3`, mặc định `data/ui_agent/work_item_templates.sqlite3`) cho mẫu mô tả và tiêu chí nghiệm thu; hỗ trợ mẫu dùng chung workspace và mẫu theo project. Thành viên xem; người tạo hoặc Owner sửa/lưu trữ; template lưu trữ có thể khôi phục. F05 tra cứu mẫu đang hoạt động trong workspace/project đã chọn; chỉ điền description/acceptance criteria còn trống, giữ nguyên nội dung người dùng, và bỏ qua kết quả yếu hoặc mơ hồ. Nguồn mẫu được nêu trong bằng chứng của đề xuất; tra cứu lỗi được báo rõ. |
+| Nhân sự | `views/personnel.py` | Agent mode: hiển thị roster đọc từ Plane, cho Owner quản lý vai trò chuyên môn và kỹ năng theo project. Ở phạm vi Tất cả dự án, tổng hợp các project mà phiên hiện tại được xác minh quyền truy cập và nhóm nhân sự theo project; thành viên có mặt ở nhiều project xuất hiện trong từng nhóm với hồ sơ riêng. Thẻ hiển thị tên, vai trò chuyên môn (hoặc “Chưa có vai trò”) và số kỹ năng; ID chỉ ở phần chi tiết. Kỹ năng cùng provenance/bằng chứng lưu vào SQLite mà F03 đọc; Work Item bằng chứng chỉ chọn trong danh sách Plane đã đọc đủ và được giao cho thành viên. Chế độ Demo chỉ hiển thị thông báo, không giả vờ sửa dữ liệu F03 thật. |
 | Trace & Audit | `views/trace.py` | Trace theo yêu cầu (5 phần), dòng sự kiện (lọc loại / trạng thái / thời gian), audit log (lọc). |
 | Cài đặt demo | `views/settings.py` | Chế độ MOCK, kết nối Plane, schema version, API Gate (PENDING GATE), kịch bản mô phỏng lỗi, phiên, reset sandbox. |
 
@@ -111,7 +113,7 @@ ui/
 ├── views/                     # chỉ hiển thị; gọi backend bằng session token, escape mọi text không tin cậy
 │   ├── theme.py · ui_kit.py · layout.py   # design system dùng chung
 │   ├── common.py              # backend, phiên, thẻ proposal, panel F03, execution, pipeline, định dạng giờ GMT+7
-│   ├── dashboard.py · chat.py · review.py · result.py · work_items.py · trace.py · settings.py · login.py
+│   ├── dashboard.py · chat.py · review.py · result.py · work_items.py · work_item_templates.py · personnel.py · trace.py · settings.py · login.py
 ├── demo_backend/              # KHÔNG import streamlit → test bằng pytest
 │   ├── session.py             # token opaque (SHA-256), TTL 8h, câu hỏi lại đang chờ, thread_id
 │   ├── service.py             # DemoBackend = F06 backend + điều phối luồng với các service
@@ -119,6 +121,9 @@ ui/
 │   └── trace_view.py          # dựng các phần của Trace Viewer từ EventEnvelope
 ├── services/                  # MOCK thay nhánh khác — thay bằng module thật qua ports.py
 │   ├── ports.py               # Protocol: PlaneReader, PlaneWriter, Recommender, Validator, Executor
+│   ├── work_item_template_store.py # SQLite catalog cho mẫu dùng chung workspace / riêng project
+│   ├── agent_template_catalog.py # Adapter read-only catalog → Agent TemplateCatalogPort
+│   ├── personnel_store.py      # SQLite CRUD hồ sơ kỹ năng/vai trò, dùng chung DB với F03
 │   ├── mock_plane.py          # Plane in-memory: Reader (READ) / Writer (chỉ Executor); giả lập lỗi để test
 │   ├── mock_agent.py          # Agent F05 theo luật: trích trường, hỏi lại, kiểm tra trùng, gọi F03, ToolBudget
 │   ├── mock_f03.py            # F03 luật cố định, đúng schema Recommendation

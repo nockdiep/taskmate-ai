@@ -881,6 +881,8 @@ def build_member_bundle(store: F03Store, project_id: str, member: dict,
         member_id=mid,
         display_name=member.get("display_name", ""),
         role=member.get("role", ""),
+        professional_role=store.member_meta.get(mid, {}).get("professional_role", ""),
+        professional_role_provenance=store.member_meta.get(mid, {}).get("professional_role_provenance", ""),
         skill_profiles=skill_profiles,
         history=history,
         workload={

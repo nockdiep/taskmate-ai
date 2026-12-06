@@ -41,6 +41,16 @@ from shared.models import (
 )
 
 
+class F05TemplateMatch(StrictModel):
+    template_id: NonEmptyStr
+    template_name: NonEmptyStr
+    version: int = Field(ge=1)
+    score: float = Field(ge=0, le=1)
+    fields_applied: list[Literal['description', 'acceptance_criteria']]
+    template_description: str | None = None
+    template_acceptance_criteria: list[str] = Field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class AgentLimits:
     """Giới hạn ngoài ToolBudget (15 calls / 60s / 3 rejects lấy từ shared ToolBudget, SPEC §3.2).
@@ -214,6 +224,8 @@ class AgentGraphState(AgentState):
 
     f05_extraction: F05Extraction | None = None
     f05_result: F05Result | None = None
+    f05_template_match: F05TemplateMatch | None = None
+    f05_template_status: Literal['MATCHED', 'NO_MATCH', 'NOT_NEEDED', 'NOT_CONFIGURED', 'UNAVAILABLE'] | None = None
     planned_action_id: InternalID | None = None
     recommendation: Recommendation | None = None
     item_recommendations: dict[str, Recommendation] = Field(default_factory=dict)

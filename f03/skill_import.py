@@ -7,7 +7,7 @@ Chay (tu repo root, chi doc Plane — khong bao gio ghi Plane):
     python -m f03.skill_import --json ho_so.json --dry-run                   # kiem tra, KHONG ghi
     python -m f03.skill_import --json ho_so.json                             # ghi (upsert theo skill_id)
     python -m f03.skill_import --json ho_so.json --replace-project --confirm-project <UUID>
-Tuy chon: --db <sqlite> (mac dinh TASKMATE_F03_INDEX_DIR/f03_index.sqlite3 hoac TASKMATE_UI_DATA_DIR/f03/...).
+Tuy chon: --db <sqlite> (mac dinh cung SQLite F03; TASKMATE_F03_SKILL_DB ghi de duong dan mac dinh).
 
 Quy tac
 - Schema file: xem docs/templates/f03_skill_profiles.template.json. Moi ban ghi validate bang shared.models.SkillProfile.
@@ -25,7 +25,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import sqlite3
 import sys
 import unicodedata
@@ -253,9 +252,8 @@ def list_members(plane, project_id: str) -> list[str]:
 
 
 def default_db_path() -> Path:
-    index_dir = os.getenv("TASKMATE_F03_INDEX_DIR") or str(
-        Path(os.getenv("TASKMATE_UI_DATA_DIR") or "data/ui_agent") / "f03")
-    return Path(index_dir) / "f03_index.sqlite3"
+    from f03.skill_db import skill_db_path_from_env
+    return skill_db_path_from_env()
 
 
 def _live_plane(project_id: str):

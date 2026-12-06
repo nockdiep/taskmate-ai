@@ -162,6 +162,34 @@ def open_launch_state(data: Path) -> tuple[sqlite3.Connection, str]:
         raise
 
 
+def supervisor_active(data: Path, *, now: float | None = None, port: int | None = None) -> bool:
+    """Return whether a supervisor is actively pulsing a control directory under this data root."""
+    current = time.time() if now is None else now
+    for control in data.glob('run-*'):
+        pulse = control / 'supervisor'
+        if (control / 'stop').exists():
+            continue
+        port_file = control / 'port'
+        if port is not None and port_file.exists():
+            try:
+                if int(port_file.read_text(encoding='ascii')) != port:
+                    continue
+            except (OSError, ValueError):
+                continue
+        try:
+            age = current - pulse.stat().st_mtime
+        except OSError:
+            continue
+        if 0 <= age < 3:
+            return True
+    return False
+
+
+def existing_launcher(data: Path, port: int) -> bool:
+    """Only treat a lock conflict as an existing launch when its supervisor and UI are both live."""
+    return supervisor_active(data, port=port) and http_ready(port)
+
+
 def spawn(args: list[str], env: dict) -> subprocess.Popen:
     isolation = ({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt'
                  else {'start_new_session': True})
@@ -207,6 +235,7 @@ def supervise(project: str | None, data: Path, control: Path, cutoff: str, port:
     ui = worker = None
     try:
         pulse = control / 'supervisor'
+        (control / 'port').write_text(str(port), encoding='ascii')
         pulse.touch()
         worker = spawn(['executor.watch_approved', *child_scope_args(project), '--data-dir', str(data),
                         '--approved-from', cutoff, '--control-dir', str(control), '--live-write'], worker_env)
@@ -271,6 +300,9 @@ def main() -> None:
     try:
         lease, cutoff = open_launch_state(data)
     except sqlite3.OperationalError:
+        if existing_launcher(data, args.port):
+            print(f'TaskMate AI đã chạy tại http://127.0.0.1:{args.port}; không khởi động thêm tiến trình.', flush=True)
+            return
         parser.error('Không mở được trạng thái launcher hoặc đã có launcher chạy với thư mục dữ liệu này.')
     try:
         from runtime.wiring import RequesterTrackingReviewService

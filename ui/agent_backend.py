@@ -50,10 +50,13 @@ from shared.models import (
     StopReason,
     ToolBudget,
     EventEnvelope,
+    MemberSummary,
+    PaginatedResult,
     ProjectSummary,
     ReviewDecisionInput,
     ReviewDecisionResponse,
     WaitState,
+    WorkItemSummary,
     is_due_date_in_past,
 )
 from ui.demo_backend.service import (
@@ -172,7 +175,9 @@ def f03_factory_from_env(index_owner=None):
     None → hành vi cũ (mỗi adapter một LiveIndex)."""
     if (os.getenv('TASKMATE_F03') or 'on').strip().lower() in ('off', '0', 'false', 'no'):
         return None
-    skill_db = os.getenv('TASKMATE_F03_SKILL_DB') or None
+    from f03.skill_db import skill_db_path_from_env
+
+    skill_db = skill_db_path_from_env()
     off = ('off', '0', 'false', 'no')
     index_on = (os.getenv('TASKMATE_F03_INDEX') or 'on').strip().lower() not in off
     semantic_on = (os.getenv('TASKMATE_F03_SEMANTIC') or 'on').strip().lower() not in off
@@ -191,8 +196,7 @@ def f03_factory_from_env(index_owner=None):
                 from f03.index_sync import LiveIndex
                 live_index = LiveIndex(index_dir, semantic=semantic_on)
                 live_index.warm_up()
-        skills = Path(skill_db) if skill_db else (live_index.db_path if live_index is not None else None)
-        return F03RecommenderAdapter(plane=plane, skill_db_path=skills, live_index=live_index)
+        return F03RecommenderAdapter(plane=plane, skill_db_path=skill_db, live_index=live_index)
     return factory
 
 
@@ -318,6 +322,9 @@ class AgentBackend:
             stack.callback(index_owner.close)
             f03_factory = f03_factory_from_env(index_owner)
             bg_trace = ProactiveTrace()             # gắn TraceStore của runtime sau khi build_runtime (lazy)
+            from ui.services.agent_template_catalog import AgentTemplateCatalog
+            from ui.services.work_item_template_store import template_store_path
+            template_catalog = AgentTemplateCatalog(template_store_path(data_dir))
             v3 = build_v3(data_dir=data_dir, live_plane=plane, project_ids=_project_ids, interactive_busy=gate.busy,
                           analyzer_factory=(background_analyzer_factory(llm, f03_factory, trace=bg_trace,
                                                                         interactive_busy=gate.busy)
@@ -325,7 +332,7 @@ class AgentBackend:
             stack.callback(v3.close)
             rt = build_runtime(data_dir=data_dir, llm=llm, sessions=sessions, plane=plane,
                                recommender_factory=f03_factory, executor_factory=hook.get('executor_factory'),
-                               analysis_plane=v3.gateway)
+                               analysis_plane=v3.gateway, template_catalog=template_catalog)
             bg_trace.bind(rt.trace_store)
             gate.wrap(rt.runner)
             backend = cls(rt, actors, project_names=names, llm_configured=llm_configured, plane_live=plane_live,
@@ -1391,6 +1398,63 @@ class AgentBackend:
         cached = self._cache_bridge(actor.project_id)
         return self._work_items_view(actor, cached or snap, roster=snap)
 
+    def get_personnel_roster(self, token: str | None) -> PaginatedResult[MemberSummary]:
+        """Return the complete, freshly authorized Plane roster for the personnel page."""
+        actor, _, _ = self._ctx(token)
+        return self._snapshot(actor).list_members()
+
+    def get_personnel_workspace_rosters(self, member_token: str | None) -> WorkspacePersonnelView:
+        """Aggregate only project rosters the current workspace member can freshly access."""
+        projects_view = self.list_my_projects(member_token)
+        member_session = self._member(member_token)
+        projects: list[PersonnelProjectRoster] = []
+        unverified = list(projects_view.unverified)
+
+        def read_project(project: MyProject):
+            snap = PlaneReadSnapshotBridge(self.runtime.plane, project.project_id)
+            status, entry, plane_member = self._access(member_session.member_id, project.project_id, snap)
+            roster = self._roster_or_none(project.project_id, snap)
+            if status != 'OK' or entry is None or plane_member is None or roster is None:
+                return project, status, entry, plane_member, roster, [], False
+
+            work_items_page = snap.search_work_items()
+            items = [item for item in work_items_page.items if item.project_id == project.project_id]
+            items_complete = work_items_page.complete and len(items) == len(work_items_page.items)
+            return project, status, entry, plane_member, roster, items if items_complete else [], items_complete
+
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix='personnel-read') as pool:
+            reads = list(pool.map(read_project, projects_view.projects))
+        for project, status, entry, plane_member, roster, work_items, work_items_complete in reads:
+            if status != 'OK' or entry is None or plane_member is None or roster is None:
+                reason = (
+                    'Không đọc đủ roster Plane; danh sách thành viên project đã được ẩn.'
+                    if status == 'UNVERIFIED' or roster is None
+                    else 'Không còn xác minh được quyền truy cập project; danh sách thành viên đã được ẩn.'
+                )
+                unverified.append(MyProject(
+                    project_id=project.project_id, name=project.name,
+                    taskmate_role=project.taskmate_role, plane_role=project.plane_role, note=reason,
+                ))
+                continue
+            projects.append(PersonnelProjectRoster(
+                project=MyProject(project_id=project.project_id, name=project.name,
+                                  taskmate_role=entry.taskmate_role, plane_role=plane_member.role),
+                members=list(roster.values()),
+                work_items=work_items,
+                roster_complete=True,
+                work_items_complete=work_items_complete,
+                note=None if work_items_complete else
+                'Work Item chưa đọc đủ; không thể dùng làm bằng chứng mới cho kỹ năng.',
+            ))
+
+        return WorkspacePersonnelView(
+            member=projects_view.member,
+            projects=projects,
+            unverified=unverified,
+            names_complete=projects_view.names_complete,
+            directory_error=projects_view.directory_error,
+        )
+
     def _cache_bridge(self, project_id: str) -> PlaneReadSnapshotBridge | None:
         """V3.2 §6: bản đọc Dashboard/Work Items qua CachedPlaneRead (PREFER_LOCAL) — CHỈ dùng sau khi scope đã xác
         minh live (phiên project tạo bằng select_project / _access đọc roster live). Không dùng cho quyền/F07/F08."""
@@ -1817,6 +1881,20 @@ def describe_state(st: AgentGraphState) -> str:
             f'đang chờ phê duyệt: {titles}. '
             'Chưa có thay đổi nào trên Plane.'
         )
+        if any(action.source_feature == SourceFeature.F05 for action in pending):
+            if st.f05_template_status == 'MATCHED' and st.f05_template_match is not None:
+                match = st.f05_template_match
+                field_names = {
+                    'description': 'mô tả',
+                    'acceptance_criteria': 'tiêu chí nghiệm thu',
+                }
+                fields = ', '.join(field_names[field] for field in match.fields_applied)
+                summary += (f' Đã bổ sung {fields} từ mẫu "{match.template_name}" v{match.version}; '
+                            'hãy rà soát trước khi duyệt.')
+            elif st.f05_template_status == 'NO_MATCH':
+                summary += ' Không tìm thấy mẫu đủ phù hợp; bản nháp giữ nguyên nội dung đã trích xuất.'
+            elif st.f05_template_status == 'UNAVAILABLE':
+                summary += ' Không thể truy cập thư viện mẫu; bản nháp không được tự điền từ mẫu.'
 
         if (
             st.f01_result is not None
@@ -2316,6 +2394,25 @@ class MyProjectsView:
     projects: list[MyProject]            # đã xác minh: có vai trò TaskMate VÀ có trong roster Plane đầy đủ
     unverified: list[MyProject]          # có vai trò TaskMate nhưng chưa xác minh được membership Plane (fail closed)
     names_complete: bool                 # danh sách project Plane (tên) đã đọc đủ chưa
+    directory_error: str | None = None
+
+
+@dataclass(frozen=True)
+class PersonnelProjectRoster:
+    project: MyProject
+    members: list[MemberSummary]
+    roster_complete: bool
+    work_items: list[WorkItemSummary]
+    work_items_complete: bool
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class WorkspacePersonnelView:
+    member: MemberOption
+    projects: list[PersonnelProjectRoster]
+    unverified: list[MyProject]
+    names_complete: bool
     directory_error: str | None = None
 
 

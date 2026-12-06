@@ -198,7 +198,6 @@ def _list_tab(wi: WorkItemsView) -> None:
             src = ui.badge('Tạo từ đề xuất', 'violet') if w.work_item_id in created else ''
             priority = ui.badge(_priority_label(w.priority), 'gray') if w.priority else ''
             rows.append([
-                f'<span class="tm-cell-muted">{ui.esc(w.work_item_id)}</span>',
                 f'<div class="tm-cell-title">{ui.esc(w.title)}</div><div class="tm-work-meta">'
                 f'{priority} {labels} {src}</div>',
                 kit.status_badge(status_label, status_tone)
@@ -214,7 +213,7 @@ def _list_tab(wi: WorkItemsView) -> None:
                             key='work_items_filtered')
         else:
             with st.container(key='tm_work_items_table'):
-                ui.html(ui.table(['Mã', 'Tên', 'Trạng thái', 'Người phụ trách', 'Cycle', 'Hạn'],
+                ui.html(ui.table(['Tên', 'Trạng thái', 'Người phụ trách', 'Cycle', 'Hạn'],
                                  rows, empty_text='Không có Work Item khớp bộ lọc.'))
         visible = {w.work_item_id: w for w in items[:MAX_ROWS]}
         if visible:

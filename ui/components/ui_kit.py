@@ -60,7 +60,8 @@ def status_badge(text: str, tone: str = 'neutral') -> str:
 
 
 def page_header(title: str, subtitle: str | None = None, actions: Iterable[dict] | None = None,
-                breadcrumb: Iterable[str] | None = None, *, icon_name: str | None = None, badge_html: str = '') -> None:
+                breadcrumb: Iterable[str] | None = None, *, icon_name: str | None = None, badge_html: str = '',
+                icon_tone: str | None = None) -> None:
     """Tiêu đề trang (đúng MỘT st.title) + phụ đề + nút hành động bên phải.
 
     actions: dict {label, key, on_click?, page?, type ('primary'|'secondary'), icon?}. `page` = key trang để điều hướng."""
@@ -76,7 +77,8 @@ def page_header(title: str, subtitle: str | None = None, actions: Iterable[dict]
             if icon_name:
                 ic, txt = st.columns([0.08, 0.92], vertical_alignment='center', gap='small')
                 with ic:
-                    html(f'<div class="tm-page-head__icon">{icon(icon_name, size=26, stroke=2)}</div>')
+                    tone_class = ' tm-page-head__icon--danger' if icon_tone == 'danger' else ''
+                    html(f'<div class="tm-page-head__icon{tone_class}">{icon(icon_name, size=26, stroke=2)}</div>')
                 body = txt
             else:
                 body = st.container()

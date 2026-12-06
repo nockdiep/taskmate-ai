@@ -15,9 +15,12 @@ TASKMATE_F03_SKILL_DB=D:\du-lieu\taskmate\f03\f03_index.sqlite3
 ```
 
 - `TASKMATE_F03_INDEX_DIR` chứa `f03_index.sqlite3` và thư mục `chroma`.
-- Có thể bỏ `TASKMATE_F03_SKILL_DB` để dùng chính SQLite trong `TASKMATE_F03_INDEX_DIR`.
+- `TASKMATE_F03_SKILL_DB` (nếu đặt) là SQLite dùng chung cho hồ sơ; nếu bỏ, mặc định dùng `f03_index.sqlite3` trong `TASKMATE_F03_INDEX_DIR`.
 - Đặt `TASKMATE_F03_SEMANTIC=off` nếu máy chưa có model embedding. F03 vẫn dùng FTS và lịch sử Work Item đọc trực tiếp từ Plane.
 - Không dùng snapshot `seed_demo` trong Live Mode.
+- Trang **Theo dõi → Nhân sự** (Agent mode) lưu kỹ năng vào cùng SQLite này và vai trò chuyên môn vào bảng
+  `member_professional_profiles`. F03 đọc kỹ năng cùng bằng chứng/provenance; vai trò chuyên môn chỉ là ngữ cảnh,
+  không phải bằng chứng năng lực độc lập.
 
 Model embedding không được tải trên luồng request UI. Lần đồng bộ trong request có ngân sách giới hạn; phần Chroma còn lại được chuyển sang một worker nền duy nhất của `LiveIndex`.
 

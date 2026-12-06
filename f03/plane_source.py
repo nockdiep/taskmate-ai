@@ -11,6 +11,8 @@ Nguon (§5.2):
   workload (khong suy doan tu ten/ID state) + limitation + data_complete=false.
 - Skill profiles (SQLite, co provenance) -> bang `skill_profiles` hien co (seed_f03.SCHEMA_SQL), doc read-only;
   khong co -> limitation (F03 chi dua tren lich su Work Item).
+- Professional role (SQLite `member_professional_profiles`) -> ngữ cảnh tùy chọn do Taskmate quản lý; không thay thế
+  kỹ năng/bằng chứng và không được xếp hạng như bằng chứng năng lực độc lập.
 - RAG: index Chroma/FTS hien chi dong bo tu snapshot -> store.snapshot_path=None; recommend._retrieve bao
   "chua dong bo tu Plane (§5.8)" va dung fallback cau truc tren Work Item doc tu Plane.
 Khong ghi Plane. Khong import agent/ (PlaneReadPort khop theo cau truc).
@@ -116,6 +118,39 @@ def _load_skill_profiles(db_path: Path | None, project_id: str, member_ids: set[
         return {}, ('Kho ho so ky nang khong co ban ghi cho member cua project nay — F03 chi dua tren lich su '
                     'Work Item.' + seed_note)
     return profiles, (seed_note.strip() or None)
+
+
+def _load_professional_profiles(db_path: Path | None, project_id: str, member_ids: set[str]
+                                ) -> tuple[dict[str, dict], str | None]:
+    """Optional Taskmate-managed job-role context; never substitutes for skill or work-item evidence."""
+    if db_path is None or not Path(db_path).is_file():
+        return {}, None
+    try:
+        conn = sqlite3.connect(f'file:{Path(db_path).as_posix()}?mode=ro', uri=True)
+        try:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_professional_profiles'"
+            ).fetchone()
+            if not has_table:
+                return {}, None
+            rows = conn.execute(
+                'SELECT member_id, project_id, professional_role, provenance '
+                'FROM member_professional_profiles WHERE project_id = ?', (project_id,)).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}, 'Không đọc được hồ sơ vai trò chuyên môn trong SQLite; F03 sẽ chỉ dùng kỹ năng và lịch sử Work Item.'
+    profiles = {}
+    for member_id, row_project_id, role, provenance in rows:
+        if member_id not in member_ids or row_project_id != project_id or not role:
+            continue
+        if provenance not in {'self_reported', 'verified'}:
+            return {}, 'Hồ sơ vai trò chuyên môn có nguồn không hợp lệ; F03 bỏ qua phần vai trò.'
+        profiles[member_id] = {
+            'professional_role': role,
+            'professional_role_provenance': provenance,
+        }
+    return profiles, None
 
 
 def load_skill_profile_models(db_path: Path | None, project_id: str) -> list:
@@ -266,6 +301,11 @@ def load_store_from_plane(plane, project_id: str, *, now: datetime, timeout_s: f
 
     # --- Skill profiles (SQLite, co provenance) ---
     profiles, sk_lim = _load_skill_profiles(skill_db_path, project_id, set(members))
+    professional_profiles, professional_limitation = _load_professional_profiles(
+        skill_db_path, project_id, set(members))
+    member_meta = {mid: professional_profiles[mid] for mid in professional_profiles}
+    if professional_limitation:
+        limitations.append(professional_limitation)
     if sk_lim and members:
         limitations.append(sk_lim)
         data_complete = False
@@ -282,7 +322,7 @@ def load_store_from_plane(plane, project_id: str, *, now: datetime, timeout_s: f
     observed = [o for o in (*obs_m, *obs_w) if o is not None]
     snapshot_at = _iso_z(max(observed) if observed else now)
     return F03Store(
-        project_id=project_id, members=members, member_meta={}, skill_profiles=profiles,
+        project_id=project_id, members=members, member_meta=member_meta, skill_profiles=profiles,
         work_items=work_items,
         work_item_meta={wid: {'state_group': it.get('state_group')} for wid, it in work_items.items()},
         workload_by_member=workload, workload_extra=extra, unassigned_pool={},

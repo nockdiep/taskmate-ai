@@ -10,7 +10,12 @@ from dataclasses import dataclass
 import pytest
 
 from agent.graph import F07_NOT_WIRED_MESSAGE, AgentDeps, build_graph
-from agent.ports import LLMInvalidOutputError, LLMUnavailableError
+from agent.ports import (
+    LLMInvalidOutputError,
+    LLMUnavailableError,
+    TemplateCatalogError,
+    WorkItemTemplateCandidate,
+)
 from agent.routing import RouterContext
 from agent.runner import AgentRunner
 from agent.state import AgentLimits
@@ -59,12 +64,14 @@ class Run:
         return ev[0]
 
 
-def run_agent(llm, *, request=REQ_F03, project_id='proj-web', plane=None, rec=None, clock=None, limits=None, with_f03=True) -> Run:
+def run_agent(llm, *, request=REQ_F03, project_id='proj-web', plane=None, rec=None, clock=None, limits=None,
+              with_f03=True, template_catalog=None) -> Run:
     clock = clock or (llm.clock if getattr(llm, 'clock', None) else FakeClock())
     plane = plane or FakePlaneRead(clock)
     rec = rec or FakeRecommender(clock)
     sink = InMemoryTraceSink()
-    deps = AgentDeps(plane=plane, llm=llm, clock=clock, recommender=rec if with_f03 else None, limits=limits or AgentLimits())
+    deps = AgentDeps(plane=plane, llm=llm, clock=clock, recommender=rec if with_f03 else None,
+                     limits=limits or AgentLimits(), template_catalog=template_catalog)
     state = AgentRunner(deps, trace_sink=sink).start_turn(thread_id='th-1', session_user_id='u-ngan', user_request=request,
                                                           project_id=project_id)
     return Run(state, sink, plane, rec, llm)
@@ -296,6 +303,89 @@ def test_proposal_shared_contract_and_fail_closed():
     assert s.tool_budget.validator_reject_count == 0
     assert [e.code for e in s.errors] == [ErrorCode.UPSTREAM_ERROR] and s.errors[0].safe_message == F07_NOT_WIRED_MESSAGE
     assert r.finished().payload['stop_reason'] == 'BLOCKED' and r.finished().payload['action_ids'] == [a.action_id]
+
+
+class _FakeTemplateCatalog:
+    def __init__(self, templates=None, error=None):
+        self.templates = templates or []
+        self.error = error
+        self.project_ids = []
+
+    def list_visible_templates(self, *, project_id):
+        self.project_ids.append(project_id)
+        if self.error is not None:
+            raise self.error
+        return self.templates
+
+
+def _template(template_id='template-1', *, description='Chi tiết mô tả mẫu.',
+              acceptance_criteria=('Có kiểm thử tự động.',)):
+    return WorkItemTemplateCandidate(
+        template_id=template_id,
+        name='Kiểm thử API đăng nhập',
+        description=description,
+        acceptance_criteria=acceptance_criteria,
+        keywords=('đăng nhập', 'api'),
+        version=3,
+    )
+
+
+def _template_proposal(extraction, *, template_catalog, request='Tạo task "Kiểm thử API đăng nhập" trong TaskMate Web.'):
+    script = [
+        D('RUN_F05_EXTRACTION', 'trích yêu cầu', project_id='proj-web'),
+        T('search_work_items', project_id='proj-web', query='kiểm thử API'),
+        PROPOSE_UNASSIGNED,
+    ]
+    return run_agent(
+        ScriptedLLM(script, [extraction]),
+        request=request,
+        with_f03=False,
+        template_catalog=template_catalog,
+    )
+
+
+def test_f05_fills_empty_description_and_criteria_from_clear_template_match():
+    catalog = _FakeTemplateCatalog([_template()])
+    result = _template_proposal(
+        f05('Kiểm thử API đăng nhập', missing_fields=['description', 'acceptance_criteria']),
+        template_catalog=catalog,
+    )
+    action = result.state.draft_actions[0]
+
+    assert catalog.project_ids == ['proj-web']
+    assert action.payload.description == 'Chi tiết mô tả mẫu.'
+    assert action.payload.acceptance_criteria == ['Có kiểm thử tự động.']
+    assert result.state.f05_result.extracted_draft.description == 'Chi tiết mô tả mẫu.'
+    assert result.state.f05_result.extracted_draft.acceptance_criteria == ['Có kiểm thử tự động.']
+    assert result.state.f05_template_status == 'MATCHED'
+    assert result.state.f05_template_match.fields_applied == ['description', 'acceptance_criteria']
+    assert result.state.f05_extraction.missing_fields == ['description', 'acceptance_criteria']
+    assert result.state.f05_extraction.field_evidence == []
+    assert action.evidence_refs[0].source_id == 'work-item-template:template-1:v3'
+    assert 'Kiểm thử API đăng nhập' in action.evidence_refs[0].excerpt
+
+
+def test_f05_preserves_user_description_and_only_fills_missing_criteria():
+    catalog = _FakeTemplateCatalog([_template()])
+    result = _template_proposal(
+        f05('Kiểm thử API đăng nhập', description='Mô tả do người dùng nhập.'),
+        template_catalog=catalog,
+    )
+    action = result.state.draft_actions[0]
+
+    assert action.payload.description == 'Mô tả do người dùng nhập.'
+    assert action.payload.acceptance_criteria == ['Có kiểm thử tự động.']
+    assert result.state.f05_template_match.fields_applied == ['acceptance_criteria']
+
+
+def test_f05_reports_unavailable_template_catalog_without_changing_user_draft():
+    catalog = _FakeTemplateCatalog(error=TemplateCatalogError('unavailable'))
+    result = _template_proposal(f05('Kiểm thử API đăng nhập'), template_catalog=catalog)
+    action = result.state.draft_actions[0]
+
+    assert action.payload.description is None and action.payload.acceptance_criteria is None
+    assert result.state.f05_template_status == 'UNAVAILABLE'
+    assert result.state.f05_template_match is None
 
 
 # ============================================================================ giới hạn + stop_reason (§3.2)

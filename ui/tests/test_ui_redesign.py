@@ -24,7 +24,8 @@ TIMEOUT = 30
 P, MS = 'proj-taskmate-demo', 'proj-minishop'
 OWNER, MEMBER = 'demo-user-an', 'demo-user-binh'
 MS_OWNER, MS_MEMBER = 'ms-user-hung', 'ms-user-ha'
-PAGES = ['dashboard', 'chat', 'review', 'work_items', 'trace', 'settings', 'result', 'proposal']
+PAGES = ['dashboard', 'chat', 'review', 'work_items', 'work_item_templates',
+         'trace', 'settings', 'result', 'proposal']
 EVIL = '<img src=x onerror=alert(1)> ![p](http://attacker.example/x.png) [link](http://attacker.example)'
 # Thẻ/ảnh/link CHƯA escape (md() escape bằng `\`, ui.esc() bằng entity → cả hai đều không khớp).
 _UNESCAPED = re.compile(r'(?<!\\)!\[|(?<!\\)\]\(|(?<!\\)<img|(?<!\\)<script')
@@ -61,7 +62,9 @@ def _html_sources(at: AppTest) -> list[str]:
 
 @pytest.mark.parametrize('actor,project', [(OWNER, P), (MEMBER, P), (MS_OWNER, MS), (MS_MEMBER, MS)])
 @pytest.mark.parametrize('page', PAGES)
-def test_every_page_renders_without_exception(backend, page, actor, project):
+def test_every_page_renders_without_exception(backend, page, actor, project, monkeypatch, tmp_path):
+    if page == 'work_item_templates':
+        monkeypatch.setenv('TASKMATE_UI_DATA_DIR', str(tmp_path))
     at = _view(page, backend.login_sandbox(actor, project))
     assert not at.exception, at.exception
     assert len(at.title) == 1                       # header chung: đúng một tiêu đề trang
@@ -144,12 +147,13 @@ def test_work_items_list_reads_plane_mock(backend):
     token = backend.login_sandbox(MS_MEMBER, MS)
     at = _view('work_items', token)
     assert not at.exception
-    table = next(m for m in _texts(at.markdown) if 'tm-table' in m and 'MS-1<' in m)
+    table = next(m for m in _texts(at.markdown) if 'tm-table' in m and '<th>Tên</th>' in m)
     assert table.count('<tr>') == 41                     # header + 40 Work Item
+    assert 'MS-1<' not in table and '<th>Mã</th>' not in table and '<th>Tên</th>' in table
     at.text_input(key='tm_wi_q').set_value('MS-22')
     next(b for b in at.button if b.label == 'Áp dụng bộ lọc').click().run()
     table = next(m for m in _texts(at.markdown) if 'tm-table' in m)
-    assert 'MS-22' in table and 'MS-21<' not in table
+    assert 'Xuất báo cáo doanh thu ra file Excel' in table and 'MS-22' not in table
 
 
 DESC = 'Mô tả chi tiết: hướng dẫn từng bước cho khách demo.'

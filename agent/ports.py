@@ -74,6 +74,29 @@ class MeetingSourceRegistrarPort(Protocol):
     def register(self, *, project_id: str, source_ref: str, meeting_text: str) -> None: ...
 
 
+@dataclass(frozen=True)
+class WorkItemTemplateCandidate:
+    """Read-only template data used by F05; no UI/store types cross this boundary."""
+
+    template_id: str
+    name: str
+    description: str
+    acceptance_criteria: tuple[str, ...]
+    keywords: tuple[str, ...]
+    version: int
+
+
+class TemplateCatalogError(RuntimeError):
+    """The optional template catalog could not be read."""
+
+
+@runtime_checkable
+class TemplateCatalogPort(Protocol):
+    """Read active templates visible to one already-selected project."""
+
+    def list_visible_templates(self, *, project_id: str) -> list[WorkItemTemplateCandidate]: ...
+
+
 @runtime_checkable
 class Clock(Protocol):
     def monotonic(self) -> float: ...

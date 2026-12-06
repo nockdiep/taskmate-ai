@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import re
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -31,7 +33,8 @@ P, MKT = 'proj-taskmate-demo', 'proj-marketing-demo'
 OWNER, MEMBER = 'demo-user-an', 'demo-user-binh'
 TIMEOUT = 30
 DASHBOARD_TITLE = 'Chào mừng đến với TaskMate AI 👋'
-PAGE_KEYS = {'dashboard', 'chat', 'review', 'work_items', 'trace', 'settings', 'proposal'}
+PAGE_KEYS = {'dashboard', 'chat', 'review', 'work_items', 'work_item_templates', 'personnel',
+             'trace', 'settings', 'proposal'}
 
 
 @pytest.fixture
@@ -108,6 +111,102 @@ def test_chat_input_returns_mock_reply(backend):
     assert not at.exception
     # Nội dung chat được escape Markdown (hiển thị y nguyên chữ) → so với dạng đã escape.
     assert any(common.md('PENDING_REVIEW') in m and common.md('[Agent mock]') in m for m in _texts(at.markdown))
+
+
+def test_personnel_page_does_not_claim_mock_profiles_are_live(backend):
+    page = _view('personnel', backend.login_sandbox(OWNER, P))
+    assert not page.exception
+    assert any('khả dụng trong chế độ Agent' in message for message in _texts(page.info))
+
+
+def test_personnel_agent_mode_renders_plane_roster_and_edit_controls(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from shared.models import ApproverRole
+    from ui.views import personnel
+
+    project_id, member_id = str(uuid.uuid4()), str(uuid.uuid4())
+    actor = SimpleNamespace(
+        project_id=project_id, project_name='Project A', plane_member_id=member_id,
+        taskmate_role=ApproverRole.OWNER,
+    )
+    member = SimpleNamespace(
+        project_id=project_id, member_id=member_id, preferred_name='Nguyen An',
+        role='MEMBER', status='active', eligible=True,
+    )
+    backend = SimpleNamespace(
+        get_personnel_roster=lambda token: SimpleNamespace(items=[member], complete=True),
+        get_work_items_view=lambda token: SimpleNamespace(read_complete=True, items=[]),
+    )
+    monkeypatch.setattr(common, 'current_actor', lambda: actor)
+    monkeypatch.setattr(common, 'is_agent_backend', lambda: True)
+    monkeypatch.setattr(common, 'get_backend', lambda: backend)
+    monkeypatch.setattr(common, 'token', lambda: 'opaque-token')
+    monkeypatch.setattr(personnel, 'personnel_store_path', lambda: tmp_path / 'f03_index.sqlite3')
+
+    page = _view('personnel', 'opaque-token')
+    assert not page.exception
+    assert any('Nguyen An · Chưa có vai trò · 0 kỹ năng' in exp.label for exp in page.expander)
+    assert all(member_id not in exp.label for exp in page.expander)
+    assert any(item.label == 'Vai trò/chuyên môn' for item in page.text_input)
+    assert any(item.label == 'Tên kỹ năng *' for item in page.text_input)
+
+
+def test_personnel_all_projects_groups_duplicate_members_and_shows_professional_role(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from shared.models import ApproverRole
+    from ui.services.personnel_store import PersonnelProfileStore
+    from ui.views import personnel
+
+    project_a, project_b, member_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    member_a = SimpleNamespace(
+        project_id=project_a, member_id=member_id, preferred_name='Nguyen An',
+        role='MEMBER', status='active', eligible=True,
+    )
+    member_b = SimpleNamespace(
+        project_id=project_b, member_id=member_id, preferred_name='Nguyen An',
+        role='MEMBER', status='active', eligible=True,
+    )
+    def project_roster(project_id, name, member):
+        return SimpleNamespace(
+            project=SimpleNamespace(
+                project_id=project_id, name=name, taskmate_role=ApproverRole.OWNER,
+            ),
+            members=[member], roster_complete=True, work_items=[], work_items_complete=True,
+        )
+
+    workspace = SimpleNamespace(
+        member=SimpleNamespace(member_id=member_id, full_name='Nguyen An'),
+        projects=[
+            project_roster(project_a, 'Project A', member_a),
+            project_roster(project_b, 'Project B', member_b),
+        ],
+        unverified=[], names_complete=True, directory_error=None,
+    )
+    backend = SimpleNamespace(get_personnel_workspace_rosters=Mock(return_value=workspace))
+    monkeypatch.setattr(common, 'current_actor', lambda: None)
+    monkeypatch.setattr(common, 'current_member', lambda: workspace.member)
+    monkeypatch.setattr(common, 'is_all_scope', lambda: True)
+    monkeypatch.setattr(common, 'member_token', lambda: 'workspace-token')
+    monkeypatch.setattr(common, 'is_agent_backend', lambda: True)
+    monkeypatch.setattr(common, 'get_backend', lambda: backend)
+    monkeypatch.setattr(personnel, 'personnel_store_path', lambda: tmp_path / 'f03_index.sqlite3')
+
+    store = PersonnelProfileStore(tmp_path / 'f03_index.sqlite3')
+    store.save_professional_profile(
+        project_id=project_a, member_id=member_id, professional_role='Backend Engineer',
+        provenance='self_reported', evidence=[], updated_by=member_id,
+        updated_at=datetime.now(timezone.utc),
+    )
+
+    page = _view('personnel', 'workspace-token')
+    assert not page.exception
+    labels = [exp.label for exp in page.expander]
+    assert any('Nguyen An · Backend Engineer · 0 kỹ năng' in label for label in labels)
+    assert any('Nguyen An · Chưa có vai trò · 0 kỹ năng' in label for label in labels)
+    assert all(member_id not in label for label in labels)
+    assert {'Project A', 'Project B'} <= {element.value for element in page.subheader}
 
 
 # ------------------------------------------------------------------ review / result

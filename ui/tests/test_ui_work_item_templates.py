@@ -68,4 +68,4 @@ def test_work_item_templates_is_in_the_shared_navigation():
     from ui.views.layout import NAV
 
     assert ('work_item_templates', 'Work Item Templates', 'library_books') in NAV
-    assert any(('work_item_templates', 'Work Item Templates', 'library_books') in items for _, items in GROUPS)
+    assert any(('work_item_templates', 'Item Templates', 'library_books') in items for _, items in GROUPS)
